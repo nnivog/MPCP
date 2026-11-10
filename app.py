@@ -171,7 +171,50 @@ CREATE TABLE IF NOT EXISTS audit_log(
   target_id TEXT,
   detail TEXT,
   ip TEXT);
+CREATE TABLE IF NOT EXISTS tab_permissions(
+  role TEXT NOT NULL,
+  tab TEXT NOT NULL,
+  visible INTEGER DEFAULT 1,
+  can_write INTEGER DEFAULT 1,
+  can_delete INTEGER DEFAULT 0,
+  PRIMARY KEY(role, tab));
 """)
+    # Seed default tab permissions if empty
+    existing_perms = db.execute("SELECT COUNT(*) c FROM tab_permissions").fetchone()['c']
+    if existing_perms == 0:
+        TABS = ['dashboard','team','master','data','entry','reports','mpcp','org']
+        defaults = {
+            'master_admin': dict(visible=1, can_write=1, can_delete=1),
+            'dept_admin':   dict(visible=1, can_write=1, can_delete=1),
+            'moderator':    dict(visible=1, can_write=1, can_delete=0),
+            'user':         dict(visible=1, can_write=0, can_delete=0),
+        }
+        # Tabs hidden for certain roles by default
+        hidden = {
+            'moderator': ['master','org'],
+            'user':      ['master','org','data'],
+        }
+        rows = []
+        for role, perms in defaults.items():
+            for tab in TABS:
+                v = 0 if tab in hidden.get(role, []) else perms['visible']
+                rows.append((role, tab, v, perms['can_write'], perms['can_delete']))
+        db.executemany("INSERT OR IGNORE INTO tab_permissions VALUES(?,?,?,?,?)", rows)
+        db.commit()
+        print("  Seeded default tab_permissions")
+    # Migrate: add 'entry' tab to tab_permissions if it doesn't exist yet
+    entry_exists = db.execute("SELECT COUNT(*) c FROM tab_permissions WHERE tab='entry'").fetchone()['c']
+    if not entry_exists:
+        entry_defaults = [
+            ('master_admin', 'entry', 1, 1, 1),
+            ('dept_admin',   'entry', 1, 1, 1),
+            ('moderator',    'entry', 1, 1, 0),
+            ('user',         'entry', 1, 1, 0),
+        ]
+        db.executemany("INSERT OR IGNORE INTO tab_permissions VALUES(?,?,?,?,?)", entry_defaults)
+        db.commit()
+        print("  Migrated: added entry tab to tab_permissions")
+
     # Create default master admin if no users exist
     existing = db.execute("SELECT COUNT(*) c FROM users").fetchone()['c']
     if existing == 0:
@@ -665,11 +708,15 @@ def employees_api():
         for i, sid in enumerate(d.get('sector_ids', [])):
             db.execute("INSERT OR IGNORE INTO emp_sectors(emp_id,sector_id,is_primary) VALUES(?,?,?)", (eid, sid, 1 if i==0 else 0))
     except Exception: pass
-    # Save location assignments
+    # Save location assignments — keep both junction tables in sync
     try:
         db.execute("DELETE FROM emp_locations WHERE emp_id=?", (eid,))
         for i, lid2 in enumerate(d.get('loc_ids', [])):
             db.execute("INSERT OR IGNORE INTO emp_locations(emp_id,loc_id,is_primary) VALUES(?,?,?)", (eid, lid2, 1 if i==0 else 0))
+        # Sync location_employees (location-side table)
+        db.execute("DELETE FROM location_employees WHERE emp_id=?", (eid,))
+        for lid2 in d.get('loc_ids', []):
+            db.execute("INSERT OR IGNORE INTO location_employees(loc_id,emp_id) VALUES(?,?)", (lid2, eid))
     except Exception: pass
     db.commit()
     return jsonify({'id': eid, 'emp_code': code})
@@ -701,8 +748,12 @@ def employee_api(eid):
         _emp_name = db.execute('SELECT name,emp_code FROM employees WHERE id=?',(eid,)).fetchone()
         _emp_label = (_emp_name['name']+' ('+_emp_name['emp_code']+')') if _emp_name else eid
         for t,c in [('employees','id'),('mp_owners','emp_id'),('cp_owners','emp_id'),
-                    ('emp_roles','emp_id'),('emp_mps','emp_id'),('emp_cps','emp_id')]:
-            db.execute(f"DELETE FROM {t} WHERE {c}=?", (eid,))
+                    ('emp_roles','emp_id'),('emp_mps','emp_id'),('emp_cps','emp_id'),
+                    ('emp_locations','emp_id'),('location_employees','emp_id'),
+                    ('emp_sectors','emp_id')]:
+            try:
+                db.execute(f"DELETE FROM {t} WHERE {c}=?", (eid,))
+            except Exception: pass
         log_audit('EMP_DELETE','employee',eid,'Deleted: '+_emp_label)
         db.commit()
         return jsonify({'ok': True})
@@ -716,10 +767,13 @@ def employee_api(eid):
     db.execute("DELETE FROM emp_sectors WHERE emp_id=?", (eid,))
     for i, sid in enumerate(d.get('sector_ids', [])):
         db.execute("INSERT OR IGNORE INTO emp_sectors(emp_id,sector_id,is_primary) VALUES(?,?,?)", (eid, sid, 1 if i==0 else 0))
-    # Update location assignments
+    # Update location assignments — keep both junction tables in sync
     db.execute("DELETE FROM emp_locations WHERE emp_id=?", (eid,))
     for i, lid2 in enumerate(d.get('loc_ids', [])):
         db.execute("INSERT OR IGNORE INTO emp_locations(emp_id,loc_id,is_primary) VALUES(?,?,?)", (eid, lid2, 1 if i==0 else 0))
+    db.execute("DELETE FROM location_employees WHERE emp_id=?", (eid,))
+    for lid2 in d.get('loc_ids', []):
+        db.execute("INSERT OR IGNORE INTO location_employees(loc_id,emp_id) VALUES(?,?)", (lid2, eid))
     db.commit()
     # Build diff for audit
     _diffs=[]
@@ -739,18 +793,39 @@ def emp_links(eid):
             'mp_ids':   [r['mp_id']   for r in db.execute("SELECT mp_id FROM emp_mps WHERE emp_id=?",   (eid,))],
             'cp_ids':   [r['cp_id']   for r in db.execute("SELECT cp_id FROM emp_cps WHERE emp_id=?",   (eid,))]})
     d = request.json or {}
+
+    # Collect OLD ownership so we can clean up mp_owners/cp_owners on removal
+    old_mp_ids = {r['mp_id'] for r in db.execute("SELECT mp_id FROM emp_mps WHERE emp_id=?", (eid,))}
+    old_cp_ids = {r['cp_id'] for r in db.execute("SELECT cp_id FROM emp_cps WHERE emp_id=?", (eid,))}
+
     for t in ['emp_roles','emp_mps','emp_cps']:
         db.execute(f"DELETE FROM {t} WHERE emp_id=?", (eid,))
+
+    new_mp_ids = set()
+    new_cp_ids = set()
+
+    # Save role memberships (just the role link — do NOT auto-expand to MPs/CPs)
+    # The explicit mp_ids/cp_ids from the UI are the source of truth.
+    # This allows users to assign a role but exclude individual MPs or CPs.
     for rid in d.get('role_ids',[]):
         db.execute("INSERT OR IGNORE INTO emp_roles VALUES(?,?)", (eid, rid))
-        for mid in [r['mp_id'] for r in db.execute("SELECT mp_id FROM role_mps WHERE role_id=?", (rid,))]:
-            db.execute("INSERT OR IGNORE INTO emp_mps VALUES(?,?)", (eid, mid))
-            db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (mid, eid))
-        for cid in [r['cp_id'] for r in db.execute("SELECT cp_id FROM role_cps WHERE role_id=?", (rid,))]:
-            db.execute("INSERT OR IGNORE INTO emp_cps VALUES(?,?)", (eid, cid))
-            db.execute("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", (cid, eid))
-    for mid in d.get('mp_ids',[]): db.execute("INSERT OR IGNORE INTO emp_mps VALUES(?,?)", (eid, mid)); db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (mid, eid))
-    for cid in d.get('cp_ids',[]): db.execute("INSERT OR IGNORE INTO emp_cps VALUES(?,?)", (eid, cid)); db.execute("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", (cid, eid))
+
+    # Explicit MP/CP lists sent by the client are authoritative
+    for mid in d.get('mp_ids',[]):
+        db.execute("INSERT OR IGNORE INTO emp_mps VALUES(?,?)", (eid, mid))
+        db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (mid, eid))
+        new_mp_ids.add(mid)
+    for cid in d.get('cp_ids',[]):
+        db.execute("INSERT OR IGNORE INTO emp_cps VALUES(?,?)", (eid, cid))
+        db.execute("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", (cid, eid))
+        new_cp_ids.add(cid)
+
+    # Remove from mp_owners/cp_owners for anything no longer in the explicit list
+    for mid in old_mp_ids - new_mp_ids:
+        db.execute("DELETE FROM mp_owners WHERE mp_id=? AND emp_id=?", (mid, eid))
+    for cid in old_cp_ids - new_cp_ids:
+        db.execute("DELETE FROM cp_owners WHERE cp_id=? AND emp_id=?", (cid, eid))
+
     db.commit()
     return jsonify({'ok': True})
 
@@ -869,8 +944,13 @@ def mp_api(mid):
         _mp = db.execute('SELECT ref,title FROM mps WHERE id=?',(mid,)).fetchone()
         _mp_label = (_mp['ref']+' — '+_mp['title']) if _mp else mid
         log_audit('MP_DELETE','mp',mid,'Deleted MP: '+_mp_label)
+        # Cascade: orphan CPs (set mp_id blank), clean junction tables and cascade links
+        db.execute("UPDATE cps SET mp_id='' WHERE mp_id=?", (mid,))
         db.execute("DELETE FROM mps WHERE id=?", (mid,))
         db.execute("DELETE FROM mp_owners WHERE mp_id=?", (mid,))
+        db.execute("DELETE FROM emp_mps WHERE mp_id=?", (mid,))
+        try: db.execute("DELETE FROM cascade_links WHERE superior_mp_id=? OR subordinate_mp_id=?", (mid, mid))
+        except Exception: pass
         db.commit()
         return jsonify({'ok': True})
     d = request.json or {}
@@ -966,6 +1046,9 @@ def cp_api(cid):
         log_audit("CP_DELETE","cp",cid,"Deleted CP "+str(cid))
         db.execute("DELETE FROM cps WHERE id=?", (cid,))
         db.execute("DELETE FROM cp_owners WHERE cp_id=?", (cid,))
+        db.execute("DELETE FROM emp_cps WHERE cp_id=?", (cid,))
+        try: db.execute("DELETE FROM perf WHERE cp_ref=(SELECT ref FROM cps WHERE id=?)", (cid,))
+        except Exception: pass
         db.commit()
         return jsonify({'ok': True})
     d = request.json or {}
@@ -1512,6 +1595,173 @@ def mpcp_set_status():
     return jsonify({'ok': True})
 
 # ── MPCP CREATOR: LOOKUP + EXPORT ─────────────────────────────────────────
+@app.route('/api/hod/cascade_publish', methods=['POST'])
+def hod_cascade_publish():
+    """
+    After HOD publishes an MPCP tree, this endpoint creates cascade_links
+    for each HOD CP that has a 'delegate_to' employee set.
+    It also creates/upserts the subordinate MP (mirroring the HOD CP)
+    and assigns it to the delegate employee.
+
+    Payload: { delegations: [{hod_cp_ref, delegate_emp_id}] }
+    Returns: { created, skipped, errors }
+    """
+    db = get_db()
+    _ensure_mpcp_status_columns(db)
+    d = request.json or {}
+    delegations = d.get('delegations', [])
+    hod = db.execute(
+        "SELECT * FROM employees WHERE level=1 ORDER BY name LIMIT 1"
+    ).fetchone()
+    if not hod:
+        return json_error('No HOD (level=1 employee) found in the system')
+
+    created = 0
+    skipped = 0
+    errors  = []
+
+    for item in delegations:
+        cp_ref      = (item.get('hod_cp_ref') or '').strip()
+        delegate_id = (item.get('delegate_emp_id') or '').strip()
+        if not cp_ref or not delegate_id:
+            skipped += 1
+            continue
+
+        cp = db.execute("SELECT * FROM cps WHERE ref=?", (cp_ref,)).fetchone()
+        if not cp:
+            errors.append(f"CP ref '{cp_ref}' not found — publish HOD tree first")
+            continue
+
+        delegate = db.execute("SELECT * FROM employees WHERE id=?", (delegate_id,)).fetchone()
+        if not delegate:
+            errors.append(f"Employee '{delegate_id}' not found")
+            continue
+
+        # Check if cascade link already exists for this cp→delegate pair
+        existing_link = db.execute(
+            "SELECT id, subordinate_mp_id FROM cascade_links WHERE superior_cp_id=? AND subordinate_emp_id=?",
+            (cp['id'], delegate_id)
+        ).fetchone()
+
+        if existing_link:
+            # Link exists — ensure the subordinate MP is still assigned to them
+            sub_mp_id = existing_link['subordinate_mp_id']
+            if sub_mp_id:
+                db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (sub_mp_id, delegate_id))
+                db.execute("INSERT OR IGNORE INTO emp_mps VALUES(?,?)", (delegate_id, sub_mp_id))
+            skipped += 1
+            continue
+
+        # Create subordinate MP from HOD CP (mirrors the CP as an MP for the delegate)
+        sub_ref   = f"HOD-DEL-{cp['ref']}"
+        sub_title = cp['title'] or cp['ref']
+        ex_mp = db.execute("SELECT id FROM mps WHERE ref=?", (sub_ref,)).fetchone()
+        if ex_mp:
+            sub_mp_id = ex_mp['id']
+        else:
+            sub_mp_id = uid()
+            db.execute(
+                "INSERT INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total,status) VALUES(?,?,?,?,?,?,?,?,?)",
+                (sub_mp_id, sub_ref, sub_title,
+                 cp.get('target',''), cp.get('freq','Monthly'),
+                 0, 0, 0, 'active')
+            )
+
+        # Assign subordinate MP to delegate employee
+        db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (sub_mp_id, delegate_id))
+        db.execute("INSERT OR IGNORE INTO emp_mps VALUES(?,?)", (delegate_id, sub_mp_id))
+
+        # Create the cascade link: HOD CP → delegate employee → subordinate MP
+        link_id = uid()
+        db.execute(
+            "INSERT INTO cascade_links VALUES(?,?,?,?,?,?,?)",
+            (link_id, hod['id'], cp['id'], delegate_id, sub_mp_id, 1,
+             datetime.datetime.now().isoformat())
+        )
+        created += 1
+
+    db.commit()
+    log_audit("HOD_CASCADE_PUBLISH", "cascade_links", "batch",
+              f"HOD cascade: {created} links created, {skipped} skipped")
+    return jsonify({'ok': True, 'created': created, 'skipped': skipped, 'errors': errors})
+
+
+@app.route('/api/hod/rollup')
+def hod_rollup():
+    """
+    Returns HOD-level rollup: for each HOD MP, aggregate compliance
+    from all cascade-linked subordinate MPs/CPs across all employees.
+    Used by the HOD dashboard to show true departmental performance.
+    """
+    db = get_db()
+    fy = request.args.get('fy', '')
+    hod = db.execute("SELECT * FROM employees WHERE level=1 ORDER BY name LIMIT 1").fetchone()
+    if not hod:
+        return jsonify({'hod': None, 'mp_rollups': []})
+
+    # Get all HOD MPs with their direct CPs
+    hod_mp_ids = [r['mp_id'] for r in db.execute(
+        "SELECT mp_id FROM mp_owners WHERE emp_id=?", (hod['id'],)
+    ).fetchall()]
+
+    perf_q = "SELECT * FROM perf WHERE 1=1"
+    perf_args = []
+    if fy:
+        perf_q += " AND fy=?"
+        perf_args.append(fy)
+    all_perf = R(db.execute(perf_q, perf_args).fetchall())
+
+    def perf_sum(rows):
+        tot = sum(r.get('total',0) or 0 for r in rows)
+        comp = sum(r.get('compliant',0) or 0 for r in rows)
+        nc   = sum(r.get('non_compliant',0) or 0 for r in rows)
+        pct  = round(comp/tot*100,1) if tot else None
+        return {'total':tot,'compliant':comp,'non_compliant':nc,'pct_compliant':pct}
+
+    mp_rollups = []
+    for mid in hod_mp_ids:
+        mp = db.execute("SELECT * FROM mps WHERE id=?", (mid,)).fetchone()
+        if not mp: continue
+        mp = dict(mp)
+
+        # Direct CPs under this HOD MP
+        direct_cps = R(db.execute("SELECT * FROM cps WHERE mp_id=?", (mid,)).fetchall())
+        direct_perf = [p for p in all_perf if p.get('mp_ref') == mp['ref']]
+
+        # Cascade-linked subordinate MPs (HOD CP → subordinate emp MP)
+        cascade_rows = db.execute("""
+            SELECT cl.*, e.name as sub_name, e.emp_code as sub_code,
+                   sm.ref as sub_mp_ref, sm.title as sub_mp_title,
+                   cp.ref as hod_cp_ref, cp.title as hod_cp_title
+            FROM cascade_links cl
+            JOIN employees e ON e.id = cl.subordinate_emp_id
+            JOIN mps sm ON sm.id = cl.subordinate_mp_id
+            JOIN cps cp ON cp.id = cl.superior_cp_id
+            WHERE cp.mp_id=?
+        """, (mid,)).fetchall()
+
+        delegations = []
+        for row in cascade_rows:
+            row = dict(row)
+            sub_perf = [p for p in all_perf if p.get('mp_ref') == row['sub_mp_ref']]
+            sub_cps  = R(db.execute("SELECT * FROM cps WHERE mp_id=?", (row['subordinate_mp_id'],)).fetchall())
+            row['perf_summary'] = perf_sum(sub_perf)
+            row['sub_cp_count'] = len(sub_cps)
+            delegations.append(row)
+
+        mp['direct_perf']  = perf_sum(direct_perf)
+        mp['direct_cps']   = direct_cps
+        mp['delegations']  = delegations
+        mp['cascade_count']= len(delegations)
+        mp_rollups.append(mp)
+
+    return jsonify({
+        'hod': dict(hod),
+        'fy':  fy,
+        'mp_rollups': mp_rollups
+    })
+
+
 @app.route('/api/mpcp/lookup')
 def mpcp_lookup():
     """Return existing roles, mps, cps, and employees for Creator dropdowns."""
@@ -2015,8 +2265,17 @@ def mpcp_upload_excel():
                     existing.setdefault('extra_owners',[]).append(owner)
                     warnings.append(f'Row {r}: CP {cp_ref} duplicate — added owner "{owner}"')
             else:
+                # Auto-default owner from parent MP's owner when not specified in upload
+                effective_owner = owner
+                effective_owner_code = ''
+                if not effective_owner and parent_ref and parent_ref in seen_mps:
+                    parent_mp = seen_mps[parent_ref]
+                    effective_owner = parent_mp.get('owner_name','')
+                    effective_owner_code = parent_mp.get('owner_code','')
+                    if effective_owner:
+                        warnings.append(f'Row {r}: CP {cp_ref} owner defaulted to parent MP owner "{effective_owner}"')
                 cp_node = {'kind':'cp','ref':cp_ref,'text':text,'uom':cp_uom,'targetVal':cp_tgt,
-                           'unit':'','freq':cp_freq,'owner_name':owner,'owner_code':'',
+                           'unit':'','freq':cp_freq,'owner_name':effective_owner,'owner_code':effective_owner_code,
                            'source':source,'parent_mp_ref':parent_ref,'status':'active','children':[]}
                 seen_cps[cp_ref] = cp_node
                 if parent_ref and parent_ref in seen_mps:
@@ -2658,6 +2917,15 @@ def locations_api():
     db.execute("DELETE FROM location_employees WHERE loc_id=?", (lid,))
     for eid in d.get('emp_ids',[]):
         db.execute("INSERT OR IGNORE INTO location_employees(loc_id,emp_id) VALUES(?,?)", (lid, eid))
+    # Keep emp_locations in sync (employee-side junction table)
+    for eid in d.get('emp_ids',[]):
+        db.execute("INSERT OR IGNORE INTO emp_locations(emp_id,loc_id,is_primary) VALUES(?,?,0)", (eid, lid))
+    # Remove emp_locations rows for employees no longer assigned
+    all_emp_ids_for_loc = set(d.get('emp_ids',[]))
+    old_emp_rows = db.execute("SELECT emp_id FROM emp_locations WHERE loc_id=?", (lid,)).fetchall()
+    for row in old_emp_rows:
+        if row['emp_id'] not in all_emp_ids_for_loc:
+            db.execute("DELETE FROM emp_locations WHERE emp_id=? AND loc_id=?", (row['emp_id'], lid))
     db.commit()
     return jsonify({'id': lid})
 
@@ -2668,6 +2936,7 @@ def location_api(lid):
     if request.method == 'DELETE':
         db.execute("DELETE FROM locations WHERE id=?", (lid,))
         db.execute("DELETE FROM location_employees WHERE loc_id=?", (lid,))
+        db.execute("DELETE FROM emp_locations WHERE loc_id=?", (lid,))
         db.commit()
         return jsonify({'ok': True})
     d      = request.json or {}
@@ -2735,7 +3004,10 @@ def mps_bulk_delete():
     for mid in ids:
         db.execute("DELETE FROM mps WHERE id=?", (mid,))
         db.execute("DELETE FROM mp_owners WHERE mp_id=?", (mid,))
+        db.execute("DELETE FROM emp_mps WHERE mp_id=?", (mid,))
         db.execute("UPDATE cps SET mp_id='' WHERE mp_id=?", (mid,))
+        try: db.execute("DELETE FROM cascade_links WHERE superior_mp_id=? OR subordinate_mp_id=?", (mid, mid))
+        except Exception: pass
     db.commit(); return jsonify({'deleted': len(ids)})
 
 @app.route('/api/cps/bulk_delete', methods=['POST'])
@@ -2745,6 +3017,7 @@ def cps_bulk_delete():
     for cid in ids:
         db.execute("DELETE FROM cps WHERE id=?", (cid,))
         db.execute("DELETE FROM cp_owners WHERE cp_id=?", (cid,))
+        db.execute("DELETE FROM emp_cps WHERE cp_id=?", (cid,))
     db.commit(); return jsonify({'deleted': len(ids)})
 
 # ── SIMPLE PERF IMPORT TEMPLATE ────────────────────────────────────────────
@@ -4025,6 +4298,7 @@ tbody tr:last-child td{border-bottom:none}
     <button class="tab-btn active" onclick="switchAdminTab('users',this)">&#128100; Users</button>
     <button class="tab-btn" onclick="switchAdminTab('masters',this)">&#9881; Masters</button>
     <button class="tab-btn" onclick="switchAdminTab('audit',this)">&#128203; Audit Log</button>
+    <button class="tab-btn" onclick="switchAdminTab('tabperms',this)">&#128274; Tab Permissions</button>
   </div>
 
   <!-- USERS -->
@@ -4147,6 +4421,25 @@ tbody tr:last-child td{border-bottom:none}
       </table></div>
     </div>
   </div>
+
+  <!-- TAB PERMISSIONS -->
+  <div id="admin-tab-tabperms" class="tab-panel">
+    <div style="max-width:960px;margin:0 auto;padding:24px 0">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px">
+        <div>
+          <h2 style="font-size:18px;font-weight:800;margin:0">&#128274; Tab Permissions</h2>
+          <p style="font-size:12px;color:#888;margin:4px 0 0">Control which tabs each role can see, write to, or delete from. Changes apply on next page load.</p>
+        </div>
+        <button onclick="saveTabPerms()" style="padding:9px 22px;border-radius:8px;background:#ED1C24;color:#fff;border:none;cursor:pointer;font-weight:700;font-size:13px">&#128190; Save Changes</button>
+      </div>
+      <div id="tab-perms-container" style="background:#fff;border-radius:12px;box-shadow:0 1px 8px rgba(0,0,0,.10);overflow:auto">
+        <div style="padding:24px;color:#aaa;font-style:italic">Loading permission matrix…</div>
+      </div>
+      <p style="font-size:11px;color:#aaa;margin-top:10px">&#9432; master_admin always has full access and cannot be restricted.</p>
+    </div>
+  </div>
+  <!-- end tabperms -->
+
 </div>
 
 <!-- EDIT MODAL -->
@@ -4212,6 +4505,139 @@ function switchAdminTab(name,btn){
   document.getElementById('admin-tab-'+name).classList.add('active');btn.classList.add('active');
   if(name==='audit')loadAudit();
   if(name==='masters')loadMasters(_mastersCat,document.querySelector('.cat-btn.active'));
+  if(name==='tabperms')loadTabPerms();
+}
+
+// ── TAB PERMISSIONS MATRIX ────────────────────────────────────────────────
+var _tabPermsData = []
+var TAB_META = [
+  {id:'dashboard', label:'Dashboard',        icon:'&#128202;'},
+  {id:'team',      label:'Team',             icon:'&#128101;'},
+  {id:'master',    label:'Master Setup',     icon:'&#128295;'},
+  {id:'data',      label:'Data Manager',     icon:'&#128193;'},
+  {id:'entry',     label:'Quick Entry',      icon:'&#9889;'},
+  {id:'reports',   label:'Reports',          icon:'&#128200;'},
+  {id:'mpcp',      label:'MPCP Management',  icon:'&#127919;'},
+  {id:'org',       label:'Org Tree',         icon:'&#127970;'},
+]
+var ROLE_META = [
+  {id:'master_admin', label:'Master Admin', color:'#7c3aed', locked:true},
+  {id:'dept_admin',   label:'Dept Admin',   color:'#1d4ed8', locked:false},
+  {id:'moderator',    label:'Moderator',    color:'#0369a1', locked:false},
+  {id:'user',         label:'User',         color:'#374151', locked:false},
+]
+
+function loadTabPerms(){
+  var container = document.getElementById('tab-perms-container')
+  if(!container) return
+  container.innerHTML = '<div style="padding:24px;color:#aaa;font-style:italic">Loading…</div>'
+  fetch('/api/tab_permissions')
+    .then(function(r){ return r.json() })
+    .then(function(rows){
+      if(!Array.isArray(rows)){
+        container.innerHTML = '<div style="padding:24px;color:red">Error loading permissions: '+(rows.error||'unexpected response')+'</div>'
+        return
+      }
+      _tabPermsData = rows
+      // If empty (first boot race), seed with defaults and retry once
+      if(!rows.length){
+        container.innerHTML = '<div style="padding:24px;color:#aaa;font-style:italic">Seeding defaults…</div>'
+        setTimeout(function(){ loadTabPerms() }, 1200)
+        return
+      }
+      renderTabPermsMatrix(rows)
+    })
+    .catch(function(e){ container.innerHTML = '<div style="padding:24px;color:red">Network error: '+e.message+'</div>' })
+}
+
+function renderTabPermsMatrix(rows){
+  var container = document.getElementById('tab-perms-container')
+  if(!container) return
+  // Build lookup: role+tab -> {visible,can_write,can_delete}
+  var lookup = {}
+  rows.forEach(function(r){ lookup[r.role+':'+r.tab] = r })
+
+  var html = '<table style="width:100%;border-collapse:collapse;font-size:12px">'
+  // Header row: role columns
+  html += '<thead><tr>'
+  html += '<th style="padding:12px 16px;text-align:left;background:#f8f8f8;border-bottom:2px solid #eee;width:140px;font-size:11px;color:#555;font-weight:700;text-transform:uppercase;letter-spacing:.5px">TAB</th>'
+  ROLE_META.forEach(function(role){
+    html += '<th style="padding:12px 8px;text-align:center;background:#f8f8f8;border-bottom:2px solid #eee;min-width:160px">'
+    html += '<span style="display:inline-block;padding:3px 10px;border-radius:20px;background:'+role.color+';color:#fff;font-size:10px;font-weight:700">'+role.label+'</span>'
+    if(role.locked) html += '<div style="font-size:9px;color:#aaa;margin-top:3px">always full access</div>'
+    html += '</th>'
+  })
+  html += '</tr></thead><tbody>'
+
+  // One row per tab
+  TAB_META.forEach(function(tab, ti){
+    var bg = ti%2===0 ? '#fff' : '#fafafa'
+    html += '<tr style="background:'+bg+'">'
+    html += '<td style="padding:10px 16px;border-bottom:1px solid #f0f0f0;font-weight:700;font-size:12px">'
+    html += tab.icon+' '+tab.label+'</td>'
+
+    ROLE_META.forEach(function(role){
+      var key = role.id+':'+tab.id
+      var p = lookup[key] || {visible:1,can_write:1,can_delete:0}
+      html += '<td style="padding:10px 8px;border-bottom:1px solid #f0f0f0;text-align:center">'
+      if(role.locked){
+        html += '<span style="color:#aaa;font-size:11px">&#128274; locked</span>'
+      } else {
+        html += '<div style="display:flex;flex-direction:column;gap:5px;align-items:center">'
+        // Visible toggle
+        html += '<label style="display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer">'
+        html += '<input type="checkbox" data-role="'+role.id+'" data-tab="'+tab.id+'" data-field="visible" '+(p.visible?'checked':'')+' onchange="onPermChange(this)">'
+        html += '<span style="color:#374151">Visible</span></label>'
+        // Write toggle
+        html += '<label style="display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer" id="wlabel-'+role.id+'-'+tab.id+'">'
+        html += '<input type="checkbox" data-role="'+role.id+'" data-tab="'+tab.id+'" data-field="can_write" '+(p.can_write&&p.visible?'checked':'')+' '+(p.visible?'':'disabled')+' onchange="onPermChange(this)">'
+        html += '<span style="color:#374151">Write</span></label>'
+        // Delete toggle
+        html += '<label style="display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer" id="dlabel-'+role.id+'-'+tab.id+'">'
+        html += '<input type="checkbox" data-role="'+role.id+'" data-tab="'+tab.id+'" data-field="can_delete" '+(p.can_delete&&p.visible?'checked':'')+' '+(p.visible?'':'disabled')+' onchange="onPermChange(this)">'
+        html += '<span style="color:#374151">Delete</span></label>'
+        html += '</div>'
+      }
+      html += '</td>'
+    })
+    html += '</tr>'
+  })
+
+  html += '</tbody></table>'
+  container.innerHTML = html
+}
+
+function onPermChange(el){
+  var role=el.dataset.role, tab=el.dataset.tab, field=el.dataset.field
+  // If Visible is unchecked, disable and uncheck Write + Delete
+  if(field==='visible'){
+    var on=el.checked
+    ;['can_write','can_delete'].forEach(function(f){
+      var cb = document.querySelector('[data-role="'+role+'"][data-tab="'+tab+'"][data-field="'+f+'"]')
+      if(cb){ cb.disabled=!on; if(!on) cb.checked=false }
+    })
+  }
+}
+
+function saveTabPerms(){
+  var payload = []
+  TAB_META.forEach(function(tab){
+    ROLE_META.forEach(function(role){
+      if(role.locked) return
+      var get = function(field){
+        var cb = document.querySelector('[data-role="'+role.id+'"][data-tab="'+tab.id+'"][data-field="'+field+'"]')
+        return cb ? (cb.checked?1:0) : 1
+      }
+      payload.push({role:role.id, tab:tab.id, visible:get('visible'), can_write:get('can_write'), can_delete:get('can_delete')})
+    })
+  })
+  fetch('/api/tab_permissions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+    .then(function(r){return r.json()})
+    .then(function(res){
+      if(res.ok) alert('Tab permissions saved. Changes apply on next login.')
+      else alert('Save failed: '+(res.error||'unknown error'))
+    })
+    .catch(function(){ alert('Network error saving permissions') })
 }
 function filterUsers(q){
   var rf=document.getElementById('role-filter')?.value||'';q=(q||'').toLowerCase();
@@ -4341,6 +4767,8 @@ function loadAudit(){
   var el=document.getElementById(id);if(el)el.addEventListener('click',function(e){if(e.target===this)this.classList.remove('open')});
 });
 document.addEventListener('keydown',function(e){if(e.key==='Escape'){closeEdit();closeMasterModal();closeDelModal()}});
+// Pre-load tab permissions so matrix is ready when user clicks the tab
+loadTabPerms();
 </script></body></html>"""
 
 def admin_users_data(db, current_role, current_dept):
@@ -4517,6 +4945,37 @@ def admin_toggle_user(uid2):
     db.commit(); db.close()
     status = 'enabled' if new_active else 'disabled'
     return _admin_msg(f"User {status} successfully", 'ok')
+
+# ── TAB PERMISSIONS API ──────────────────────────────────────────────────────
+@app.route('/api/tab_permissions', methods=['GET'])
+def get_tab_permissions():
+    u = session.get('mpcp_user')
+    if not u: return jsonify({'error': 'Not authenticated'}), 401
+    db = get_master_conn()
+    rows = [dict(r) for r in db.execute(
+        "SELECT * FROM tab_permissions ORDER BY role, tab").fetchall()]
+    db.close()
+    return jsonify(rows)
+
+@app.route('/api/tab_permissions', methods=['POST'])
+def save_tab_permissions():
+    err = require_role('master_admin')
+    if err: return err
+    data = request.get_json() or []
+    db = get_master_conn()
+    for row in data:
+        role = row.get('role','').strip()
+        tab  = row.get('tab','').strip()
+        if not role or not tab: continue
+        db.execute(
+            "INSERT INTO tab_permissions(role,tab,visible,can_write,can_delete) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(role,tab) DO UPDATE SET visible=excluded.visible,"
+            "can_write=excluded.can_write,can_delete=excluded.can_delete",
+            (role, tab, int(row.get('visible',1)),
+             int(row.get('can_write',1)), int(row.get('can_delete',0))))
+    log_audit('TAB_PERMS_SAVE','tab_permissions','','Saved tab permission matrix')
+    db.commit(); db.close()
+    return jsonify({'ok': True})
 
 def _admin_msg(msg, msg_type):
     u = current_user()

@@ -670,6 +670,7 @@ tbody tr:hover .row-actions{opacity:1}
     <button class="nav-tab" onclick="switchTab('team')">&#128101; Team</button>
     <button class="nav-tab tab-master-setup" onclick="switchTab('master')">&#128295; Master Setup</button>
     <button class="nav-tab" onclick="switchTab('data')">&#128193; Data Manager</button>
+    <button class="nav-tab" onclick="switchTab('entry')">&#9889; Quick Entry</button>
     <button class="nav-tab" onclick="switchTab('reports')">&#128200; Reports</button>
     <button class="nav-tab" onclick="switchTab('mpcp')">&#127919; MPCP Management</button>
     <button class="nav-tab tab-admin-only" onclick="switchTab('org')">&#127970; Org Tree</button>
@@ -707,11 +708,14 @@ tbody tr:hover .row-actions{opacity:1}
   </div>
   <div id="tab-data" class="tab-panel">
     <div class="sub-tabs">
-      <button class="sub-tab active" onclick="switchData('perf')">Performance Records</button>
-      <button class="sub-tab" onclick="switchData('cache')">FY Cache Manager</button>
-      <button class="sub-tab" onclick="switchData('bulk')">🗑 Bulk Delete</button>
+      <button class="sub-tab active" onclick="switchData('perf',this)">Performance Records</button>
+      <button class="sub-tab" onclick="switchData('cache',this)">FY Cache Manager</button>
+      <button class="sub-tab" onclick="switchData('bulk',this)">🗑 Bulk Delete</button>
     </div>
     <div id="data-content"><div class="spinner"></div></div>
+  </div>
+  <div id="tab-entry" class="tab-panel">
+    <div id="entry-content"><div class="spinner"></div></div>
   </div>
   <div id="tab-locations" class="tab-panel"><div class="spinner"></div></div>
 
@@ -811,7 +815,11 @@ async function loadAll() {
         S.authUser = me
         S.activeDept = me.active_dept || me.dept_code || null
         renderUserBadge()
-        applyRoleVisibility(me.role)
+        // Load tab permissions from DB and build lookup map
+    const rawPerms = await safeGet('/api/tab_permissions', [])
+    S.tabPerms = {}
+    if(rawPerms && rawPerms.forEach) rawPerms.forEach(function(p){ S.tabPerms[p.role+':'+p.tab] = p })
+    applyRoleVisibility(me.role)
         // Master admin with no dept selected - show dept picker overlay
         if (me.role === 'master_admin' && !S.activeDept) {
           showDeptPickerOverlay()
@@ -935,6 +943,7 @@ function renderCurrent() {
   else if(S.currentTab==='team') renderTeam()
   else if(S.currentTab==='master') renderMaster()
   else if(S.currentTab==='data') renderData()
+  else if(S.currentTab==='entry') renderQuickEntryTab()
   else if(S.currentTab==='reports') renderReport()
   else if(S.currentTab==='mpcp') renderMPCP()
   else if(S.currentTab==='org') renderOrgTab()
@@ -1036,7 +1045,7 @@ function initSearchSelects() {
   })
 }
 
-function switchData(s) { S.dataSub=s; qq('#tab-data .sub-tab').forEach(t=>t.classList.remove('active')); event.target.classList.add('active'); renderData() }
+function switchData(s,btn) { S.dataSub=s; qq('#tab-data .sub-tab').forEach(t=>t.classList.remove('active')); if(btn) btn.classList.add('active'); renderData() }
 function addReportExportBar(fy){
   const bar=document.getElementById('report-export-bar')
   if(!bar)return
@@ -1164,6 +1173,71 @@ function toggleMP(id) {
   const card=q(`#mpc-${id}`),exp=q(`#mpx-${id}`),arr=q(`#arr-${id}`)
   const open=exp.classList.toggle('open')
   card.classList.toggle('expanded',open); arr.textContent=open?'▲':'▼'
+}
+
+function toggleHODRollup(){
+  const body=q('#hod-rollup-body'), arr=q('#hod-rollup-arr')
+  if(!body) return
+  const open = body.style.display==='none'
+  body.style.display = open ? '' : 'none'
+  if(arr) arr.innerHTML = open ? '&#9650;' : '&#9660;'
+}
+
+function renderHODRollup(data){
+  const body = q('#hod-rollup-body')
+  if(!body) return
+  if(!data || !data.mp_rollups || !data.mp_rollups.length){
+    body.innerHTML = '<div class="card-body"><p class="text-xs text-muted italic">No HOD cascade delegations found. Publish your MPCP tree as HOD and set "Delegate to" on CPs to create delegation links.</p></div>'
+    return
+  }
+  let html = '<div class="card-body" style="padding:0">'
+  data.mp_rollups.forEach(function(mp){
+    const p = mp.direct_perf || {}
+    const pct = p.pct_compliant
+    html += '<div style="border-bottom:1px solid var(--border);padding:12px 16px">'
+    html += '<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">'
+    html += '<span class="ref-badge">'+esc(mp.ref)+'</span>'
+    html += '<span style="font-weight:700;font-size:13px;flex:1">'+esc(mp.title)+'</span>'
+    if(pct!=null) html += '<span style="font-weight:900;color:'+pc(pct)+'">'+pct+'%</span>'
+    if(mp.cascade_count) html += '<span class="badge" style="background:#d97706;color:#fff;font-size:9px">'+mp.cascade_count+' delegated</span>'
+    html += '</div>'
+    // Delegations
+    if(mp.delegations && mp.delegations.length){
+      html += '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px">'
+      mp.delegations.forEach(function(d){
+        const dp = d.perf_summary || {}
+        const dpct = dp.pct_compliant
+        html += '<div style="background:var(--bg-2);border-radius:8px;padding:10px;border:1px solid var(--border)">'
+        html += '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">'
+        html += '<div class="avatar avatar-sm" style="background:var(--accent)20;color:var(--accent);font-size:9px;font-weight:900">'+av(d.sub_name)+'</div>'
+        html += '<div><p style="font-size:11px;font-weight:700">'+esc(d.sub_name)+'</p>'
+        html += '<p style="font-size:9px;color:var(--muted)">'+esc(d.sub_code)+'</p></div>'
+        if(dpct!=null) html += '<span style="margin-left:auto;font-weight:900;font-size:13px;color:'+pc(dpct)+'">'+dpct+'%</span>'
+        html += '</div>'
+        html += '<div style="font-size:10px;color:var(--muted)">'
+        html += '<span class="ref-badge ref-badge-blue" style="font-size:8px">'+esc(d.sub_mp_ref)+'</span> '
+        html += esc(d.sub_mp_title||'')
+        if(d.sub_cp_count) html += ' <span style="color:var(--muted)">· '+d.sub_cp_count+' CPs</span>'
+        html += '</div>'
+        if(dp.total){
+          html += '<div class="kpi-bar mt-6"><div class="kpi-bar-fill" style="width:'+Math.min(dpct||0,100)+'%;background:'+pc(dpct)+'"></div></div>'
+          html += '<div style="font-size:9px;margin-top:3px;display:flex;gap:6px">'
+          html += '<span style="color:var(--green)">✓'+dp.compliant+'</span>'
+          html += '<span style="color:var(--red)">✗'+dp.non_compliant+'</span>'
+          html += '<span style="color:var(--muted)">/'+dp.total+'</span></div>'
+        } else {
+          html += '<p style="font-size:9px;color:var(--muted);margin-top:4px">No perf data yet</p>'
+        }
+        html += '</div>'
+      })
+      html += '</div>'
+    } else {
+      html += '<p style="font-size:11px;color:var(--muted);font-style:italic">No delegations set for this MP. In MPCP Creator, set "Delegate to" on CPs under this MP.</p>'
+    }
+    html += '</div>'
+  })
+  html += '</div>'
+  body.innerHTML = html
 }
 
 // ── TEAM ─────────────────────────────────────────────────────────────────────
@@ -1609,39 +1683,45 @@ async function pickDeptAndLoad(deptCode) {
 }
 
 
+// Map tab onclick arg -> tab DOM id suffix and nav-tab class selector
+var TAB_NAV_MAP = {
+  dashboard: { selector: 'button.nav-tab[onclick*="dashboard"]' },
+  team:      { selector: 'button.nav-tab[onclick*="team"]' },
+  master:    { selector: 'button.nav-tab[onclick*="master"]' },
+  data:      { selector: 'button.nav-tab[onclick*="data"]' },
+  entry:     { selector: 'button.nav-tab[onclick*="entry"]' },
+  reports:   { selector: 'button.nav-tab[onclick*="reports"]' },
+  mpcp:      { selector: 'button.nav-tab[onclick*="mpcp"]' },
+  org:       { selector: 'button.nav-tab[onclick*="org"]' },
+}
+
+// S.tabPerms is loaded at startup from /api/tab_permissions
+// It is a lookup: { 'role:tab': {visible,can_write,can_delete} }
+function getTabPerm(tab, field){
+  const role = S.authUser && S.authUser.role || 'user'
+  if(role === 'master_admin') return 1  // master_admin always full access
+  const key = role + ':' + tab
+  const p = S.tabPerms && S.tabPerms[key]
+  if(!p) return field === 'visible' ? 1 : 0  // default: visible, no write/delete
+  return p[field] || 0
+}
+
 function applyRoleVisibility(role) {
-  const isMaster    = role === 'master_admin'
-  const isDeptAdmin = role === 'dept_admin'
-  const isMod       = role === 'moderator'
-  const isUser      = role === 'user'
-  const canSeeMaster = isMaster || isDeptAdmin || isMod
+  const isMaster = role === 'master_admin'
 
-  // Master Setup tab (single tab, class tab-master-setup): everyone except user
-  qq('.tab-master-setup').forEach(function(el){
-    el.style.display = canSeeMaster ? '' : 'none'
-  })
-  // Also handle legacy tab-admin-only / tab-mod-only if still present
-  qq('.tab-admin-only').forEach(function(el){
-    const oc = el.getAttribute('onclick') || ''
-    if (oc.includes("'org'")) {
-      el.style.display = (isMaster || isDeptAdmin) ? '' : 'none'
-    } else {
-      el.style.display = canSeeMaster ? '' : 'none'
-    }
+  // Apply visibility for each tab using DB-driven permissions
+  Object.keys(TAB_NAV_MAP).forEach(function(tabId){
+    const visible = getTabPerm(tabId, 'visible')
+    const btn = document.querySelector(TAB_NAV_MAP[tabId].selector)
+    if(btn) btn.style.display = visible ? '' : 'none'
   })
 
-  // Org & Cascade: admin + dept_admin only
-  qq('.tab-admin-only').forEach(function(el){
-    const oc = el.getAttribute('onclick') || ''
-    if (oc.includes("'org'")) el.style.display = (isMaster || isDeptAdmin) ? '' : 'none'
-  })
-
-  // Sub-tabs inside Master Setup: Users/Departments = admin only
+  // Sub-tabs inside Master Setup: Users/Departments = admin only (always, not DB-controlled)
   setTimeout(function(){
     qq('.sub-tab').forEach(function(el){
       const oc = el.getAttribute('onclick') || ''
-      if (oc.includes("'users'") || oc.includes("'departments'")) {
-        el.style.display = (isMaster || isDeptAdmin) ? '' : 'none'
+      if(oc.includes("'users'") || oc.includes("'departments'")){
+        el.style.display = (isMaster || role==='dept_admin') ? '' : 'none'
       }
     })
     qq('.master-admin-only').forEach(function(el){
@@ -2503,6 +2583,291 @@ async function uploadPerfSimple(input) {
 let _qMode = 'count'; // 'count' | 'percent'
 let _qFY = ''; let _qMonth = '';
 
+// ── INLINE QUICK ENTRY TAB ───────────────────────────────────────────────
+// Renders a persistent inline form (not modal) for daily perf entry.
+// For user/moderator roles, pre-filters to their own employee + assigned CPs.
+function renderQuickEntryTab(){
+  const container = q('#entry-content')
+  if(!container) return
+  container.innerHTML = renderQuickEntry()
+  const today = typeof todayISO==='function' ? todayISO() : new Date().toISOString().slice(0,10)
+  if(typeof fyFromDate==='function'){
+    fyFromDate(today).then(function(fyData){
+      if(fyData){
+        window._qFY=fyData.fy; window._qMonth=fyData.bs_month; window._qQ=fyData.quarter||''
+        var s=function(id,v){var el=document.getElementById(id);if(el)el.value=v}
+        s('qe-fy',window._qFY); s('qe-month',window._qMonth)
+      }
+    })
+  }
+}
+
+function renderQuickEntry(){
+  const canWrite = getTabPerm('entry','can_write')
+  const role = S.authUser && S.authUser.role || 'user'
+  const myEmpCode = S.authUser && S.authUser.emp_code || ''
+  const isSelf = role === 'user' || role === 'moderator'
+  const myEmp = isSelf ? (S.employees||[]).find(function(e){ return e.emp_code === myEmpCode }) : null
+
+  // Pre-build all options as plain strings — no complex expressions inside template literals
+  const empOpts = isSelf && myEmp
+    ? '<option value="'+esc(myEmp.emp_code)+'" selected>'+esc(myEmp.name)+' — '+esc(myEmp.emp_code)+'</option>'
+    : (S.employees||[]).map(function(e){
+        return '<option value="'+esc(e.emp_code||'')+'">'+esc(e.name)+' — '+esc(e.emp_code||'')+'</option>'
+      }).join('')
+
+  const myCPs = isSelf && myEmp
+    ? (S.cps||[]).filter(function(c){ return (c.owner_ids||[]).includes(myEmp.id) })
+    : (S.cps||[])
+
+  const mpRefSet = []
+  myCPs.forEach(function(c){
+    const mp = (S.mps||[]).find(function(m){ return m.id===c.mp_id })
+    if(mp && mpRefSet.indexOf(mp.ref)===-1) mpRefSet.push(mp.ref)
+  })
+  const mpOpts = mpRefSet.map(function(ref){
+    const mp = (S.mps||[]).find(function(m){ return m.ref===ref })
+    return '<option value="'+esc(ref)+'">['+esc(ref)+'] '+esc(mp?(mp.title||'').slice(0,40):ref)+'</option>'
+  }).join('')
+
+  const cpOpts = myCPs.map(function(cp){
+    const mp = (S.mps||[]).find(function(m){ return m.id===cp.mp_id })
+    return '<option value="'+esc(cp.ref)+'">['+esc(cp.ref)+'] '+esc((cp.title||'').slice(0,55))+'</option>'
+  }).join('')
+
+  const units = typeof UNITS!=='undefined' ? UNITS : ['%','Days','Hours','Count','Nos','Trips','Tons']
+  const unitOpts = units.map(function(u){ return '<option>'+u+'</option>' }).join('')
+
+  const today = typeof todayISO==='function' ? todayISO() : new Date().toISOString().slice(0,10)
+
+  // Build recent entries rows
+  var recentRows = S.perf.slice().reverse().slice(0,50)
+  if(isSelf && myEmpCode) recentRows = recentRows.filter(function(p){ return p.emp_code===myEmpCode })
+  recentRows = recentRows.slice(0,30)
+  const recentHtml = recentRows.length ? recentRows.map(function(p){
+    return '<tr>'
+      +'<td class="font-bold">'+esc(p.bs_month||'')+' '+esc(p.fy||'')+'</td>'
+      +'<td><span class="emp-code">'+esc(p.emp_code||'—')+'</span></td>'
+      +'<td><span class="ref-badge ref-badge-blue">'+esc(p.cp_ref||'')+'</span></td>'
+      +'<td style="text-align:right;font-weight:700">'+(p.total||0)+'</td>'
+      +'<td style="text-align:right;color:var(--green);font-weight:700">'+(p.compliant||0)+'</td>'
+      +'<td style="text-align:right;color:var(--green)">'+(+(p.pct_compliant||0)).toFixed(1)+'%</td>'
+      +'<td style="text-align:right;color:var(--red)">'+(p.non_compliant||0)+'</td>'
+      +'<td>'+statusBadge(p.status)+'</td>'
+      +'<td style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)">'+esc(p.notes||'')+'</td>'
+      +'</tr>'
+  }).join('')
+  : '<tr><td colspan="9" style="text-align:center;padding:20px;color:var(--muted);font-style:italic">No entries yet.</td></tr>'
+
+  const noWriteMsg = !canWrite
+    ? '<div class="info-box" style="border-color:#fcd34d;background:#fffbeb;margin-bottom:16px"><p>&#9888; You have <strong>read-only</strong> access to Data Manager. Contact your admin to enable write access.</p></div>'
+    : ''
+  const selfNote = isSelf && myEmp
+    ? '<p style="font-size:10px;color:var(--muted);margin-top:4px">Showing your assigned checking points only.</p>'
+    : ''
+  const empDisabled = isSelf ? ' disabled' : ''
+  const saveDisabled = !canWrite ? ' disabled style="opacity:0.5;cursor:not-allowed"' : ''
+  const recentLabel = isSelf ? '(Yours)' : '(All)'
+
+  return (
+    '<div style="max-width:740px;margin:0 auto">'
+    + noWriteMsg
+    + '<div class="card">'
+    + '<div class="card-head" style="background:linear-gradient(135deg,var(--accent)15,transparent)">'
+    + '<div>'
+    + '<p style="font-size:15px;font-weight:800">&#9889; Quick Performance Entry</p>'
+    + '<p style="font-size:11px;color:var(--muted);margin-top:2px">'
+    + (isSelf ? 'Enter your daily checking point results below.' : 'Enter performance data for any employee.')
+    + '</p></div></div>'
+    + '<div class="card-body" style="padding:20px">'
+
+    // Row 1: Date / FY / Month
+    + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:14px">'
+    + '<div class="form-group" style="margin:0"><label class="form-label">Date *</label>'
+    + '<input type="date" id="qe-date" class="form-input" value="'+today+'" onchange="qeUpdateFY(this.value)"></div>'
+    + '<div class="form-group" style="margin:0"><label class="form-label">Fiscal Year</label>'
+    + '<input type="text" id="qe-fy" class="form-input" value="'+esc(S.currentFY||'')+'" readonly style="background:var(--bg-2);color:var(--text);font-weight:700"></div>'
+    + '<div class="form-group" style="margin:0"><label class="form-label">BS Month</label>'
+    + '<input type="text" id="qe-month" class="form-input" value="" readonly style="background:var(--bg-2);color:var(--text)"></div>'
+    + '</div>'
+
+    // Row 2: Employee
+    + '<div class="form-group" style="margin-bottom:14px"><label class="form-label">Employee *</label>'
+    + '<select id="qe-emp" class="form-select"'+empDisabled+' onchange="qeInlineFilterCPs()">'
+    + '<option value="">— Select Employee —</option>'+empOpts+'</select>'
+    + selfNote+'</div>'
+
+    // Row 3: MP + CP
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">'
+    + '<div class="form-group" style="margin:0"><label class="form-label">Managing Point</label>'
+    + '<select id="qe-mp" class="form-select" onchange="qeInlineFilterCPs()">'
+    + '<option value="">— All MPs —</option>'+mpOpts+'</select></div>'
+    + '<div class="form-group" style="margin:0"><label class="form-label">Checking Point *</label>'
+    + '<select id="qe-cp" class="form-select" onchange="qeInlineLoadTarget()">'
+    + '<option value="">— Select CP —</option>'+cpOpts+'</select></div>'
+    + '</div>'
+
+    // Target box
+    + '<div id="qe-target-info" class="info-box hidden" style="margin-bottom:14px"></div>'
+
+    // Row 4: Counts
+    + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:14px">'
+    + '<div class="form-group" style="margin:0"><label class="form-label">Total Count *</label>'
+    + '<input type="number" id="qe-total" class="form-input" min="0" placeholder="e.g. 100" oninput="qeAutoCalc()"></div>'
+    + '<div class="form-group" style="margin:0"><label class="form-label">&#10003; Compliant</label>'
+    + '<input type="number" id="qe-valb" class="form-input" min="0" placeholder="e.g. 90" oninput="qeAutoCalc()"></div>'
+    + '<div class="form-group" style="margin:0"><label class="form-label">Unit</label>'
+    + '<select id="qe-unit" class="form-select">'+unitOpts+'</select></div>'
+    + '</div>'
+
+    // Row 5: Auto-calc
+    + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:12px;margin-bottom:14px">'
+    + '<div class="form-group" style="margin:0"><label class="form-label">% Compliant</label>'
+    + '<input type="text" id="qe-pct-c" class="form-input" readonly style="background:#f0fdf4;color:#16a34a;font-weight:700;text-align:center"></div>'
+    + '<div class="form-group" style="margin:0"><label class="form-label">&#10007; Non-Compliant</label>'
+    + '<input type="text" id="qe-nc" class="form-input" readonly style="background:#fff0f0;color:#ed1c24;text-align:center"></div>'
+    + '<div class="form-group" style="margin:0"><label class="form-label">% NC</label>'
+    + '<input type="text" id="qe-pct-nc" class="form-input" readonly style="background:#fff0f0;color:#ed1c24;text-align:center"></div>'
+    + '<div class="form-group" style="margin:0"><label class="form-label">Status</label>'
+    + '<input type="text" id="qe-status" class="form-input" readonly style="font-weight:700;text-align:center"></div>'
+    + '</div>'
+
+    // Row 6: Metric + Notes
+    + '<div style="display:grid;grid-template-columns:1fr 2fr;gap:12px;margin-bottom:20px">'
+    + '<div class="form-group" style="margin:0"><label class="form-label">Metric / KPI</label>'
+    + '<input type="text" id="qe-metric" class="form-input" placeholder="e.g. Delivery Rate"></div>'
+    + '<div class="form-group" style="margin:0"><label class="form-label">Notes</label>'
+    + '<input type="text" id="qe-notes" class="form-input" placeholder="Optional notes"></div>'
+    + '</div>'
+
+    // Buttons
+    + '<div style="display:flex;gap:10px;align-items:center">'
+    + '<button class="btn btn-primary"'+saveDisabled+' onclick="qeInlineSave()">&#128190; Save Entry</button>'
+    + '<button class="btn btn-ghost btn-sm" onclick="qeInlineClear()">&#10005; Clear Form</button>'
+    + '<div id="qe-inline-msg" style="font-size:12px;font-weight:700;margin-left:8px"></div>'
+    + '</div>'
+    + '</div></div>'
+
+    // Recent entries
+    + '<div class="card" style="margin-top:16px">'
+    + '<div class="card-head"><p>Recent Entries '+recentLabel+'</p></div>'
+    + '<div style="overflow-x:auto"><table>'
+    + '<thead><tr>'
+    + '<th>Month / FY</th><th>Employee</th><th>CP</th><th>Total</th>'
+    + '<th style="color:var(--green)">&#10003; C</th><th style="color:var(--green)">% C</th>'
+    + '<th style="color:var(--red)">&#10007; NC</th><th>Status</th><th>Notes</th>'
+    + '</tr></thead>'
+    + '<tbody>'+recentHtml+'</tbody>'
+    + '</table></div></div>'
+    + '</div>'
+  )
+}
+
+function qeInlineFilterCPs(){
+  const empCode = q('#qe-emp')?.value
+  const mpRef   = q('#qe-mp')?.value
+  const cpEl    = q('#qe-cp')
+  if(!cpEl) return
+
+  const role = S.authUser?.role||'user'
+  const isSelf = role==='user'||role==='moderator'
+  const myEmp = empCode ? (S.employees||[]).find(function(e){return e.emp_code===empCode}) : null
+
+  let cps = S.cps||[]
+  if(isSelf && myEmp) cps = cps.filter(function(c){ return (c.owner_ids||[]).includes(myEmp.id) })
+  if(mpRef) cps = cps.filter(function(c){
+    const mp=(S.mps||[]).find(function(m){return m.id===c.mp_id})
+    return mp && mp.ref===mpRef
+  })
+
+  cpEl.innerHTML = '<option value="">— Select CP —</option>'
+    + cps.map(function(cp){
+      return `<option value="${esc(cp.ref)}" data-target="${esc(cp.target||'')}">`
+        +`[${esc(cp.ref)}] ${esc((cp.title||'').slice(0,55))}</option>`
+    }).join('')
+}
+
+function qeInlineLoadTarget(){
+  const ref = q('#qe-cp')?.value
+  const cp  = (S.cps||[]).find(function(c){ return c.ref===ref })
+  const box = q('#qe-target-info')
+  if(!box) return
+  if(cp && cp.target){
+    box.classList.remove('hidden')
+    box.innerHTML = `Target for <strong>${esc(ref)}</strong>: <strong style="color:#ED1C24">${esc(cp.target)}</strong>`
+  } else {
+    box.classList.add('hidden')
+  }
+}
+
+function qeInlineClear(){
+  const ids = ['qe-total','qe-valb','qe-nc','qe-pct-c','qe-pct-nc','qe-status','qe-metric','qe-notes']
+  ids.forEach(function(id){ const el=q('#'+id); if(el) el.value='' })
+  const box = q('#qe-target-info'); if(box) box.classList.add('hidden')
+  const msg = q('#qe-inline-msg'); if(msg) msg.textContent=''
+}
+
+async function qeInlineSave(){
+  const dateEl   = document.getElementById('qe-date')
+  const empEl    = document.getElementById('qe-emp')
+  const cpEl     = document.getElementById('qe-cp')
+  const mpEl     = document.getElementById('qe-mp')
+  const totalEl  = document.getElementById('qe-total')
+  const valbEl   = document.getElementById('qe-valb')
+  const unitEl   = document.getElementById('qe-unit')
+  const metricEl = document.getElementById('qe-metric')
+  const notesEl  = document.getElementById('qe-notes')
+  const msgEl    = document.getElementById('qe-inline-msg')
+
+  const date     = dateEl  ? dateEl.value  : ''
+  const empCode  = empEl   ? empEl.value   : ''
+  const cpRef    = cpEl    ? cpEl.value    : ''
+  const mpRef    = mpEl    ? mpEl.value    : ''
+  const unit     = unitEl  ? unitEl.value  : '%'
+  const metric   = metricEl? metricEl.value: ''
+  const notes    = notesEl ? notesEl.value : ''
+  const total    = parseInt(totalEl ? totalEl.value : 0) || 0
+  const compliant= parseInt(valbEl  ? valbEl.value  : 0) || 0
+
+  if(!date||!empCode||!cpRef){ toast('Fill Date, Employee and CP','err'); return }
+  if(total<=0){ toast('Total must be > 0','err'); return }
+
+  // If FY not yet detected, auto-detect now before saving
+  if(!window._qFY && date){
+    try {
+      const fyData = await fyFromDate(date)
+      if(fyData){ window._qFY=fyData.fy; window._qMonth=fyData.bs_month }
+    } catch(e){}
+  }
+  if(!window._qFY){ toast('FY not detected — check date','err'); return }
+
+  const pct_c = total>0 ? +(compliant/total*100).toFixed(1) : 0
+  const body = {
+    date, emp_code:empCode, cp_ref:cpRef, mp_ref,
+    total, compliant, pct_achieved:pct_c, unit, metric, notes,
+    fy:window._qFY, bs_month:window._qMonth||'', mode:'replace', overwrite:false
+  }
+
+  if(msgEl){ msgEl.textContent='Saving…'; msgEl.style.color='var(--muted)' }
+
+  try {
+    const r    = await fetch('/api/perf/quick',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    const data = await r.json()
+    if(data.error){ toast(data.error,'err'); if(msgEl){msgEl.textContent='⚠ '+data.error;msgEl.style.color='var(--red)'} return }
+    const msg = '✓ Saved — '+data.bs_month+' '+data.fy+' | '+data.pct_compliant+'% compliant'
+    toast(msg,'ok')
+    if(msgEl){ msgEl.textContent=msg; msgEl.style.color='var(--green)' }
+    qeInlineClear()
+    await loadAll()
+    // Re-render into the correct container based on current tab
+    if(S.currentTab==='entry') renderQuickEntryTab()
+    else { S.dataSub='quickentry'; renderData() }
+  } catch(e){
+    toast('Save failed: '+e.message,'err')
+    if(msgEl){ msgEl.textContent='⚠ '+e.message; msgEl.style.color='var(--red)' }
+  }
+}
+
 async function openQuickEntry() {
   const today = todayISO();
   const fyData = await fyFromDate(today);
@@ -2868,7 +3233,7 @@ function openNewFY(){
     }}]
   )
 }
-function openCachePanel(){switchTab('data');S.dataSub='cache';qq('#tab-data .sub-tab').forEach((t,i)=>{t.classList.toggle('active',i===1)});renderData()}
+function openCachePanel(){switchTab('data');S.dataSub='cache';qq('#tab-data .sub-tab').forEach(function(t){t.classList.toggle('active',t.getAttribute('onclick')&&t.getAttribute('onclick').includes("'cache'"))});renderData()}
 async function toggleFYLock(fy){
   const r=await api.post(`/api/cache/${encodeURIComponent(fy)}/lock`,{})
   toast(r.locked?`FY ${fy} locked`:`FY ${fy} unlocked`,'ok');await loadAll()
@@ -4817,9 +5182,10 @@ function _findCreatorNode(id, nodes){
 }
 
 // ── Searchable combobox ───────────────────────────────────────────────────
-// Renders a text input + dropdown list. Items = [{label, value, sub}].
-// onSelect(value, item) is called when user picks one.
-// A "+ Create: …" option appears when nothing matches.
+// Combobox — dropdown uses position:fixed to escape overflow:hidden ancestors.
+// Selection uses a global pending-pick so blur never races with click.
+var _comboPendingPick = null  // {nid, field, value, label, meta}
+
 function _comboHtml(nid, field, placeholder, currentVal, currentLabel){
   const inputId = 'cb-'+nid+'-'+field
   const listId  = 'cbl-'+nid+'-'+field
@@ -4829,16 +5195,19 @@ function _comboHtml(nid, field, placeholder, currentVal, currentLabel){
       placeholder="${esc(placeholder)}" value="${esc(currentLabel||currentVal)}"
       onfocus="creatorComboOpen('${nid}','${field}')"
       oninput="creatorComboFilter('${nid}','${field}',this.value)"
-      onblur="setTimeout(function(){creatorComboClose('${nid}','${field}')},180)">
-    <div id="${listId}" class="creator-combo-list" style="display:none;position:absolute;left:0;right:0;top:30px;
-      background:var(--bg-2);border:1.5px solid var(--accent);border-radius:6px;z-index:999;
-      max-height:180px;overflow-y:auto;box-shadow:0 4px 16px rgba(0,0,0,.18)">
+      onblur="creatorComboOnBlur('${nid}','${field}')">
+    <div id="${listId}" class="creator-combo-list" style="display:none;position:fixed;
+      background:var(--bg-2);border:1.5px solid var(--accent);border-radius:6px;z-index:99999;
+      max-height:220px;overflow-y:auto;box-shadow:0 4px 24px rgba(0,0,0,.35)">
     </div>
   </div>`
 }
 function _comboItems(nid, field){
   return (S._comboCache && S._comboCache[nid+'-'+field]) || []
 }
+// Lookup table: stores matched items by listId so onmousedown can reference by index
+// This avoids JSON.stringify inside HTML attributes (breaks on objects with quotes)
+var _comboMatchCache = {}
 function creatorComboOpen(nid, field){
   creatorComboFilter(nid, field, document.getElementById('cb-'+nid+'-'+field)?.value || '')
 }
@@ -4846,29 +5215,64 @@ function creatorComboFilter(nid, field, q){
   const listEl = document.getElementById('cbl-'+nid+'-'+field)
   const inEl   = document.getElementById('cb-'+nid+'-'+field)
   if(!listEl || !inEl) return
+  const rect = inEl.getBoundingClientRect()
+  listEl.style.left  = rect.left + 'px'
+  listEl.style.top   = (rect.bottom + 2) + 'px'
+  listEl.style.width = rect.width + 'px'
   const items = _comboItems(nid, field)
   const ql = q.trim().toLowerCase()
   const matched = ql ? items.filter(function(it){ return it.label.toLowerCase().includes(ql) || (it.sub||'').toLowerCase().includes(ql) }) : items
-  let html = matched.slice(0,40).map(function(it){
-    return `<div class="creator-combo-item" style="padding:6px 10px;cursor:pointer;font-size:11px;
-      border-bottom:1px solid var(--border)"
-      onmousedown="creatorComboPick('${nid}','${field}',${JSON.stringify(it.value)},${JSON.stringify(it.label)},${JSON.stringify(it.meta||null)})">
-      <span style="color:var(--text)">${esc(it.label)}</span>
-      ${it.sub ? '<span style="color:var(--muted);font-size:9px;margin-left:4px">'+esc(it.sub)+'</span>' : ''}
-    </div>`
+  const cacheKey = nid+':'+field
+  // Store matched items + free-text option in lookup table, referenced by index in HTML
+  const matchList = matched.slice(0,40).map(function(it){ return {value:it.value, label:it.label, meta:it.meta||null} })
+  if(ql) matchList.push({value:q, label:q, meta:null, isNew:true})
+  _comboMatchCache[cacheKey] = matchList
+  let html = matched.slice(0,40).map(function(it, idx){
+    return '<div class="creator-combo-item" style="padding:6px 10px;cursor:pointer;font-size:11px;border-bottom:1px solid var(--border)" onmousedown="creatorComboPickIdx(\'' + nid + '\',\'' + field + '\',' + idx + ')">'
+      + '<span style="color:var(--text)">' + esc(it.label) + '</span>'
+      + (it.sub ? '<span style="color:var(--muted);font-size:9px;margin-left:4px">' + esc(it.sub) + '</span>' : '')
+      + '</div>'
   }).join('')
   if(ql){
-    html += `<div class="creator-combo-item" style="padding:6px 10px;cursor:pointer;font-size:11px;color:var(--accent)"
-      onmousedown="creatorComboPick('${nid}','${field}',${JSON.stringify(q)},${JSON.stringify(q)},null)">
-      + Create new: <strong>${esc(q)}</strong>
-    </div>`
+    const newIdx = matched.slice(0,40).length
+    html += '<div class="creator-combo-item" style="padding:6px 10px;cursor:pointer;font-size:11px;color:var(--accent)" onmousedown="creatorComboPickIdx(\'' + nid + '\',\'' + field + '\',' + newIdx + ')">'
+      + '+ Create new: <strong>' + esc(q) + '</strong></div>'
   }
   listEl.innerHTML = html || '<div style="padding:8px 10px;font-size:11px;color:var(--muted)">No matches</div>'
   listEl.style.display = 'block'
 }
+function creatorComboPickIdx(nid, field, idx){
+  const cacheKey = nid+':'+field
+  const item = _comboMatchCache[cacheKey] && _comboMatchCache[cacheKey][idx]
+  if(!item) return
+  _comboPendingPick = {nid:nid, field:field, value:item.value, label:item.label, meta:item.meta}
+}
 function creatorComboClose(nid, field){
   const listEl = document.getElementById('cbl-'+nid+'-'+field)
   if(listEl) listEl.style.display = 'none'
+}
+function creatorComboOnBlur(nid, field){
+  // Tiny delay so mousedown sets _comboPendingPick before we read it
+  setTimeout(function(){
+    const pick = _comboPendingPick
+    _comboPendingPick = null
+    creatorComboClose(nid, field)
+    if(pick && pick.nid === nid && pick.field === field){
+      // User clicked a dropdown item — use that pick
+      creatorComboPick(pick.nid, pick.field, pick.value, pick.label, pick.meta)
+    } else {
+      // User tabbed/clicked away without picking — save whatever they typed
+      const inEl = document.getElementById('cb-'+nid+'-'+field)
+      if(!inEl) return
+      const val = inEl.value.trim()
+      if(!val) return
+      const n = _findCreatorNode(nid)
+      if(!n) return
+      if(field === 'text') n.text = val
+      else if(field === 'owner'){ n.ownerCode = val; n.ownerName = val }
+      _refreshPerfBadge(nid)
+    }
+  }, 80)
 }
 function creatorComboPick(nid, field, value, label, meta){
   const inEl = document.getElementById('cb-'+nid+'-'+field)
@@ -4889,15 +5293,16 @@ function creatorComboPick(nid, field, value, label, meta){
     n.ownerCode = meta && meta.emp_code ? meta.emp_code : value
     n.ownerName = label
   }
+  _refreshPerfBadge(nid)
 }
 function _loadComboItems(nid, field, kind){
   if(!S._comboCache) S._comboCache = {}
   const key = nid+'-'+field
   if(S._comboCache[key]) return
   // Load from lookup endpoint or use existing S.mps/S.cps/S.employees
-  if(field==='owner'){
+  if(field==='owner' || field==='delegate'){
     S._comboCache[key] = (S.employees||[]).map(function(e){
-      return {label:e.name||e.emp_code, value:e.emp_code, sub:e.emp_code, meta:{emp_code:e.emp_code}}
+      return {label:e.name||e.emp_code, value:e.id, sub:e.emp_code, meta:{emp_code:e.emp_code, emp_id:e.id}}
     })
   } else if(kind==='role'){
     S._comboCache[key] = (S.roles||[]).map(function(r){ return {label:r.name||r.code, value:r.code, sub:r.code, meta:r} })
@@ -4949,7 +5354,11 @@ function renderMpcpCreator(){
   // Pre-load combo items for all nodes
   ;(function preload(nodes){ nodes.forEach(function(n){
     _loadComboItems(n.id, 'text', n.kind)
-    if(n.kind==='cp') _loadComboItems(n.id, 'owner', 'emp')
+    if(n.kind==='cp'){
+      _loadComboItems(n.id, 'owner', 'emp')
+      const isHOD = S.authUser && (S.authUser.level===1 || S.authUser.level==='1')
+      if(isHOD) _loadComboItems(n.id, 'delegate', 'emp')
+    }
     preload(n.children)
   }) })(S.creatorTree)
 }
@@ -4970,7 +5379,7 @@ function _renderCreatorNodes(nodes, path, depth){
       const hasTarget = n.targetVal && String(n.targetVal).trim()
       const hasOwner  = n.ownerCode && n.ownerCode.trim()
       const ready = hasTarget && hasOwner
-      perfBadge = `<span title="Perf ready: target + owner set" style="font-size:9px;padding:1px 5px;border-radius:4px;
+      perfBadge = `<span class="perf-badge" title="Perf ready: target + owner set" style="font-size:9px;padding:1px 5px;border-radius:4px;
         background:${ready?'#dcfce7':'#fef9c3'};color:${ready?'#15803d':'#854d0e'}">
         ${ready ? '✓ Perf Ready' : '⚠ Incomplete'}</span>`
     }
@@ -5007,6 +5416,13 @@ function _renderCreatorNodes(nodes, path, depth){
       // Report source
       html += `<input class="form-input" style="width:90px;height:28px;font-size:11px" placeholder="Report source"
         value="${esc(n.source||'')}" onchange="creatorSet('${n.id}','source',this.value)">`
+      // HOD Delegation: show 'Delegate to' employee picker only for HOD (level=1)
+      const isHOD = S.authUser && (S.authUser.level===1 || S.authUser.level==='1')
+      if(isHOD){
+        const delegateLabel = n.delegateName || (n.delegateId ? '…' : '')
+        html += `<div style="font-size:9px;color:#d97706;flex-shrink:0;font-weight:700">▼ Delegate:</div>`
+        html += _comboHtml(n.id, 'delegate', 'Assign to employee…', n.delegateId||'', delegateLabel)
+      }
       html += perfBadge
     }
 
@@ -5026,20 +5442,40 @@ function _renderCreatorNodes(nodes, path, depth){
 // ── Setters ───────────────────────────────────────────────────────────────
 function creatorSet(id, field, val){
   const n = _findCreatorNode(id)
-  if(n) n[field] = val
+  if(!n) return
+  n[field] = val
+  _refreshPerfBadge(id)
 }
 function creatorSetText(id, val){ creatorSet(id,'text',val) }
 function creatorSetOwner(id, val){ creatorSet(id,'ownerCode',val.trim()) }
+function _refreshPerfBadge(id){
+  const n = _findCreatorNode(id)
+  if(!n || n.kind !== 'cp') return
+  const hasTarget = n.targetVal && String(n.targetVal).trim()
+  const hasOwner  = n.ownerCode && n.ownerCode.trim()
+  const ready = hasTarget && hasOwner
+  const row = document.querySelector('.creator-row[data-id="'+id+'"]')
+  if(!row) return
+  const badge = row.querySelector('.perf-badge')
+  if(!badge) return
+  badge.style.background = ready ? '#dcfce7' : '#fef9c3'
+  badge.style.color       = ready ? '#15803d' : '#854d0e'
+  badge.textContent       = ready ? '✓ Perf Ready' : '⚠ Incomplete'
+}
 function creatorAddRole(){
   _ensureCreatorTree()
   S.creatorTree.push(_newCreatorNode('role'))
   renderMpcpCreator()
+  var rows = document.querySelectorAll('.creator-row')
+  if(rows.length) rows[rows.length-1].scrollIntoView({behavior:'smooth', block:'nearest'})
 }
 function creatorAddChild(parentId){
   const parent = _findCreatorNode(parentId)
   if(!parent) return
   parent.children.push(_newCreatorNode(parent.kind==='role' ? 'mp' : 'cp'))
   renderMpcpCreator()
+  var rows = document.querySelectorAll('.creator-row')
+  if(rows.length) rows[rows.length-1].scrollIntoView({behavior:'smooth', block:'nearest'})
 }
 function creatorToggleStatus(id){
   const n = _findCreatorNode(id); if(!n) return
@@ -5070,7 +5506,8 @@ function _flattenCreatorTree(){
         walk(n.children, p, roleId, ref)
       } else if(n.kind==='cp'){
         flat.push({kind:'cp', ref:ref, text:n.text, uom:n.uom||'', target:target, freq:n.freq, status:n.status,
-                   parent_mp_ref:parentMpRef, owner_code:n.ownerCode, owner_name:n.ownerName, source:n.source||''})
+                   parent_mp_ref:parentMpRef, owner_code:n.ownerCode, owner_name:n.ownerName, source:n.source||'',
+               delegate_id:n.delegateId||'', delegate_name:n.delegateName||''})
       }
     })
   }
@@ -5097,8 +5534,23 @@ function publishCreatorTree(){
   if(!flat.length){ toast('Nothing to publish — fill in at least one title', 'err'); return }
   api.post('/api/mpcp/publish', {nodes: flat}).then(function(res){
     const c = res.created || {}
-    toast('Published '+( c.mps||0)+' MP(s), '+(c.cps||0)+' CP(s) — check MPs / CPs tabs', 'ok')
+    toast('Published '+(c.mps||0)+' MP(s), '+(c.cps||0)+' CP(s) — check MPs / CPs tabs', 'ok')
     if(res.errors && res.errors.length) console.warn('Publish warnings:', res.errors)
+    // If HOD (level=1), also create cascade delegation links for CPs with delegateId set
+    const isHOD = S.authUser && (S.authUser.level===1 || S.authUser.level==='1')
+    if(isHOD){
+      const delegations = flat.filter(function(n){
+        return n.kind==='cp' && n.delegate_id
+      }).map(function(n){
+        return {hod_cp_ref: n.ref, delegate_emp_id: n.delegate_id}
+      })
+      if(delegations.length){
+        api.post('/api/hod/cascade_publish', {delegations: delegations}).then(function(r){
+          toast('HOD cascade: '+r.created+' delegation link(s) created', 'ok')
+          if(r.errors && r.errors.length) console.warn('HOD cascade warnings:', r.errors)
+        }).catch(function(e){ console.warn('HOD cascade publish failed:', e) })
+      }
+    }
     Promise.all([safeGet('/api/mps',[]), safeGet('/api/cps',[])]).then(function(r){
       S.mps = r[0]||[]; S.cps = r[1]||[]
     })
@@ -5123,7 +5575,23 @@ function exportCreatorDraft(){
   }).catch(function(e){ toast('Export failed: '+e.message, 'err') })
 }
 function exportCreatorPublished(){
-  window.open('/api/mpcp/export_published', '_blank')
+  toast('Preparing export...', 'info')
+  fetch('/api/mpcp/export_published')
+    .then(function(res){
+      if(!res.ok) return res.json().then(function(e){ throw new Error(e.error||'Export failed') })
+      return res.blob()
+    })
+    .then(function(blob){
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'MPCP_Published_Export.xlsx'
+      document.body.appendChild(a)
+      a.click()
+      setTimeout(function(){ URL.revokeObjectURL(url); a.remove() }, 1000)
+      toast('Published export downloaded', 'ok')
+    })
+    .catch(function(e){ toast('Export failed: '+e.message, 'err') })
 }
 
 // ── CREATOR EXCEL UPLOAD ─────────────────────────────────────────────────
@@ -5432,34 +5900,107 @@ function selectAssignEmp(id){
   const el=q('#ac-'+id); if(el)el.classList.add('selected')
   const emp=getEmp(id); if(!emp)return
   const col=dc(emp.dept)
+
   const ownMPs=S.mps.filter(function(m){return(m.owner_ids||[]).includes(id)}).map(function(m){return m.id})
   const ownCPs=S.cps.filter(function(c){return(c.owner_ids||[]).includes(id)}).map(function(c){return c.id})
-  const locOpts=S.locations.map(function(l){return'<option value="'+l.id+'">['+esc(l.code)+'] '+esc(l.name)+'</option>'}).join('')
+  const empRoleIds=emp.role_ids||[]
+  const locOpts=S.locations.map(function(l){
+    return '<option value="'+l.id+'">['+esc(l.code)+'] '+esc(l.name)+'</option>'
+  }).join('')
+
+  // Build role -> mp/cp sets
+  const roleMpMap={}, roleCpMap={}
+  empRoleIds.forEach(function(rid){
+    const rMps=S.mps.filter(function(m){return(m.role_ids||[]).includes(rid)||(m.role_id===rid)})
+    roleMpMap[rid]=new Set(rMps.map(function(m){return m.id}))
+    const rCps=S.cps.filter(function(c){return roleMpMap[rid].has(c.mp_id)})
+    roleCpMap[rid]=new Set(rCps.map(function(c){return c.id}))
+  })
+  const roleMpAll=new Set(), roleCpAll=new Set()
+  Object.values(roleMpMap).forEach(function(s){s.forEach(function(v){roleMpAll.add(v)})})
+  Object.values(roleCpMap).forEach(function(s){s.forEach(function(v){roleCpAll.add(v)})})
+
+  function buildMpRows(mps){
+    let h=''
+    mps.forEach(function(mp){
+      const mpOn=ownMPs.includes(mp.id)
+      h+='<div style="border-bottom:1px solid var(--border)">'
+      h+='<div class="item-row" style="margin:0;padding:5px 8px">'
+      h+='<input type="checkbox" id="asgn-mp-'+mp.id+'" '+(mpOn?'checked':'')+' onchange="onMpToggle(this.dataset.mid)" data-mid="'+mp.id+'">'
+      h+='<span class="ref-badge">'+esc(mp.ref)+'</span>'
+      h+='<span class="text-xs flex-1 font-bold">'+esc(mp.title.slice(0,50))+'</span></div>'
+      S.cps.filter(function(c){return c.mp_id===mp.id}).forEach(function(cp){
+        const cpOn=ownCPs.includes(cp.id)&&mpOn
+        h+='<div class="item-row" id="cp-row-'+cp.id+'" style="margin-left:22px;padding:2px 6px;opacity:'+(mpOn?'1':'0.4')+'">'
+        h+='<input type="checkbox" id="asgn-cp-'+cp.id+'" '+(cpOn?'checked':'')+(!mpOn?' disabled':'')+' >'
+        h+='<span class="ref-badge ref-badge-blue" style="font-size:8px">'+esc(cp.ref)+'</span>'
+        h+='<span class="text-xs flex-1">'+esc(cp.title.slice(0,44))+'</span></div>'
+      })
+      h+='</div>'
+    })
+    return h
+  }
+
+  let bodyHtml=''
+  bodyHtml+='<div class="form-group"><label class="form-label">Location Context</label>'
+  bodyHtml+='<select class="form-select" id="asgn-loc"><option value="">No specific location</option>'+locOpts+'</select></div>'
+
+  if(empRoleIds.length){
+    bodyHtml+='<p class="text-xxs text-muted font-bold" style="text-transform:uppercase;letter-spacing:.6px;margin-bottom:8px">Role Bundles <span style="font-weight:400">(uncheck MPs/CPs to exclude)</span></p>'
+    empRoleIds.forEach(function(rid){
+      const role=(S.roles||[]).find(function(r){return r.id===rid})
+      if(!role) return
+      const rMps=S.mps.filter(function(m){return roleMpMap[rid]&&roleMpMap[rid].has(m.id)})
+      const bc=role.color||'#1d4ed8'
+      const bundleId='rb-'+rid
+      bodyHtml+='<div style="border:1.5px solid '+bc+'44;border-radius:8px;margin-bottom:10px;overflow:hidden">'
+      bodyHtml+='<div style="background:'+bc+'18;padding:7px 10px;display:flex;align-items:center;gap:8px">'
+      bodyHtml+='<span class="badge" style="background:'+bc+';color:#fff;font-size:9px">ROLE</span>'
+      bodyHtml+='<span style="font-weight:700;font-size:12px;flex:1">'+esc(role.name||role.code)+'</span>'
+      bodyHtml+='<button type="button" style="font-size:10px;color:var(--muted);background:none;border:none;cursor:pointer" data-bid="'+bundleId+'" onclick="toggleRoleBundle(this.dataset.bid)">&#9660; collapse</button>'
+      bodyHtml+='</div>'
+      bodyHtml+='<div id="'+bundleId+'">'
+      if(!rMps.length) bodyHtml+='<p style="font-size:10px;color:var(--muted);font-style:italic;padding:8px">No MPs linked to this role.</p>'
+      else bodyHtml+=buildMpRows(rMps)
+      bodyHtml+='</div></div>'
+    })
+  }
+
+  const standaloneMps=S.mps.filter(function(m){return!roleMpAll.has(m.id)})
+  if(standaloneMps.length){
+    bodyHtml+='<p class="text-xxs text-muted font-bold" style="text-transform:uppercase;letter-spacing:.6px;margin:10px 0 6px">Standalone MPs / CPs</p>'
+    bodyHtml+='<div style="max-height:200px;overflow-y:auto;border:1.5px solid var(--border);border-radius:8px;margin-bottom:12px">'
+    bodyHtml+=buildMpRows(standaloneMps)
+    bodyHtml+='</div>'
+  }
+
+  bodyHtml+='<button class="btn btn-success btn-sm" data-eid="'+id+'" onclick="saveAssignments(this.dataset.eid)">Save Assignments</button>'
+
   const right=q('#assign-right')
-  right.innerHTML='<div class="card-head" style="background:'+col+'10">'
+  right.innerHTML=
+    '<div class="card-head" style="background:'+col+'10">'
     +'<div style="display:flex;gap:8px;align-items:center">'
     +'<div class="avatar avatar-sm" style="background:'+col+'">'+av(emp.name)+'</div>'
     +'<div><p class="font-bold">'+esc(emp.name)+'</p>'
     +'<p class="text-xxs text-muted">'+esc(emp.emp_code||'')+' &middot; L'+emp.level+'</p></div>'
     +'</div></div>'
-    +'<div class="card-body">'
-    +'<div class="form-group"><label class="form-label">Location Context</label>'
-    +'<select class="form-select" id="asgn-loc"><option value="">No specific location</option>'+locOpts+'</select></div>'
-    +'<p class="text-xxs text-muted font-bold" style="text-transform:uppercase;letter-spacing:.6px;margin-bottom:6px">Managing Points</p>'
-    +'<div style="max-height:160px;overflow-y:auto;border:1.5px solid var(--border);border-radius:8px;margin-bottom:12px">'
-    +S.mps.map(function(m){return'<div class="item-row"><input type="checkbox" id="asgn-mp-'+m.id+'" '+(ownMPs.includes(m.id)?'checked':'')+'>'
-      +'<span class="ref-badge">'+esc(m.ref)+'</span><span class="text-xs flex-1">'+esc(m.title.slice(0,50))+'</span></div>'}).join('')
-    +'</div>'
-    +'<p class="text-xxs text-muted font-bold" style="text-transform:uppercase;letter-spacing:.6px;margin-bottom:6px">Checking Points</p>'
-    +'<div style="max-height:160px;overflow-y:auto;border:1.5px solid var(--border);border-radius:8px;margin-bottom:12px">'
-    +S.cps.map(function(c){const mp=S.mps.find(function(m){return m.id===c.mp_id});
-      return'<div class="item-row"><input type="checkbox" id="asgn-cp-'+c.id+'" '+(ownCPs.includes(c.id)?'checked':'')+'>'
-        +(mp?'<span class="ref-badge" style="font-size:9px">'+esc(mp.ref)+'</span>':'')
-        +'<span class="ref-badge ref-badge-blue">'+esc(c.ref)+'</span>'
-        +'<span class="text-xs flex-1">'+esc(c.title.slice(0,45))+'</span></div>'}).join('')
-    +'</div>'
-    +'<button class="btn btn-success btn-sm" onclick="saveAssignments(\''+id+'\')">Save Assignments</button>'
-    +'</div>'
+    +'<div class="card-body">'+bodyHtml+'</div>'
+}
+
+function toggleRoleBundle(bid){
+  const el=q('#'+bid)
+  if(el) el.style.display=el.style.display==='none'?'':'none'
+}
+
+function onMpToggle(mpId){
+  const mpBox=q('#asgn-mp-'+mpId)
+  const checked=mpBox&&mpBox.checked
+  S.cps.filter(function(c){return c.mp_id===mpId}).forEach(function(cp){
+    const box=q('#asgn-cp-'+cp.id)
+    const row=q('#cp-row-'+cp.id)
+    if(box){box.disabled=!checked; if(!checked)box.checked=false}
+    if(row) row.style.opacity=checked?'1':'0.4'
+  })
 }
 
 async function saveAssignments(empId){
@@ -5474,7 +6015,6 @@ async function saveAssignments(empId){
   toast('Assignments saved','ok'); await loadAll()
   selectAssignEmp(empId)
 }
-
 
 // ══════════════════════════════════════════════════════════════════════════════
 // DYNAMIC DASHBOARD ENGINE
@@ -5546,6 +6086,24 @@ function renderDefaultDashboard() {
       </div>
     </div>
   </div>`
+
+  // HOD rollup panel — only shown when logged in as HOD (level=1)
+  const isHOD = S.authUser && (S.authUser.level===1 || S.authUser.level==='1')
+  if(isHOD){
+    html += `<div class="card mb-20" id="hod-rollup-card">
+      <div class="card-head" style="cursor:pointer" onclick="toggleHODRollup()">
+        <p>&#127959; HOD Cascade Delegation Summary</p>
+        <span id="hod-rollup-arr" style="color:#94a3b8;font-size:12px;margin-left:auto">&#9660;</span>
+      </div>
+      <div id="hod-rollup-body" style="display:none">
+        <div class="card-body"><div class="spinner"></div><p class="text-xs text-muted">Loading cascade data…</p></div>
+      </div>
+    </div>`
+    // Eagerly fetch rollup data
+    safeGet('/api/hod/rollup?fy='+encodeURIComponent(S.currentFY||''), {}).then(function(data){
+      renderHODRollup(data)
+    })
+  }
 
   html += `<p class="text-xs text-muted italic mb-12">Click any MP card to expand Checking Points.</p>`
   html += '<div class="grid-2" id="mp-cards-grid">'

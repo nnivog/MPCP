@@ -1,0 +1,72 @@
+# MPCP Correction Master Plan
+
+Status: **DRAFT — awaiting owner approval.** No source code or database has been changed.
+Baseline: *MPCP Application Audit Report* (2026-11-07) and the fresh inspection of 2026-11-08 (`AUDIT_FINDING_TO_CODE_MAPPING.md`).
+
+## 1. Goal
+
+Turn the existing MPCP into a dependable departmental performance management system: accurate scores from one engine, protected history, enforced accountability and a working improvement loop. The work is an incremental correction of the existing Flask + SQLite + single-page app, not a rewrite.
+
+## 2. Ground rules
+
+1. Work on a branch; nothing reaches `main` or the HuggingFace Space without owner review.
+2. Back up every database before any migration or data transformation.
+3. Schema changes only through numbered, idempotent migrations.
+4. No scoring rule, tolerance, weightage formula or RAG band is invented. Business rules come from `MPCP_SCORING_POLICY.md` once the owner approves it.
+5. Existing MPs, CPs, employees and performance records keep their meaning. Live master-data errors are reported, never silently corrected.
+6. Every defect gets a regression test that first reproduces the failure, then passes after the fix. Tests run against real SQLite databases (temporary copies), not mocks.
+7. A phase is closed only when its acceptance criteria pass and the results are recorded in `MPCP_TEST_RESULTS.md`.
+8. No credential, key or password is printed in output, logs or documents.
+
+## 3. Phases and gates
+
+| Phase | Scope | Defects | Gate (all must pass) | Rough effort |
+|---|---|---|---|---|
+| **0. Secure** | Preserve uncommitted work; secrets out of git and Docker; forced admin password change; one data directory; HF persistence; tested backup and restore | N1, D7, N5, N9, D18, N10 | No factory password active; no signing key or DB tracked; restart keeps data; restore proven | 2–3 days |
+| **1. Integrity** | Migration runner; stable IDs and unique keys; soft delete and version history; effective-dated assignments; person registry and transfers; permission service on every route; verified BS calendar; FY lock on every write path; atomic submission write; audit service; Creator crashes | D2–D6, D8, D13–D17, D21, D22, N2, N6, N7 | Every audit AUTHZ, LOCK, CONC, MD, CAL, DB test passes; no orphaned history; isolation holds | 3–4 weeks |
+| **Policy gate** | Owner approves `MPCP_SCORING_POLICY.md` (direction, tolerance, weightage, missing data, overachievement, RAG bands, aggregation) | — | Signed-off policy document | Owner time |
+| **2. Scoring and entry** | Structured CP definition (type, direction, target, min/max, unit, tolerance, weight); one scoring service; one RAG service; one submission service for every entry path and import; all reports read the scoring service | D1, D9–D12, D19, D20, N3, N4 | All CALC, AGG, IMP tests pass; one figure per entity on every screen; weight validation works → **PILOT READY** | 3–4 weeks |
+| **3. Workflow** | Draft → Submitted → Under Review → Approved / Rejected → Resubmitted; evidence; amendments to approved data; expected-submission calendar per frequency; full audit trail; role-specific dashboards | Missing features | One department completes 2 monthly cycles in the pilot | 3–4 weeks |
+| **4. Improvement loop** | CAPA module with verification of effectiveness; repeat-deviation detection and escalation; management dashboard; production hardening (WSGI server, pinned deps) | Missing features, N8 | **PRODUCTION READY** review: security review, UAT, 2 cycles in production | 3–4 weeks |
+
+Effort figures assume one developer working with Claude Code and are planning estimates, not commitments.
+
+## 4. Target structure (reached gradually)
+
+```
+app.py                      thin: app factory, blueprint registration
+config.py                   env-driven settings (DATA_DIR, SECRET_KEY, cookie flags)
+database/connection.py      get_db / get_master_conn (moved, same behaviour)
+database/migrations/        0001_… numbered migrations + runner
+services/permission_service.py   capabilities + decorators
+services/calendar_service.py     verified BS calendar, FY, quarter, lock check
+services/audit_service.py        structured audit with old/new values
+services/submission_service.py   Phase 1: atomic write + lock + ownership; Phase 2: full validation
+services/scoring_service.py      Phase 2
+services/aggregation_service.py  Phase 2
+routes/*.py                 blueprints, moved route-by-route without behaviour change
+tests/                      pytest integration tests on temp DB copies
+```
+
+Phase 1 creates `config.py`, `database/`, the Phase 1 services and `tests/`. Routes stay in `app.py` during Phase 1 and call the services; moving them into blueprints is mechanical and happens in Phase 2, when the entry routes are rewritten anyway.
+
+## 5. Required project documents
+
+| Document | Created | Updated |
+|---|---|---|
+| `MPCP_CORRECTION_MASTER_PLAN.md` (this) | Now | Each gate |
+| `MPCP_DEFECT_TRACKER.md` | Start of Phase 0 (from the mapping doc) | Every fix |
+| `MPCP_DATABASE_MIGRATION_PLAN.md` | Start of Phase 1 (from the risk doc) | Every migration |
+| `MPCP_SCORING_POLICY.md` | Draft during Phase 1, owner approval before Phase 2 | Policy changes |
+| `MPCP_TEST_RESULTS.md` | Phase 0 | Every test run that closes a defect |
+| `MPCP_CHANGELOG.md` | Phase 0 | Every change |
+| `MPCP_DEPLOYMENT_GUIDE.md` | Phase 0 | Deployment changes |
+
+## 6. Decisions only the owner can make
+
+Collected in `PHASE_0_AND_PHASE_1_IMPLEMENTATION_PLAN.md` §Owner decisions. The scoring-policy questions (tolerance, weightage method, missing-month treatment, overachievement, RAG bands, reviewer and approver per department) block Phase 2, not Phase 0 or 1.
+
+## 7. Readiness definitions
+
+- **Pilot ready:** Phase 0, 1 and 2 gates passed; scoring policy approved; backup/restore and deployment persistence verified.
+- **Production ready:** additionally Phase 3 and 4 gates passed, security review done, UAT signed off, two monthly cycles completed successfully.

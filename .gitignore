@@ -1,0 +1,26 @@
+# Runtime data: never commit (databases, signing key, backups)
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.key
+backups/
+MPCP_backups/
+
+# Personal / employee files
+HOD PHOTO.jpg
+MPCP_EMP*.xlsx
+Team_MPCP_Book_*.xlsx
+Compiled_MPCP_Upload.xlsx
+Master working for claude.xlsx
+BACKUP/
+files.zip
+✕
+
+# Local env / tooling
+.env
+.gstack/
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -11,7 +11,7 @@
 async function fyFromDate(dateStr) {
   if (!dateStr) return null;
   try {
-    const r = await fetch(`/api/fy_from_date?date=${dateStr}`);
+    const r = await apiFetch(`/api/fy_from_date?date=${dateStr}`);
     return await r.json();
   } catch(e) { return null; }
 }
@@ -774,25 +774,67 @@ const BS_Q = {Shrawan:'Q1',Bhadra:'Q1',Ashwin:'Q1',Kartik:'Q2',Mangsir:'Q2',Pous
 let charts = {}
 
 // ── API ──────────────────────────────────────────────────────────────────────
+// Every request goes through apiFetch() (plan 1.6 / 1.14): it adds the CSRF and
+// X-Requested-With headers, an Idempotency-Key on mutating calls, disables the
+// triggering button while in flight, retries `busy` (503) once, and handles
+// 401 / password_change_required / dept_required centrally.
+// The provisional-scores banner text (1.12). Remove in Phase 2 with the scoring policy.
+const PROVISIONAL_BANNER_TEXT = 'Scores are provisional until the scoring rules are approved'
+function csrfToken(){ const m=document.querySelector('meta[name="csrf-token"]'); return (m&&m.content)||(S.authUser&&S.authUser.csrf)||'' }
+function newKey(){ return (window.crypto&&crypto.randomUUID)?crypto.randomUUID():(Date.now().toString(36)+Math.random().toString(36).slice(2)) }
+function hasCap(c){ return !!(S.authUser && (S.authUser.capabilities||[]).indexOf(c)!==-1) }
+const CAP_ROLE = {'perf.edit':'dept_admin','perf.delete':'dept_admin','fy.lock':'master_admin','fy.delete':'master_admin','history.restore':'dept_admin','employees.transfer':'master_admin','mpcp.edit':'dept_head'}
+function needs(c){ return 'Requires '+(CAP_ROLE[c]||'an administrator') }
+async function apiFetch(url, opts){
+  opts = Object.assign({}, opts||{})
+  const method = (opts.method||'GET').toUpperCase()
+  const mutating = method!=='GET' && method!=='HEAD'
+  opts.credentials = 'same-origin'
+  opts.headers = Object.assign({'X-Requested-With':'XMLHttpRequest'}, opts.headers||{})
+  if(mutating){
+    opts.headers['X-CSRF-Token'] = csrfToken()
+    if(!opts.headers['Idempotency-Key']) opts.headers['Idempotency-Key'] = newKey()
+  }
+  const trigger = mutating && document.activeElement && document.activeElement.tagName==='BUTTON' ? document.activeElement : null
+  if(trigger){ if(trigger.dataset.inflight==='1') return new Response(JSON.stringify({error:'Already saving — please wait',code:'busy'}),{status:409,headers:{'Content-Type':'application/json'}}); trigger.dataset.inflight='1'; trigger.disabled=true }
+  try {
+    let r = await window.fetch(url, opts)
+    if(r.status===503){ await new Promise(res=>setTimeout(res,1000)); r = await window.fetch(url, opts) }
+    if(r.status===401 && !url.startsWith('/login')){
+      try { const f=q('#qe-date'); if(f) sessionStorage.setItem('qe-draft', JSON.stringify(qeDraft())) } catch(e){}
+      window.location='/login'
+    }
+    if(r.status===403 || r.status===400){
+      const c = r.clone(); try { const j = await c.json(); if(j.code==='password_change_required') window.location='/change_password'; if(j.code==='dept_required' && !document.getElementById('dept-picker-overlay')) showDeptPickerOverlay() } catch(e){}
+    }
+    return r
+  } finally { if(trigger){ trigger.dataset.inflight=''; trigger.disabled=false } }
+}
+function qeDraft(){ const o={}; ['qe-date','qe-emp','qe-cp','qe-total','qe-valb','qe-notes','qe-metric'].forEach(function(id){const el=q('#'+id); if(el) o[id]=el.value}); return o }
+function qeRestoreDraft(){ try { const d=JSON.parse(sessionStorage.getItem('qe-draft')||'null'); if(!d) return; Object.keys(d).forEach(function(id){const el=q('#'+id); if(el) el.value=d[id]}); sessionStorage.removeItem('qe-draft'); toast('Your unsaved entry was restored','ok') } catch(e){} }
+class ApiErr extends Error { constructor(j,status){ super(j.detail||j.error||('HTTP '+status)); this.code=j.code; this.details=j.details||{}; this.ref=j.instance||''; this.status=status } }
 const api = {
   _json: async r => {
     const ct = r.headers.get('content-type') || ''
-    if (!ct.includes('application/json')) {
-      const txt = await r.text()
-      throw new Error('Server HTTP ' + r.status + ' (non-JSON) — check Flask terminal')
+    if (!ct.includes('json')) {
+      await r.text()
+      throw new Error('Server HTTP ' + r.status + ' (non-JSON response)')
     }
     const j = await r.json()
-    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status))
+    if (!r.ok) throw new ApiErr(j, r.status)
     return j
   },
-  get:  url     => fetch(url).then(r => api._json(r)),
-  post: (url,d) => fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(r => api._json(r)),
-  put:  (url,d) => fetch(url,{method:'PUT', headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(r => api._json(r)),
-  del:  url     => fetch(url,{method:'DELETE'}).then(r => api._json(r)),
+  get:  url     => apiFetch(url).then(r => api._json(r)),
+  post: (url,d) => apiFetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(r => api._json(r)),
+  put:  (url,d) => apiFetch(url,{method:'PUT', headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(r => api._json(r)),
+  del:  (url,d) => apiFetch(url,{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify(d||{})}).then(r => api._json(r)),
 }
+// Report an error with its reason, never a generic failure (1.13 / 1.14).
+function showErr(e){ toast((e&&e.message)||'Something went wrong','err'); if(e&&e.ref&&e.status>=500) console.warn('request id', e.ref) }
+window.addEventListener('unhandledrejection', function(ev){ if(ev.reason instanceof ApiErr){ showErr(ev.reason); ev.preventDefault() } })
 
 async function safeGet(url, fallback=[]) {
-  try { const r = await fetch(url); if (!r.ok) return fallback; return await r.json() }
+  try { const r = await apiFetch(url); if (!r.ok) return fallback; return await r.json() }
   catch(e) { return fallback }
 }
 
@@ -807,7 +849,7 @@ function levelOptionsHtml(selected){
 }
 async function loadAll() {
   try {
-    const _meRes = await fetch('/api/auth/me')
+    const _meRes = await apiFetch('/api/auth/me')
     if (_meRes.status === 401) { window.location='/login'; return }
     if (_meRes.ok) {
       const me = await _meRes.json()
@@ -964,7 +1006,7 @@ function renderCascadeMPCP() {
   const c = document.getElementById('mpcp-content');
   if(!c) return;
   c.innerHTML = '<div class="spinner"></div>';
-  fetch('/api/cascade_mpcp').then(r=>r.json()).then(mps => {
+  apiFetch('/api/cascade_mpcp').then(r=>r.json()).then(mps => {
     if(!mps.length) {
       c.innerHTML = '<div class="card"><div class="card-body" style="text-align:center;padding:32px"><p style="font-size:28px">&#128279;</p><p class="font-bold mt-8">No cascade-generated MPs yet</p><p class="text-sm text-muted mt-8">Create cascade links first — subordinate MPs will appear here automatically.</p></div></div>';
       return;
@@ -1259,7 +1301,7 @@ async function uploadEmpPhoto(eid, file) {
   if (file.size > 500000) { toast('Image too large — max 500 KB', 'error'); return }
   const reader = new FileReader()
   reader.onload = async e => {
-    await fetch(`/api/employees/${eid}/photo`, {
+    await apiFetch(`/api/employees/${eid}/photo`, {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify({photo: e.target.result})
@@ -1272,7 +1314,7 @@ async function uploadEmpPhoto(eid, file) {
 
 async function deleteEmpPhoto(eid) {
   if (!confirm('Remove this employee photo? This cannot be undone.')) return
-  await fetch(`/api/employees/${eid}/photo`, {method:'DELETE'})
+  await apiFetch(`/api/employees/${eid}/photo`, {method:'DELETE'})
   await loadAll()
   toast('Photo removed')
 }
@@ -1408,7 +1450,8 @@ function openEmpForm(id) {
       </label>
       ${buildLocationPicker('ef-locations', selLocations)}
     </div>`,
-    [{label: emp ? 'Save Changes' : 'Add Member', cls: 'btn-primary', fn: async () => {
+    [...(emp && hasCap('employees.transfer') ? [{label:'Transfer…', cls:'btn-ghost', fn:()=>{ closeModal(); openTransfer(emp.id) }}] : []),
+     {label: emp ? 'Save Changes' : 'Add Member', cls: 'btn-primary', fn: async () => {
       const sector_ids   = getSectorPicked('ef-sectors')
       const loc_ids      = getLocationPicked('ef-locations')
       const d = {
@@ -1434,8 +1477,8 @@ function openEmpForm(id) {
   )
 }
 async function delEmp(id) {
-  if(!confirm(`Remove ${getEmp(id)?.name}? They will be unlinked from all MPs and CPs.`))return
-  await api.del(`/api/employees/${id}`);toast('Removed','ok');await loadAll()
+  if(!confirm(`Remove ${getEmp(id)?.name}? They disappear from lists; their history is kept and an admin can Restore them.`))return
+  try{await api.del(`/api/employees/${id}`);toast('Removed (can be restored)','ok');await loadAll()}catch(e){showErr(e)}
 }
 function openProfile(id, e) {
   if(e)e.stopPropagation()
@@ -1628,7 +1671,7 @@ function renderUserBadge() {
 
   // Populate dept switcher for master admin
   if (isMaster) {
-    fetch('/api/departments').then(function(r){return r.json()}).then(function(depts){
+    apiFetch('/api/departments').then(function(r){return r.json()}).then(function(depts){
       const sel = document.getElementById('dept-switcher'); if(!sel) return
       depts.forEach(function(d){
         const o=document.createElement('option')
@@ -1646,8 +1689,12 @@ function renderUserBadge() {
 
 
 function showDeptPickerOverlay() {
-  fetch('/api/departments').then(function(r){return r.json()}).catch(function(){return []}).then(function(depts){
-    if (!depts || !depts.length) return
+  apiFetch('/api/departments').then(function(r){return r.json()}).catch(function(){return []}).then(function(depts){
+    if (!depts || !depts.length) {
+      openModal('No departments yet', '<p style="font-size:13px">Create a department to start.</p>', [{label:'Create department', cls:'btn-primary', fn:()=>{ closeModal(); openDeptForm() }}])
+      return
+    }
+    depts = depts.filter(function(d){ return d.active })
     var overlay = document.createElement('div')
     overlay.id = 'dept-picker-overlay'
     overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.85);backdrop-filter:blur(12px);z-index:500;display:flex;align-items:center;justify-content:center;animation:fadeInOverlay .25s ease'
@@ -1731,7 +1778,7 @@ function applyRoleVisibility(role) {
 }
 
 async function switchDept(deptCode) {
-  const r = await fetch('/api/auth/switch_dept',{method:'POST',
+  const r = await apiFetch('/api/auth/switch_dept',{method:'POST',
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({dept_code:deptCode})})
   if(r.ok){ S.activeDept=deptCode||null; await loadAll(); toast(deptCode?'Switched to '+deptCode:'All departments','ok') }
@@ -1780,10 +1827,10 @@ function openMPForm(id){
     }}],true
   )
 }
-async function delMP(id){if(!confirm('Delete MP? Linked CPs become unlinked.'))return;await api.del(`/api/mps/${id}`);toast('Deleted');await loadAll()}
+async function delMP(id){if(!confirm('Delete this MP? It disappears from entry lists; its history is kept and an admin can Restore it.'))return;try{await api.del(`/api/mps/${id}`);toast('Deleted (can be restored)');await loadAll()}catch(e){showErr(e)}}
 async function uploadMPExcel(input){
   const fd=new FormData();fd.append('file',input.files[0])
-  const r=await fetch('/api/mps/import_excel',{method:'POST',body:fd}).then(r=>r.json())
+  const r=await apiFetch('/api/mps/import_excel',{method:'POST',body:fd}).then(r=>r.json())
   toast(r.imported!=null?`✅ ${r.imported} MPs imported`:`❌ ${r.error||'Error'}`,(r.imported?'ok':'error'))
   if(r.errors?.length) console.warn('Import errors:',r.errors)
   await loadAll();input.value=''
@@ -1879,10 +1926,10 @@ function openCPForm(id){
     }}],true
   )
 }
-async function delCP(id){if(!confirm('Delete this Checking Point?'))return;await api.del(`/api/cps/${id}`);toast('Deleted');await loadAll()}
+async function delCP(id){if(!confirm('Delete this Checking Point? Its past results are kept and an admin can Restore it.'))return;try{await api.del(`/api/cps/${id}`);toast('Deleted (can be restored)');await loadAll()}catch(e){showErr(e)}}
 async function uploadCPExcel(input){
   const fd=new FormData();fd.append('file',input.files[0])
-  const r=await fetch('/api/cps/import_excel',{method:'POST',body:fd}).then(r=>r.json())
+  const r=await apiFetch('/api/cps/import_excel',{method:'POST',body:fd}).then(r=>r.json())
   toast(r.imported!=null?`✅ ${r.imported} CPs imported`:`❌ ${r.error||'Error'}`,(r.imported?'ok':'error'))
   await loadAll();input.value=''
 }
@@ -2548,7 +2595,7 @@ function autoCalcPct(){
   const cp=q('#pct-c-preview'), cn=q('#pct-nc-preview')
   if(cp)cp.textContent=pctC+'%'; if(cn)cn.textContent=pctNC+'%'
 }
-async function delPerf(id){if(!confirm('Delete this record?'))return;await api.del(`/api/perf/${id}`);toast('Deleted');await loadAll()}
+async function delPerf(id){if(!hasCap('perf.delete')){toast(needs('perf.delete'),'err');return} const reason=prompt('Reason for deleting this result (recorded in the audit log):');if(reason===null)return;try{await api.del(`/api/perf/${id}`,{reason});toast('Deleted');await loadAll()}catch(e){showErr(e)}}
 
 async function uploadPerfSimple(input) {
   const fd = new FormData(); fd.append('file', input.files[0])
@@ -2557,15 +2604,15 @@ async function uploadPerfSimple(input) {
   msg.className = 'mb-16'
   msg.textContent = '⏳ Uploading and auto-calculating…'
   try {
-    const r = await fetch('/api/perf/import_simple', {method:'POST', body:fd}).then(r => r.json())
+    const r = await apiFetch('/api/perf/import_simple', {method:'POST', body:fd}).then(r => r.json())
     if (r.imported != null) {
       const errHtml = r.errors && r.errors.length
-        ? '<div style="margin-top:8px;font-size:11px"><strong>⚠ Issues (' + r.errors.length + '):</strong><ul style="margin:4px 0 0 16px">' + r.errors.map(e=>'<li>'+e+'</li>').join('') + '</ul></div>'
+        ? ''
         : ''
       msg.style.background = r.errors && r.errors.length ? '#fefce8' : '#dcfce7'
       msg.style.color      = r.errors && r.errors.length ? '#92400e' : '#15803d'
-      msg.innerHTML = `✅ Imported <strong>${r.imported}</strong> records from ${r.total_rows} rows.
-        FY / Month / Target / Status auto-calculated from masters.${errHtml}`
+      msg.innerHTML = `✅ Import finished for ${r.total_rows} rows.`
+      showImportResults(r)
     } else {
       msg.style.background = '#fee2e2'; msg.style.color = '#b91c1c'
       msg.textContent = '❌ Import failed: ' + (r.error || 'Unknown error')
@@ -2603,11 +2650,13 @@ function renderQuickEntryTab(){
 }
 
 function renderQuickEntry(){
-  const canWrite = getTabPerm('entry','can_write')
+  // 3.1: the server authorises by capability; tab_permissions only hides tabs
+  const canWrite = hasCap('perf.submit.own') || hasCap('perf.submit.any')
   const role = S.authUser && S.authUser.role || 'user'
   const myEmpCode = S.authUser && S.authUser.emp_code || ''
-  const isSelf = role === 'user' || role === 'moderator'
-  const myEmp = isSelf ? (S.employees||[]).find(function(e){ return e.emp_code === myEmpCode }) : null
+  const isSelf = !hasCap('perf.submit.any')
+  const myEmpId = S.authUser && S.authUser.employee_id
+  const myEmp = isSelf ? (S.employees||[]).find(function(e){ return e.id === myEmpId }) : null
 
   // Pre-build all options as plain strings — no complex expressions inside template literals
   const empOpts = isSelf && myEmp
@@ -2616,9 +2665,9 @@ function renderQuickEntry(){
         return '<option value="'+esc(e.emp_code||'')+'">'+esc(e.name)+' — '+esc(e.emp_code||'')+'</option>'
       }).join('')
 
-  const myCPs = isSelf && myEmp
-    ? (S.cps||[]).filter(function(c){ return (c.owner_ids||[]).includes(myEmp.id) })
-    : (S.cps||[])
+  const myCPs = (isSelf
+    ? (myEmp ? (S.cps||[]).filter(function(c){ return (c.owner_ids||[]).includes(myEmp.id) }) : [])
+    : (S.cps||[])).filter(function(c){ return (c.status||'active')==='active' })
 
   const mpRefSet = []
   myCPs.forEach(function(c){
@@ -2659,9 +2708,12 @@ function renderQuickEntry(){
   }).join('')
   : '<tr><td colspan="9" style="text-align:center;padding:20px;color:var(--muted);font-style:italic">No entries yet.</td></tr>'
 
-  const noWriteMsg = !canWrite
+  const linkMsg = isSelf && !myEmp
+    ? '<div class="info-box" style="border-color:#fcd34d;background:#fffbeb;margin-bottom:16px"><p>Your account is not linked to an employee record; contact your department admin.</p></div>'
+    : (isSelf && !myCPs.length ? '<div class="info-box" style="margin-bottom:16px"><p>No active CPs assigned to you.</p></div>' : '')
+  const noWriteMsg = linkMsg + (!canWrite
     ? '<div class="info-box" style="border-color:#fcd34d;background:#fffbeb;margin-bottom:16px"><p>&#9888; You have <strong>read-only</strong> access to Data Manager. Contact your admin to enable write access.</p></div>'
-    : ''
+    : '')
   const selfNote = isSelf && myEmp
     ? '<p style="font-size:10px;color:var(--muted);margin-top:4px">Showing your assigned checking points only.</p>'
     : ''
@@ -2684,7 +2736,7 @@ function renderQuickEntry(){
     // Row 1: Date / FY / Month
     + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:14px">'
     + '<div class="form-group" style="margin:0"><label class="form-label">Date *</label>'
-    + '<input type="date" id="qe-date" class="form-input" value="'+today+'" onchange="qeUpdateFY(this.value)"></div>'
+    + '<input type="date" id="qe-date" class="form-input" value="'+today+'" onchange="qeUpdateFY(this.value);qePreview()"></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">Fiscal Year</label>'
     + '<input type="text" id="qe-fy" class="form-input" value="'+esc(S.currentFY||'')+'" readonly style="background:var(--bg-2);color:var(--text);font-weight:700"></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">BS Month</label>'
@@ -2693,7 +2745,7 @@ function renderQuickEntry(){
 
     // Row 2: Employee
     + '<div class="form-group" style="margin-bottom:14px"><label class="form-label">Employee *</label>'
-    + '<select id="qe-emp" class="form-select"'+empDisabled+' onchange="qeInlineFilterCPs()">'
+    + '<select id="qe-emp" class="form-select"'+empDisabled+' onchange="qeInlineFilterCPs();qePreview()">'
     + '<option value="">— Select Employee —</option>'+empOpts+'</select>'
     + selfNote+'</div>'
 
@@ -2703,7 +2755,7 @@ function renderQuickEntry(){
     + '<select id="qe-mp" class="form-select" onchange="qeInlineFilterCPs()">'
     + '<option value="">— All MPs —</option>'+mpOpts+'</select></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">Checking Point *</label>'
-    + '<select id="qe-cp" class="form-select" onchange="qeInlineLoadTarget()">'
+    + '<select id="qe-cp" class="form-select" onchange="qeInlineLoadTarget();qePreview()">'
     + '<option value="">— Select CP —</option>'+cpOpts+'</select></div>'
     + '</div>'
 
@@ -2713,7 +2765,7 @@ function renderQuickEntry(){
     // Row 4: Counts
     + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:14px">'
     + '<div class="form-group" style="margin:0"><label class="form-label">Total Count *</label>'
-    + '<input type="number" id="qe-total" class="form-input" min="0" placeholder="e.g. 100" oninput="qeAutoCalc()"></div>'
+    + '<input type="number" id="qe-total" class="form-input" min="0" placeholder="e.g. 100" oninput="qeAutoCalc();qePreviewText()"></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">&#10003; Compliant</label>'
     + '<input type="number" id="qe-valb" class="form-input" min="0" placeholder="e.g. 90" oninput="qeAutoCalc()"></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">Unit</label>'
@@ -2741,8 +2793,11 @@ function renderQuickEntry(){
     + '</div>'
 
     // Buttons
+    + '<div id="qe-lock" class="info-box hidden" role="status" style="margin-bottom:12px;border-color:#fcd34d;background:#fffbeb;color:#78350f;font-weight:600"></div>'
+    + '<div id="qe-preview" aria-live="polite" style="font-size:12px;font-weight:700;margin-bottom:12px;color:var(--text)"></div>'
     + '<div style="display:flex;gap:10px;align-items:center">'
-    + '<button class="btn btn-primary"'+saveDisabled+' onclick="qeInlineSave()">&#128190; Save Entry</button>'
+    + '<button class="btn btn-primary" id="qe-save-btn"'+saveDisabled+' onclick="qeInlineSave()">&#128190; Add entry</button>'
+    + (hasCap('perf.edit') ? '<button class="btn btn-ghost" onclick="qeInlineReplace()">&#9998; Correct total (replace)</button>' : '')
     + '<button class="btn btn-ghost btn-sm" onclick="qeInlineClear()">&#10005; Clear Form</button>'
     + '<div id="qe-inline-msg" style="font-size:12px;font-weight:700;margin-left:8px"></div>'
     + '</div>'
@@ -2770,10 +2825,10 @@ function qeInlineFilterCPs(){
   if(!cpEl) return
 
   const role = S.authUser?.role||'user'
-  const isSelf = role==='user'||role==='moderator'
+  const isSelf = !hasCap('perf.submit.any')
   const myEmp = empCode ? (S.employees||[]).find(function(e){return e.emp_code===empCode}) : null
 
-  let cps = S.cps||[]
+  let cps = (S.cps||[]).filter(function(c){ return (c.status||'active')==='active' })
   if(isSelf && myEmp) cps = cps.filter(function(c){ return (c.owner_ids||[]).includes(myEmp.id) })
   if(mpRef) cps = cps.filter(function(c){
     const mp=(S.mps||[]).find(function(m){return m.id===c.mp_id})
@@ -2843,18 +2898,20 @@ async function qeInlineSave(){
 
   const pct_c = total>0 ? +(compliant/total*100).toFixed(1) : 0
   const body = {
-    date, emp_code:empCode, cp_ref:cpRef, mp_ref,
+    date, emp_code:empCode, cp_ref:cpRef, mp_ref:mpRef,
     total, compliant, pct_achieved:pct_c, unit, metric, notes,
-    fy:window._qFY, bs_month:window._qMonth||'', mode:'replace', overwrite:false
+    mode:'count', overwrite: !!window._qReplace, reason: window._qReason||''
   }
+  window._qReplace = false; window._qReason = ''
 
   if(msgEl){ msgEl.textContent='Saving…'; msgEl.style.color='var(--muted)' }
 
   try {
-    const r    = await fetch('/api/perf/quick',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    const r    = await apiFetch('/api/perf/quick',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
     const data = await r.json()
     if(data.error){ toast(data.error,'err'); if(msgEl){msgEl.textContent='⚠ '+data.error;msgEl.style.color='var(--red)'} return }
-    const msg = '✓ Saved — '+data.bs_month+' '+data.fy+' | '+data.pct_compliant+'% compliant'
+    const msg = (data.replaced ? '✓ Corrected — ' : data.accumulated ? '✓ Added — month total now '+data.total+' — ' : '✓ Saved — ')
+      + data.bs_month+' '+data.fy+' | '+data.pct_compliant+'% compliant'
     toast(msg,'ok')
     if(msgEl){ msgEl.textContent=msg; msgEl.style.color='var(--green)' }
     qeInlineClear()
@@ -3092,23 +3149,26 @@ async function qeSave(overwrite = false) {
     window._qPayload = { total: _total, compliant: _compliant, pct_c: _total > 0 ? +(_compliant/_total*100).toFixed(1) : 0 }
   }
   const { total, compliant, pct_c } = window._qPayload;
+  if (status_override && !overwrite) {
+    if (!hasCap('perf.edit')) { toast('A C/NC/NA override is a correction. ' + needs('perf.edit'), 'err'); return; }
+    overwrite = true;
+  }
+  let reason = '';
+  if (overwrite) { reason = prompt('Reason for this correction (required):') || ''; if (!reason.trim()) { toast('A reason is required for a correction', 'err'); return; } }
   const body = {
     date, emp_code: empCode, cp_ref: cpRef, mp_ref,
     total, compliant, mode: _qMode, pct_achieved: pct_c,
     actual_val, target_val, unit, metric, status_override,
-    notes, fy: _qFY, bs_month: _qMonth,
-    overwrite
+    notes, overwrite, reason
   };
 
-  const r    = await fetch('/api/perf/quick', {
+  const r    = await apiFetch('/api/perf/quick', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
   const data = await r.json();
-
-
-  console.log("qeSave response:", data);
+  if (data.error) { toast(data.error, 'err'); return; }
   const _msg = data.accumulated
     ? `✓ Accumulated — ${data.bs_month} ${data.fy} | Total: ${data.total} | ${data.compliant} compliant (${data.pct_compliant}%)`
     : `✓ Saved — ${data.bs_month} ${data.fy} | ${data.pct_compliant}% compliant`
@@ -3156,10 +3216,11 @@ async function uploadPerf(input){
   const fd=new FormData();fd.append('file',input.files[0])
   const msg=q('#upload-msg');msg.className='mb-16';msg.style.cssText='padding:12px 16px;border-radius:10px;font-size:12px;font-weight:600;background:#dbeafe;color:#1e40af;margin-bottom:16px'
   msg.textContent='Uploading…'
-  const r=await fetch('/api/perf/import',{method:'POST',body:fd}).then(r=>r.json())
+  const r=await apiFetch('/api/perf/import',{method:'POST',body:fd}).then(r=>r.json())
   if(r.imported!=null){
     msg.style.background='#dcfce7';msg.style.color='#15803d'
-    msg.textContent=`✅ Imported ${r.imported} records successfully`
+    msg.textContent=`✅ Import finished`
+    showImportResults(r)
   } else {
     msg.style.background='#fee2e2';msg.style.color='#b91c1c'
     msg.textContent=`❌ Import failed: ${r.error||'Unknown error'}`
@@ -3205,11 +3266,14 @@ function renderCacheManager(){
         <button class="btn btn-ghost btn-sm flex-1" onclick="S.currentFY='${c.fy}';updateHeader();renderCurrent();toast('Switched to FY ${c.fy}','ok')">
           ${isCurrent?'✓ Current':'Switch to'}
         </button>
-        <button class="btn btn-sm ${locked?'btn-amber':'btn-ghost'}" onclick="toggleFYLock('${c.fy}')">
+        ${hasCap('fy.lock')?`<button class="btn btn-sm ${locked?'btn-amber':'btn-ghost'}" onclick="toggleFYLock('${c.fy}', ${locked?1:0})">
           ${locked?'🔓 Unlock':'🔒 Lock'}
-        </button>
-        ${!locked?`<button class="btn btn-ghost btn-sm" onclick="clearFY('${c.fy}')">Clear Data</button>
-        <button class="btn btn-sm" style="background:#fee2e2;color:#b91c1c" onclick="deleteFY('${c.fy}')">Delete</button>`:''}
+        </button>`:''}
+        ${!locked && hasCap('fy.delete')?`<button class="btn btn-ghost btn-sm" onclick="clearFY('${c.fy}', ${c.record_count||0})">Clear Data</button>
+        <button class="btn btn-sm" style="background:#fee2e2;color:#b91c1c" onclick="deleteFY('${c.fy}', ${c.record_count||0})">Delete</button>`:''}
+      </div>
+      ${locked?`<p class="text-xxs text-muted" style="margin-top:8px">Locked by ${esc(c.locked_by||'an administrator')}${c.locked_at?' on '+esc(String(c.locked_at).slice(0,10)):''}: ${esc(c.lock_reason||'no reason recorded')}</p>`:''}
+      <div>
       </div>
     </div>`
   })
@@ -3234,20 +3298,47 @@ function openNewFY(){
   )
 }
 function openCachePanel(){switchTab('data');S.dataSub='cache';qq('#tab-data .sub-tab').forEach(function(t){t.classList.toggle('active',t.getAttribute('onclick')&&t.getAttribute('onclick').includes("'cache'"))});renderData()}
-async function toggleFYLock(fy){
-  const r=await api.post(`/api/cache/${encodeURIComponent(fy)}/lock`,{})
-  toast(r.locked?`FY ${fy} locked`:`FY ${fy} unlocked`,'ok');await loadAll()
+async function toggleFYLock(fy, isLocked){
+  openModal((isLocked?'Unlock':'Lock')+' FY '+fy, `
+    <p style="margin:0 0 10px;font-size:12px">${isLocked?'Unlocking allows results for this FY to be entered and changed again.':'Locking makes every entry, import, edit and delete for this FY read-only.'}</p>
+    <div class="form-group"><label class="form-label" for="fy-lock-reason">Reason (required)</label>
+      <input class="form-input" id="fy-lock-reason" placeholder="e.g. Year-end close approved"></div>
+    <details style="margin-top:8px"><summary style="cursor:pointer;font-size:11px">Lock history</summary><div id="fy-lock-hist" style="font-size:11px;margin-top:6px">Loading…</div></details>`,
+    [{label:isLocked?'Unlock':'Lock', cls:'btn-primary', fn: async()=>{
+      const reason=q('#fy-lock-reason').value.trim()
+      if(!reason){ toast('A reason is required','err'); return }
+      try { const r=await api.post(`/api/cache/${encodeURIComponent(fy)}/lock`,{reason, locked: !isLocked}); toast(r.locked?`FY ${fy} locked`:`FY ${fy} unlocked`,'ok'); closeModal(); await loadAll() } catch(e){ showErr(e) }
+    }}])
+  safeGet(`/api/cache/${encodeURIComponent(fy)}/lock_history`,[]).then(function(rows){
+    const el=q('#fy-lock-hist'); if(!el) return
+    el.innerHTML = rows.length ? rows.map(function(h){ return '<div>'+esc(String(h.at||'').replace('T',' '))+' — '+(h.locked?'locked':'unlocked')+' by '+esc(h.by_user||'')+': '+esc(h.reason||'')+'</div>' }).join('') : 'No lock changes recorded yet.'
+  })
 }
-async function clearFY(fy){
-  if(!confirm(`Clear ALL performance data for FY ${fy}? The FY profile stays. You can re-upload data.`))return
-  await api.post(`/api/cache/${encodeURIComponent(fy)}/clear`,{})
-  toast(`FY ${fy} data cleared`,'ok');await loadAll()
+// One destructive-confirm dialog (1.14): scope, typed code, backup first.
+function confirmDestructive(opts){
+  openModal(opts.title, `
+    <p style="margin:0 0 8px;font-size:13px">${opts.scopeHtml}</p>
+    <p style="margin:0 0 12px;font-size:12px;color:var(--muted)">A backup is taken automatically before anything is deleted.</p>
+    <div class="form-group"><label class="form-label" for="dc-code">Type <strong>${esc(opts.code)}</strong> to confirm</label>
+      <input class="form-input" id="dc-code" autocomplete="off"></div>
+    <div id="dc-msg" aria-live="polite" style="font-size:12px;font-weight:600"></div>`,
+    [{label: opts.button||'Delete', cls:'btn-danger', fn: async()=>{
+      const typed=q('#dc-code').value.trim(), msg=q('#dc-msg')
+      if(typed!==opts.code){ msg.style.color='var(--red)'; msg.textContent='The text does not match '+opts.code; return }
+      msg.style.color='var(--muted)'; msg.textContent='Taking backup before delete…'
+      try { await opts.run(typed); closeModal(); toast(opts.done||'Done','ok'); await loadAll() }
+      catch(e){ msg.style.color='var(--red)'; msg.textContent = e.code==='backup_failed' ? 'Backup failed; nothing was deleted.' : e.message }
+    }}])
 }
-async function deleteFY(fy){
-  if(!confirm(`Delete FY ${fy} profile AND all its data permanently?`))return
-  await api.del(`/api/cache/${encodeURIComponent(fy)}`)
-  if(S.currentFY===fy&&S.cache.length>0)S.currentFY=S.cache[0]?.fy||''
-  toast(`FY ${fy} deleted`,'ok');await loadAll()
+async function clearFY(fy, n){
+  confirmDestructive({title:'Clear FY '+fy, code:fy, button:'Clear data',
+    scopeHtml:`Deletes <strong>${n||0}</strong> result rows for FY <strong>${esc(fy)}</strong> in ${esc(S.authUser&&(S.authUser.active_dept_name||S.authUser.dept_name)||'this department')}. The FY profile stays.`,
+    run: c=>api.post(`/api/cache/${encodeURIComponent(fy)}/clear`,{confirm:c}), done:`FY ${fy} data cleared`})
+}
+async function deleteFY(fy, n){
+  confirmDestructive({title:'Delete FY '+fy, code:fy,
+    scopeHtml:`Deletes <strong>${n||0}</strong> result rows and the profile for FY <strong>${esc(fy)}</strong> in ${esc(S.authUser&&(S.authUser.active_dept_name||S.authUser.dept_name)||'this department')}.`,
+    run: async c=>{ await api.del(`/api/cache/${encodeURIComponent(fy)}`,{confirm:c}); if(S.currentFY===fy&&S.cache.length>0)S.currentFY=S.cache[0]?.fy||'' }, done:`FY ${fy} deleted`})
 }
 
 // ── REPORTS ──────────────────────────────────────────────────────────────────
@@ -3808,7 +3899,7 @@ function renderDepartments() {
   if(!S.authUser||S.authUser.role!=='master_admin'){
     q('#master-content').innerHTML='<div class="info-box"><p>Master Admin only.</p></div>';return
   }
-  fetch('/api/departments').then(function(r){return r.json()}).then(function(depts){
+  apiFetch('/api/departments').then(function(r){return r.json()}).then(function(depts){
     let html='<div class="card"><div class="card-head"><p>Departments ('+depts.length+' / 15)</p>'
     html+='<button class="btn btn-primary btn-sm" onclick="openDeptForm()">+ New Department</button></div>'
     html+='<div class="card-body">'
@@ -3848,7 +3939,7 @@ function renderDepartments() {
     html+='</div></div></div>'
 
     // Also show master summary stats at top
-    fetch('/api/master/summary').then(function(r){return r.json()}).then(function(summary){
+    apiFetch('/api/master/summary').then(function(r){return r.json()}).then(function(summary){
       // Update emp count spans by matching dept id in edit buttons
       summary.forEach(function(s){
         var editBtn=document.querySelector('.stat-box [data-id="'+s.id+'"]');
@@ -3911,10 +4002,10 @@ function renderDepartments() {
 }
 
 function deleteDept(did, dname) {
-  openModal('Delete Department', '<p style="margin:0 0 8px">Are you sure you want to delete <strong>' + esc(dname) + '</strong>?</p><p style="color:#dc2626;font-size:12px">This will permanently delete the department and all its data.</p>', [
-    {label: 'Delete', cls: 'btn-danger', fn: function() {
+  openModal('Deactivate Department', '<p style="margin:0 0 8px">Deactivate <strong>' + esc(dname) + '</strong>?</p><p style="font-size:12px;color:var(--muted)">The department and its users are deactivated. Its data and history are kept and it can be reactivated by editing it.</p>', [
+    {label: 'Deactivate', cls: 'btn-danger', fn: function() {
       closeModal()
-      fetch('/api/departments/' + did, {
+      apiFetch('/api/departments/' + did, {
     method: 'DELETE',
     headers: {'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'}
   })
@@ -3966,7 +4057,7 @@ function renderUsers() {
   const isMaster = S.authUser&&S.authUser.role==='master_admin'
   const isDeptAdmin = S.authUser&&S.authUser.role==='dept_admin'
   if(!isMaster&&!isDeptAdmin){q('#master-content').innerHTML='<div class="info-box"><p>Access denied.</p></div>';return}
-  fetch('/api/users').then(function(r){return r.json()}).then(function(users){
+  apiFetch('/api/users').then(function(r){return r.json()}).then(function(users){
     let html='<div class="card"><div class="card-head"><p>User Management</p>'
     html+='<button class="btn btn-primary btn-sm" onclick="openUserForm()">+ New User</button></div>'
     html+='<div class="card-body"><table style="width:100%;border-collapse:collapse;font-size:12px">'
@@ -3998,7 +4089,7 @@ function renderUsers() {
 
 function deleteUser(uid2, uname) {
   if (!confirm('Delete user @' + uname + '?\nThis cannot be undone.')) return
-  fetch('/admin/users/' + uid2 + '/delete', {
+  apiFetch('/admin/users/' + uid2 + '/delete', {
     method: 'POST',
     headers: {'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'}
   })
@@ -4015,7 +4106,7 @@ function deleteUser(uid2, uname) {
 }
 
 function openUserForm(uid2) {
-  fetch('/api/departments').then(function(r){return r.ok?r.json():[]}).then(function(depts){
+  apiFetch('/api/departments').then(function(r){return r.ok?r.json():[]}).then(function(depts){
     const deptOpts=depts.map(function(d){return'<option value="'+d.code+'">'+esc(d.name)+'</option>'}).join('')
     const isMasterAdmin=S.authUser&&S.authUser.role==='master_admin'
     const body='<div class="form-grid-2">'
@@ -4046,7 +4137,7 @@ function openUserForm(uid2) {
     openModal(uid2?'Edit User':'New User',body,[saveBtn,{label:'Cancel',cls:'btn-ghost',fn:()=>closeModal()}],true)
 
     if(uid2){
-      fetch('/api/users').then(r=>r.json()).then(function(users){
+      apiFetch('/api/users').then(r=>r.json()).then(function(users){
         const u=users.find(function(x){return x.id===uid2}); if(!u)return
         setTimeout(function(){
           if(q('#uf-name'))q('#uf-name').value=u.full_name||''
@@ -5561,7 +5652,7 @@ function publishCreatorTree(){
 function exportCreatorDraft(){
   const tree = _treeForExport()
   if(!tree.length){ toast('Nothing to export — build the outline first', 'err'); return }
-  fetch('/api/mpcp/export_draft', {
+  apiFetch('/api/mpcp/export_draft', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({nodes: tree})
   }).then(function(r){
@@ -5576,7 +5667,7 @@ function exportCreatorDraft(){
 }
 function exportCreatorPublished(){
   toast('Preparing export...', 'info')
-  fetch('/api/mpcp/export_published')
+  apiFetch('/api/mpcp/export_published')
     .then(function(res){
       if(!res.ok) return res.json().then(function(e){ throw new Error(e.error||'Export failed') })
       return res.blob()
@@ -5699,7 +5790,7 @@ function _creatorUploadFile(file){
   document.getElementById('creator-upload-preview').style.display='none';
 
   var fd=new FormData(); fd.append('file',file);
-  fetch('/api/mpcp/upload_excel',{method:'POST',credentials:'include',body:fd})
+  apiFetch('/api/mpcp/upload_excel',{method:'POST',credentials:'include',body:fd})
     .then(function(r){return r.json()})
     .then(function(d){
       st.style.display='none';
@@ -6533,7 +6624,9 @@ async function deleteBuilderLayout() {
 // ── END DYNAMIC DASHBOARD ENGINE ─────────────────────────────────────────────
 
 // ── INIT ─────────────────────────────────────────────────────────────────────
-loadAll()
+// Deferred so the 3.1 wrappers at the end of this script (release note,
+// toolbar, banners) are installed before the first load.
+setTimeout(function(){ loadAll() }, 0)
 
 function openChangePassword() {
   openModal('🔒 Change Password', `
@@ -6583,7 +6676,7 @@ async function importEmployees(input) {
   input.value = ''
   toast('Importing employees...', 'info')
   try {
-    const res = await fetch('/api/employees/import', {method:'POST', body:fd})
+    const res = await apiFetch('/api/employees/import', {method:'POST', body:fd})
     const data = await res.json()
     if (data.error) { toast(data.error, 'err'); return }
     toast(`Imported ${data.imported} employees${data.errors?.length?' · '+data.errors.length+' errors':''}`, 'ok')
@@ -6673,6 +6766,167 @@ async function loadEmpTrend(empCode, empName) {
   </div>`).join('')
 }
 
+
+// ── MPCP 3.1 integrity UI (plan 0.12 / 1.12 / 1.14 / 1.15) ──────────────────
+function showImportResults(r){
+  const rows = r.rows || []
+  const tbl = rows.length ? '<div style="max-height:320px;overflow:auto;margin-top:10px"><table><thead><tr><th>Row</th><th>Key</th><th>Outcome</th><th>Reason</th></tr></thead><tbody>'
+    + rows.map(function(o){ return '<tr><td>'+o.row+'</td><td>'+esc(o.key||'')+'</td><td>'+esc(o.outcome)+'</td><td>'+esc(o.reason||'')+'</td></tr>' }).join('')
+    + '</tbody></table></div>' : '<p class="text-xs text-muted">No data rows found in the file.</p>'
+  const sum = '<p style="font-weight:700;font-size:13px">'+(r.added||0)+' added, '+(r.replaced||0)+' replaced'+(r.updated!=null?', '+r.updated+' updated':'')+', '+(r.skipped||0)+' skipped, '+(r.rejected||0)+' rejected</p>'
+  const actions = (r.rejected||0) ? [{label:'Download rejected rows (CSV)', cls:'btn-ghost', fn:()=>{
+    const lines=['row,key,reason'].concat(rows.filter(o=>o.outcome==='rejected').map(o=>[o.row,o.key,o.reason].map(v=>'"'+String(v||'').replace(/"/g,'""')+'"').join(',')))
+    const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/csv'})); a.download='rejected_rows.csv'; a.click()
+  }}] : []
+  openModal('Import results', sum + tbl, actions, true)
+}
+
+let _qPrev = null
+async function qePreview(){
+  const date=q('#qe-date')?.value, emp=q('#qe-emp')?.value, cp=q('#qe-cp')?.value
+  const lockEl=q('#qe-lock'); _qPrev=null
+  if(!date){ qePreviewText(); return }
+  const qs = new URLSearchParams({date, emp_code:emp||'', cp_ref:cp||''})
+  const r = await safeGet('/api/perf/current?'+qs.toString(), null)
+  _qPrev = r
+  const inputs=['qe-total','qe-valb','qe-notes','qe-metric']
+  if(r && r.locked){
+    if(lockEl){ lockEl.classList.remove('hidden'); lockEl.innerHTML='&#128274; FY '+esc(r.fy)+' is locked by '+esc(r.locked_by||'an administrator')+': '+esc(r.lock_reason||'')+'. Entries are read-only.' }
+    inputs.forEach(function(id){const el=q('#'+id); if(el) el.readOnly=true})
+    const b=q('#qe-save-btn'); if(b){ b.disabled=true; b.style.opacity='0.45'; b.style.cursor='not-allowed' }
+    const rb=document.querySelector('[onclick="qeInlineReplace()"]'); if(rb){ rb.disabled=true; rb.style.opacity='0.45' }
+  } else {
+    if(lockEl) lockEl.classList.add('hidden')
+    inputs.forEach(function(id){const el=q('#'+id); if(el) el.readOnly=false})
+    const b=q('#qe-save-btn'); if(b && (hasCap('perf.submit.own')||hasCap('perf.submit.any'))){ b.disabled=false; b.style.opacity=''; b.style.cursor='' }
+    const rb=document.querySelector('[onclick="qeInlineReplace()"]'); if(rb){ rb.disabled=false; rb.style.opacity='' }
+  }
+  qePreviewText()
+}
+function qePreviewText(){
+  const el=q('#qe-preview'); if(!el) return
+  const m=parseInt(q('#qe-total')?.value||0)||0
+  if(!_qPrev || !q('#qe-cp')?.value){ el.textContent=''; return }
+  const n=_qPrev.total||0
+  el.textContent = _qPrev.locked ? '' : ('Current total for '+_qPrev.bs_month+' '+_qPrev.fy+': '+n+'. This entry adds '+m+', giving '+(n+m)+'.')
+}
+async function qeInlineReplace(){
+  const n=(_qPrev&&_qPrev.total)||0, m=parseInt(q('#qe-total')?.value||0)||0
+  openModal('Correct total (replace)', `<p style="font-size:13px">Replaces the month total: <strong>${n} → ${m}</strong>. The old and new values are recorded in the audit log.</p>
+    <div class="form-group"><label class="form-label" for="qe-reason">Reason (required)</label><input class="form-input" id="qe-reason"></div>`,
+    [{label:'Replace total', cls:'btn-primary', fn: async()=>{
+      const reason=q('#qe-reason').value.trim(); if(!reason){ toast('A reason is required','err'); return }
+      window._qReplace=true; window._qReason=reason; closeModal(); await qeInlineSave()
+    }}])
+}
+
+function insertProvisionalBanner(sel){
+  const host=q(sel); if(!host || host.querySelector('.provisional-banner')) return
+  const d=document.createElement('div'); d.className='provisional-banner'; d.setAttribute('role','note')
+  d.style.cssText='margin:0 0 12px;padding:8px 14px;border-radius:6px;background:#fffbeb;border:1px solid #fcd34d;color:#78350f;font-size:12px;font-weight:600'
+  d.textContent='⚠ '+PROVISIONAL_BANNER_TEXT
+  host.insertBefore(d, host.firstChild)
+}
+;(function(){
+  const _rd = renderDashboard
+  renderDashboard = function(){ const r=_rd.apply(this, arguments); insertProvisionalBanner('#tab-dashboard'); return r }
+  // Reports re-render from several places; re-apply the banner and the
+  // "Deleted" tags whenever the report content changes.
+  const rc = document.getElementById('report-content')
+  if(rc && window.MutationObserver){
+    let busy=false
+    new MutationObserver(function(){ if(busy) return; busy=true; insertProvisionalBanner('#report-content'); tagDeletedRefs('#report-content'); busy=false })
+      .observe(rc, {childList:true, subtree:true})
+  }
+  const _rq = renderQuickEntryTab
+  renderQuickEntryTab = function(){ const r=_rq.apply(this, arguments); setTimeout(function(){ qeRestoreDraft(); qePreview() }, 50); return r }
+  const _la = loadAll
+  loadAll = async function(){ const r=await _la.apply(this, arguments); afterLoad(); return r }
+})()
+
+async function afterLoad(){
+  if(!S.authUser) return
+  S.deletedRefs = await safeGet('/api/cps?deleted_refs=1', [])
+  ensureToolbar()
+  if(S.authUser.release_note && !window._relShown){
+    window._relShown=true
+    api.post('/api/auth/release_note_seen',{}).catch(()=>{})  // shown once, however it is dismissed
+    openModal('Security update', '<p style="font-size:13px;line-height:1.6">Security update: passwords reset, department must be selected, scores marked provisional.</p>',
+      [{label:'OK', cls:'btn-primary', fn:()=>closeModal()}])
+  }
+  if(hasCap('system.admin') && !window._healthChecked){
+    window._healthChecked=true
+    const h = await safeGet('/api/health', null)
+    if(h && (h.persistent===false || h.restore_failed || h.restore_pending)){
+      const b=document.createElement('div'); b.setAttribute('role','alert')
+      b.style.cssText='padding:8px 16px;background:#fef2f2;color:#991b1b;font-size:12px;font-weight:600;border-bottom:1px solid #fecaca'
+      b.textContent = h.restore_pending ? 'Restore pending; applies on next restart.'
+        : h.restore_failed ? 'The last staged restore failed ('+h.restore_failed.reason+'); the old data is still live.'
+        : 'Warning: the data directory may not be persistent (it was recreated while databases already held data).'
+      const hd=q('#header'); if(hd) hd.parentNode.insertBefore(b, hd.nextSibling)
+    }
+  }
+}
+function tagDeletedRefs(sel){
+  const host=q(sel); if(!host || !(S.deletedRefs||[]).length) return
+  const refs = {}; S.deletedRefs.forEach(function(d){ refs[d.ref]=d.deleted_at })
+  host.querySelectorAll('.ref-badge').forEach(function(el){
+    const ref=el.textContent.trim()
+    if(refs[ref] && !el.dataset.tagged){ el.dataset.tagged='1'; el.style.opacity='.55'; el.insertAdjacentHTML('afterend',' <span class="badge" style="background:#f1f5f9;color:#475569;font-size:9px">Deleted '+esc(String(refs[ref]).slice(0,10))+'</span>') }
+  })
+}
+function ensureToolbar(){
+  const badge=q('#user-badge'); if(!badge || q('#mpcp-toolbar')) return
+  const bar=document.createElement('div'); bar.id='mpcp-toolbar'; bar.style.cssText='display:flex;gap:6px;align-items:center;margin-left:8px'
+  if(hasCap('history.restore')) bar.insertAdjacentHTML('beforeend','<button class="btn btn-ghost btn-sm" onclick="openDeletedItems()" title="Show deleted items and restore them">&#9851; Deleted items</button>')
+  if(hasCap('system.admin')) bar.insertAdjacentHTML('beforeend','<button class="btn btn-ghost btn-sm" onclick="openBackups()">&#128190; Backups</button>')
+  if(S.authUser.system_role==='master_admin' && S.activeDept) bar.insertAdjacentHTML('beforeend','<span class="badge badge-blue" title="Selected department">'+esc(S.authUser.active_dept_name||S.activeDept)+'</span> <button class="btn btn-ghost btn-sm" onclick="showDeptPickerOverlay()">Switch</button>')
+  badge.parentNode.insertBefore(bar, badge)
+}
+async function openDeletedItems(){
+  const [emps, mps, cps] = await Promise.all([safeGet('/api/employees?include_deleted=1',[]), safeGet('/api/mps?include_deleted=1',[]), safeGet('/api/cps?include_deleted=1',[])])
+  const rows = [].concat(
+    emps.filter(e=>e.deleted_at).map(e=>({kind:'employees',id:e.id,label:(e.emp_code||'')+' '+e.name,at:e.deleted_at,extra:e.transferred_to?'Transferred to '+e.transferred_to:''})),
+    mps.filter(m=>m.deleted_at).map(m=>({kind:'mps',id:m.id,label:m.ref+' '+m.title,at:m.deleted_at})),
+    cps.filter(c=>c.deleted_at).map(c=>({kind:'cps',id:c.id,label:c.ref+' '+c.title,at:c.deleted_at})))
+  const html = rows.length ? '<table><thead><tr><th>Type</th><th>Item</th><th>Deleted</th><th></th></tr></thead><tbody>' + rows.map(function(r){
+      return '<tr><td>'+({employees:'Employee',mps:'MP',cps:'CP'}[r.kind])+'</td><td>'+esc(r.label)+'</td><td>'+esc(String(r.at).slice(0,10))+'</td><td>'
+        +(r.extra?'<span class="text-xs text-muted">'+esc(r.extra)+'</span>':'<button class="btn btn-ghost btn-sm" onclick="restoreItem(\''+r.kind+'\',\''+r.id+'\')">Restore</button>')+'</td></tr>' }).join('') + '</tbody></table>'
+    : '<p class="text-xs text-muted">Nothing has been deleted.</p>'
+  openModal('Deleted items', html, [], true)
+}
+async function restoreItem(kind, id){
+  try { await api.post(`/api/${kind}/${id}/restore`, {}); toast('Restored','ok'); closeModal(); await loadAll() } catch(e){ showErr(e) }
+}
+async function openBackups(){
+  const list = await safeGet('/api/admin/backup', [])
+  const html = '<p class="text-xs text-muted" style="margin-bottom:8px">Backups stay on the server (they contain password hashes). Pre-migration, pre-restore and pre-delete backups are pinned.</p>'
+    + (list.length ? '<div style="max-height:300px;overflow:auto"><table><thead><tr><th>Backup</th><th>Kind</th><th>Created</th></tr></thead><tbody>'
+      + list.map(function(b){ return '<tr><td style="font-family:monospace;font-size:10px">'+esc(b.id)+'</td><td>'+esc(b.kind)+(b.pinned?' 📌':'')+'</td><td>'+esc(b.created_at.replace('T',' '))+'</td></tr>' }).join('') + '</tbody></table></div>'
+      : '<p>No backups yet.</p>')
+    + '<div class="form-group" style="margin-top:12px"><label class="form-label" for="rs-files">Stage restore (manifest.json + .db files from one backup)</label><input type="file" id="rs-files" multiple accept=".db,.json"></div><div id="rs-msg" aria-live="polite" style="font-size:12px;font-weight:600"></div>'
+  openModal('Backups', html, [
+    {label:'Back up now', cls:'btn-primary', fn: async()=>{ try { const r=await api.post('/api/admin/backup',{}); toast('Backup '+r.id+' created','ok'); closeModal(); openBackups() } catch(e){ showErr(e) } }},
+    {label:'Stage restore', cls:'btn-ghost', fn: async()=>{
+      const f=q('#rs-files'), msg=q('#rs-msg'); if(!f.files.length){ msg.textContent='Choose the backup files first'; return }
+      const fd=new FormData(); Array.from(f.files).forEach(x=>fd.append('files', x))
+      const r=await apiFetch('/api/admin/restore-stage',{method:'POST',body:fd}); const j=await r.json()
+      msg.style.color = r.ok ? 'var(--green)' : 'var(--red)'; msg.textContent = r.ok ? 'Restore pending; applies on next restart.' : j.error
+    }}], true)
+}
+async function openTransfer(eid){
+  const emp = getEmp(eid)
+  const [pre, depts] = await Promise.all([safeGet(`/api/employees/${eid}/transfer`, {}), safeGet('/api/departments', [])])
+  const opts = depts.filter(d=>d.active && d.code!==S.activeDept).map(d=>'<option value="'+esc(d.code)+'">'+esc(d.name)+'</option>').join('')
+  openModal('Transfer '+(emp?emp.name:''), `
+    <div class="form-group"><label class="form-label" for="tr-dept">Target department</label><select class="form-select" id="tr-dept">${opts||'<option value="">No other active departments</option>'}</select></div>
+    <p style="font-size:12px">Closes <strong>${pre.open_assignments||0}</strong> CP/MP assignments; past results (${pre.perf_rows||0}) stay in ${esc(S.activeDept||'this department')}.</p>
+    <div class="form-group"><label class="form-label" for="tr-date">Effective date</label><input type="date" class="form-input" id="tr-date" value="${todayISO()}"></div>`,
+    [{label:'Transfer', cls:'btn-primary', fn: async()=>{
+      const tgt=q('#tr-dept').value; if(!tgt){ toast('Choose a target department','err'); return }
+      try { await api.post(`/api/employees/${eid}/transfer`, {target_dept:tgt, effective_date:q('#tr-date').value}); toast('Transferred to '+tgt,'ok'); closeModal(); await loadAll() } catch(e){ showErr(e) }
+    }}])
+}
 </script>
 
 </body>

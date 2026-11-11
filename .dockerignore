@@ -1,0 +1,26 @@
+.git
+.gitignore
+.github/
+data/
+*.db
+*.db-journal
+*.key
+backups/
+MPCP_backups/
+demo-data/
+.gstack/
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+.env
+HOD PHOTO.jpg
+MPCP_EMP*.xlsx
+Team_MPCP_Book_*.xlsx
+Compiled_MPCP_Upload.xlsx
+Master working for claude.xlsx
+BACKUP/
+files.zip
+*.md
+!README.md
+!docs/errors.md

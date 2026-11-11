@@ -1,17 +1,12 @@
 FROM python:3.11-slim
 
 WORKDIR /app
-
-# Install dependencies first (layer cache optimization)
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-
-# Copy app files
 COPY . .
 
-# HF Spaces runs as non-root; ensure /data is writable if mounted
+# Data lives on a persistent volume, never in the image.
+ENV MPCP_DATA_DIR=/data MPCP_HOST=0.0.0.0 MPCP_PORT=7860
 RUN mkdir -p /data
-
 EXPOSE 7860
-
 CMD ["python", "app.py"]

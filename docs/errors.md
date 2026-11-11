@@ -1,0 +1,124 @@
+# MPCP error codes
+
+Every API error is an RFC 9457 `application/problem+json` body:
+`type` (a link to the heading below), `title`, `status`, `detail` (the message shown in the UI, naming the actual values),
+`instance` (the request id; quote it when reporting a problem), plus `code` and `details`.
+`error` repeats `detail` for older UI code. The UI shows `detail` inline on forms, per row in import results,
+and as a toast for background actions.
+
+## bad_request
+400. The request is missing a field or has an invalid value. The detail names the field and value.
+
+## not_found
+404. The route, department, item or backup does not exist.
+
+## not_authenticated
+401. Sign in required. The UI saves an unsent Quick Entry form, goes to the login page, then restores it.
+
+## forbidden_capability
+403. "Requires <capability> (<role>); ask your department admin". `details.capability`, `details.role`, `details.granted_by`.
+
+## password_change_required
+403. The account must change its password (security update). The UI redirects to `/change_password`.
+
+## dept_required
+400. A master_admin has no department selected. Select one with `POST /api/auth/switch_dept` (the UI opens the department picker).
+
+## csrf_failed
+403. The security token is missing or wrong. Reload the page and try again.
+
+## locked_account
+429. Too many failed sign-ins. The lock expires after 15 minutes; an administrator can clear it (admin panel, or `python tools/unlock_user.py <username>`).
+
+## fy_locked
+403. "FY <fy> is locked by <user>: <reason>". Ask a master_admin to unlock it (a reason is required).
+
+## fy_not_found
+404. The financial year profile does not exist.
+
+## cp_closed
+409. "This CP is closed". Closed CPs reject new submissions.
+
+## cp_deleted
+409. "This CP is deleted". Restore it first (dept_admin and above).
+
+## cp_not_found
+404. The CP ref or id does not exist.
+
+## emp_not_found
+404. The employee code or id does not exist or is deleted.
+
+## not_owner
+403. "You are not an owner of this CP", or you tried to enter results for someone else.
+
+## not_linked
+403. "Your account is not linked to an employee record; contact your department admin".
+
+## duplicate_key
+409. A result (or item id) already exists for that key. The detail names the existing row.
+
+## duplicate_ref
+409. "CP ref <ref> already exists; edit it, or Restore it if deleted". Also used for MP refs, usernames and department codes.
+
+## duplicate_emp_code
+409. The employee code already exists among active employees.
+
+## date_fy_mismatch
+400. The date's BS month/FY differs from the submitted FY/month. `details` gives both.
+
+## date_out_of_range
+400. The date is outside the supported calendar range (`details.supported_from` to `details.supported_to`). Never defaulted.
+
+## invalid_date
+400. The date is not in YYYY-MM-DD form.
+
+## override_requires_replace
+400. A C/NC/NA status override can only be set through "Correct total (replace)", which needs perf.edit.
+
+## idempotency_key_reused
+422. The same `Idempotency-Key` was sent with a different body. Retries must resend the same body.
+
+## audit_failed
+500. The audit record could not be written, so the change was rolled back and nothing was changed.
+
+## confirm_mismatch
+400. The typed confirmation (`confirm`: the FY or department code) does not match.
+
+## has_history
+409. The item has performance history, so it can only be soft-deleted (or the department only deactivated).
+
+## department_inactive
+409. The target department is deactivated.
+
+## busy
+503. "The system is busy. Your entry was not saved. Retry". The UI retries once after 1 second.
+
+## backup_failed
+500. "Backup failed; nothing was deleted." `details.path` and `details.free_bytes`.
+
+## backup_not_found
+404. No backup with that id. Run `python tools/restore.py --list`.
+
+## backup_invalid
+400. The backup failed checksum or integrity verification.
+
+## restore_rejected
+400. A staged-restore file was rejected: not SQLite, larger than the limit (50 MB), or not matching the manifest checksum.
+
+## app_running
+409 (CLI exit 1). The app holds `DATA_DIR/.app.lock.db`. Stop the app, then re-run.
+
+## server_error
+500. "Something went wrong (ref: <request id>)". The exception is logged to stderr with the request id; it is never returned.
+
+## Startup and CLI codes
+
+These are printed by `python app.py` and `tools/*.py` (exit 1) with the context and the fix.
+
+- `config_missing_data_dir`: inside a container `MPCP_DATA_DIR` is required. Fix: `MPCP_DATA_DIR=/data`.
+- `no_admin`: no active master_admin. Fix: `python tools/create_admin.py --username admin --password-stdin`.
+- `migration_failed`: names the migration, DB, SQL error, DBs already migrated, the pre-migration backup id and `DATA_DIR/logs/migrate-<ts>.log`.
+- `duplicates_found`: names `DATA_DIR/reports/duplicates-<db>.csv`. Resolve per OD11, then `python tools/migrate.py --dry-run`.
+- `migrate_lock_held`: another process is migrating. Stop it.
+- `migrations_pending`: `MPCP_AUTO_MIGRATE=0` and migrations are pending. Run `python tools/migrate.py --apply`.
+- `data_dir_not_empty`: `seed_demo.py` refuses a data directory that holds data.

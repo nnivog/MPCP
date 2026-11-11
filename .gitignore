@@ -24,3 +24,7 @@ files.zip
 __pycache__/
 *.pyc
 .pytest_cache/
+demo-data/
+demo-browse/
+reports-junit.xml
+*.xml.tmp

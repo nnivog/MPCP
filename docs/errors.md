@@ -122,3 +122,24 @@ These are printed by `python app.py` and `tools/*.py` (exit 1) with the context 
 - `migrate_lock_held`: another process is migrating. Stop it.
 - `migrations_pending`: `MPCP_AUTO_MIGRATE=0` and migrations are pending. Run `python tools/migrate.py --apply`.
 - `data_dir_not_empty`: `seed_demo.py` refuses a data directory that holds data.
+
+## Dataset probe codes (DM-0)
+
+Printed by `python tools/probe_dataset.py` (plan C.9). Exit 1 for these; exit 2 for a usage error;
+exit 3 with `--strict` when rows would be rejected, and always for `structure_changed`.
+
+- `file_type`: not an `.xlsx` saved by Excel, not UTF-8 CSV, or not a zip package. Fix: save as `.xlsx` or "CSV UTF-8".
+- `file_too_large`: names which limit, the actual value, the limit and its env var (`MPCP_IMPORT_MAX_MB`,
+  `MPCP_IMPORT_MAX_ROWS`, `MPCP_IMPORT_PART_MAX_MB`, `MPCP_IMPORT_MAX_RATIO`). Fix: export a table-only workbook or a CSV.
+- `data_model_only`: the workbook keeps its data in the Excel Data Model, which MPCP cannot read.
+  Fix: load the MPCP query to a worksheet table (`docs/powerquery/Report_STPL_GDR.m`) or export it as CSV.
+- `table_not_found`, `sheet_not_found`, `choose_table`: list the tables and sheets found. Fix: pass `--table NAME`.
+- `empty_file`: no header row.
+- `dept_not_found`, `db_unreadable`: the `--dept` database does not exist or is not an MPCP department DB.
+- `dependency_missing`: `defusedxml` is not installed. Fix: `pip install -r requirements.txt`.
+- `structure_changed`: a C.0 column is missing; the output lists expected and found headers.
+
+Rejected-row reason codes, each printed with its fix: `missing_key`, `company_not_allowed`, `cp_not_linked`,
+`unknown_cp`, `unknown_emp`, `ambiguous_emp`, `not_owner_on_date`, `unknown_branch`, `unknown_sector`,
+`invalid_status`, `missing_date`, `date_format`, `date_out_of_range`, `fy_locked`, `duplicate_key`
+(the list and fix text live in `services/dataset_rules.py`).

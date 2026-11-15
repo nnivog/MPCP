@@ -94,4 +94,46 @@ Deferred work collected by the /autoplan review of `PHASE_0_AND_PHASE_1_IMPLEMEN
 **Priority:** P3
 **Depends on:** None
 
+## Data management
+
+Deferred by the /autoplan review of `MPCP_DATA_MANAGEMENT_PLAN.md` (2026-11-15). Nothing here is in that plan's DM-0..DM-6 scope.
+
+### Read-only NAV connector or on-prem extractor
+
+**What:** Read the `Report_*` datasets straight from the NAV 2013 R2 SQL database, or from a small on-prem extractor that writes C.0 CSVs to a share, instead of an Excel export.
+
+**Why:** It removes the manual Power Query refresh and export step, and the Data Model-only workbook problem.
+
+**Context:** Deferred in the CEO review (E4, decision 5). It needs a new driver dependency, read-only DB credentials and DBA approval. Compare it with DM-5 file sources once OD-DM1 (on-prem hosting) and OD-DM15 (ERP migration) are answered.
+
+**Effort:** L
+**Priority:** P2
+**Depends on:** DM-3 and DM-4 shipped; OD-DM1; OD-DM15
+
+### Notifications for refresh failures and items needing review
+
+**What:** Email or in-app notification when a refresh ends `failed`, `unavailable` or `needs_review`, or when a batch awaits review.
+
+**Why:** Today the status shows only in the External Sources list and the Needs attention strip.
+
+**Context:** Deferred in the CEO review (E6, decision 7); there is no mail infrastructure. The badge count from F.7.3 covers the in-app case.
+
+**Effort:** M
+**Priority:** P3
+**Depends on:** DM-5/DM-6; a mail relay
+
+### Snapshot datasets (Vehicle Stock ageing)
+
+**What:** Support datasets with no event date and no CP link, such as `Report_Vehicle Stock` ("Ageing Today"), as dated snapshots.
+
+**Why:** Stock ageing is reported today, but the plan's event-window and missing logic does not fit a snapshot.
+
+**Context:** Excluded in the CEO review (C.3 "not in this plan"). It needs its own key (snapshot date + VIN) and no derivation into `perf`.
+
+**Effort:** M
+**Priority:** P3
+**Depends on:** DM-3
+
+The design-system item above (DESIGN.md via /design-consultation) also covers the new Data Manager sub-tabs (F.7).
+
 ## Completed

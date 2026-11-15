@@ -2,7 +2,8 @@
 
   --data-dir DIR   (default: MPCP_DATA_DIR or ./data, as config.py)
   --json           machine-readable output on stdout
-  exit 0 success, 1 operational failure, 2 usage error; errors go to stderr
+  exit 0 success, 1 operational failure, 2 usage error, 3 needs review
+  (findings a person must look at); errors go to stderr
   destructive actions need --yes and never prompt when stdin is not a TTY
 """
 import argparse
@@ -67,6 +68,15 @@ def fail(args, code, message, fix=None, details=None):
     for k, v in (details or {}).items():
         print(f'  {k}: {v}', file=sys.stderr)
     sys.exit(1)
+
+
+def usage(prog, message):
+    """Exit 2: the command line itself is wrong (plan C.9)."""
+    print(f'{prog}: usage error: {message}', file=sys.stderr)
+    sys.exit(2)
+
+
+NEEDS_REVIEW = 3  # findings a person must look at (probe --strict, refresh needs_review; plan C.9)
 
 
 def app_running(cfg):

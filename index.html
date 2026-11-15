@@ -1831,8 +1831,7 @@ async function delMP(id){if(!confirm('Delete this MP? It disappears from entry l
 async function uploadMPExcel(input){
   const fd=new FormData();fd.append('file',input.files[0])
   const r=await apiFetch('/api/mps/import_excel',{method:'POST',body:fd}).then(r=>r.json())
-  toast(r.imported!=null?`✅ ${r.imported} MPs imported`:`❌ ${r.error||'Error'}`,(r.imported?'ok':'error'))
-  if(r.errors?.length) console.warn('Import errors:',r.errors)
+  if(r.rows) showImportResults(r); else toast(`❌ ${r.detail||r.error||'Error'}`,'error')
   await loadAll();input.value=''
 }
 
@@ -1930,7 +1929,7 @@ async function delCP(id){if(!confirm('Delete this Checking Point? Its past resul
 async function uploadCPExcel(input){
   const fd=new FormData();fd.append('file',input.files[0])
   const r=await apiFetch('/api/cps/import_excel',{method:'POST',body:fd}).then(r=>r.json())
-  toast(r.imported!=null?`✅ ${r.imported} CPs imported`:`❌ ${r.error||'Error'}`,(r.imported?'ok':'error'))
+  if(r.rows) showImportResults(r); else toast(`❌ ${r.detail||r.error||'Error'}`,'error')
   await loadAll();input.value=''
 }
 
@@ -6678,8 +6677,8 @@ async function importEmployees(input) {
   try {
     const res = await apiFetch('/api/employees/import', {method:'POST', body:fd})
     const data = await res.json()
-    if (data.error) { toast(data.error, 'err'); return }
-    toast(`Imported ${data.imported} employees${data.errors?.length?' · '+data.errors.length+' errors':''}`, 'ok')
+    if (!data.rows) { toast(data.detail || data.error || 'Import failed', 'err'); return }
+    showImportResults(data)
     await loadAll(); renderTeam()
   } catch(e) { toast('Import failed: '+e.message, 'err') }
 }

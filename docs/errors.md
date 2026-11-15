@@ -111,6 +111,10 @@ and as a toast for background actions.
 ## server_error
 500. "Something went wrong (ref: <request id>)". The exception is logged to stderr with the request id; it is never returned.
 
+## file_too_large
+413. The uploaded file has more data rows than `MPCP_IMPORT_MAX_ROWS` (default 200000). Nothing was imported.
+Split the file, or export only the period you need. `details.limit`, `details.actual`, `details.env_var`.
+
 ## Startup and CLI codes
 
 These are printed by `python app.py` and `tools/*.py` (exit 1) with the context and the fix.

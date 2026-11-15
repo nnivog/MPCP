@@ -22,7 +22,8 @@ import re
 import sqlite3
 import sys
 
-import _cli  # noqa: F401  (puts the repo root on sys.path)
+import _cli  # also puts the repo root on sys.path
+from _cli import fail
 from services import dataset_rules as R
 from services.import_readers import ReadError, open_rows, read_report_range
 
@@ -30,20 +31,7 @@ DEPT_RE = re.compile(r'^[A-Za-z0-9_\-]+$')
 
 
 def usage(msg):
-    print(f'probe_dataset: usage error: {msg}', file=sys.stderr)
-    sys.exit(2)
-
-
-def fail(args, code, message, fix=None, details=None):
-    if args.json:
-        print(json.dumps({'ok': False, 'code': code, 'message': message, 'fix': fix, 'details': details or {}},
-                         default=str))
-    print(f'error [{code}]: {message}', file=sys.stderr)
-    if fix:
-        print(f'  fix: {fix}', file=sys.stderr)
-    for k, v in (details or {}).items():
-        print(f'  {k}: {v}', file=sys.stderr)
-    sys.exit(1)
+    _cli.usage('probe_dataset', msg)
 
 
 # ── definition ─────────────────────────────────────────────────────────────
@@ -379,8 +367,8 @@ def main(argv=None):
     else:
         print(render(out))
     if out['structure']['missing']:
-        sys.exit(3)
-    sys.exit(3 if (args.strict and findings) else 0)
+        sys.exit(_cli.NEEDS_REVIEW)
+    sys.exit(_cli.NEEDS_REVIEW if (args.strict and findings) else 0)
 
 
 if __name__ == '__main__':

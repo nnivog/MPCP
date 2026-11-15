@@ -1,6 +1,7 @@
 """Race-free performance writes (plan 1.8 / 1.9).
 
-Every perf write path goes through write_result(), so no write bypasses the
+Every perf write path goes through check_write() + _upsert_perf() (write_result()
+wraps them in one BEGIN IMMEDIATE; file imports wrap a whole file), so no write bypasses the
 UNIQUE(emp_id, cp_id, period_key) key. Checks run in this fixed order:
 capability -> user/employee link -> CP (exists, active, not deleted) ->
 ownership -> FY lock. The write runs inside BEGIN IMMEDIATE with
@@ -117,10 +118,13 @@ def _sha(body):
 
 # ── the single write path ───────────────────────────────────────────────────
 
-def write_result(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None, date=None, fy=None,
-                 bs_month=None, total=0, compliant=0, actual_val=0, unit=None, notes='',
-                 status_override=None, mode='add', metric=None, reason='', idem_key=None, idem_body=None,
-                 master_path=None, source='api'):
+def check_write(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None, date=None, fy=None,
+                bs_month=None, total=0, compliant=0, actual_val=0, unit=None, metric=None,
+                status_override=None, mode='add'):
+    """Every check of a performance write, in the fixed order: capability ->
+    user/employee link -> CP -> ownership -> FY lock -> values. Writes nothing.
+    Returns the prepared write for _upsert_perf. Raises ApiError on the first failure.
+    Used by write_result() and by the file imports (one transaction per file)."""
     caps = perm.caps_for(user.get('role'))
     # 1. capability
     if not ({'perf.submit.own', 'perf.submit.any'} & caps):
@@ -160,15 +164,15 @@ def write_result(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=Non
         raise ApiError('cp_closed', f"CP {cp['ref']} is closed", cp_ref=cp['ref'])
 
     fy, month, entry_date = cal.resolve_period(date, fy, bs_month)
-    pkey = cal.period_key(fy, month)
 
     # 4. ownership
     if not any_emp and not is_owner(db, emp['id'], cp['id'], entry_date or None):
         raise ApiError('not_owner', f"You are not an owner of CP {cp['ref']}", cp_ref=cp['ref'])
 
-    # 5. FY lock (checked again inside the transaction below)
+    # 5. FY lock (checked again inside the transaction by _upsert_perf)
     assert_writable(db, fy, user)
 
+    # 6. values
     total = int(float(total or 0))
     compliant = int(float(compliant or 0))
     if total < 0 or compliant < 0:
@@ -185,7 +189,26 @@ def write_result(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=Non
     if cp['mp_id']:
         mp = db.execute('SELECT ref FROM main.mps WHERE id=?', (cp['mp_id'],)).fetchone()
         mp_ref = mp['ref'] if mp else ''
+    return {'user': user, 'emp': emp, 'cp': cp, 'fy': fy, 'month': month, 'entry_date': entry_date,
+            'pkey': cal.period_key(fy, month), 'total': total, 'compliant': compliant, 'actual_val': actual_val,
+            'unit': unit, 'metric': metric, 'tgt_val': tgt_val, 'mp_ref': mp_ref, 'mp_id': mp_id,
+            'override': override, 'mode': mode}
 
+
+def _upsert_perf(db, w, notes=''):
+    """Write one prepared result (from check_write). Transaction-free: the caller
+    holds the transaction and calls update_cache() once per touched FY.
+    Returns (result, old_row_dict_or_None); result has 'skipped' for mode 'skip'
+    on an existing key."""
+    emp, cp, fy, month, pkey, mode = w['emp'], w['cp'], w['fy'], w['month'], w['pkey'], w['mode']
+    override, entry_date = w['override'], w['entry_date']
+    total, compliant, actual_val = w['total'], w['compliant'], w['actual_val']
+    assert_writable(db, fy, w['user'])
+    existing = db.execute('SELECT * FROM main.perf WHERE emp_id=? AND cp_id=? AND period_key=?',
+                          (emp['id'], cp['id'], pkey)).fetchone()
+    if existing and mode == 'skip':
+        return {'skipped': True, 'id': existing['id'], 'period_key': pkey, 'reason': 'exists'}, dict(existing)
+    old = dict(existing) if existing else None
     if override == 'NA':
         compliant, nc = 0, 0
     elif override == 'C':
@@ -194,7 +217,56 @@ def write_result(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=Non
         compliant, nc = 0, total
     else:
         nc = total - compliant
+    accumulated = False
+    stamp = (entry_date or datetime.date.today().isoformat())
+    if existing and mode == 'add':
+        accumulated = True
+        total = (existing['total'] or 0) + total
+        compliant = (existing['compliant'] or 0) + compliant
+        nc = total - compliant
+        actual_val = max(actual_val, existing['actual_val'] or 0)
+        pct_c = round(compliant / total * 100, 2) if total else 0
+        pct_nc = round(nc / total * 100, 2) if total else 0
+        status = 'C' if pct_c >= 95 else 'NC'
+        note_txt = existing['notes'] or ''
+        if notes:
+            note_txt = (note_txt + '\n' if note_txt else '') + f'[{stamp}] {notes}'
+    else:
+        pct_c = round(compliant / total * 100, 2) if total else 0
+        pct_nc = round(nc / total * 100, 2) if total else 0
+        status = override or calc_status(actual_val, w['tgt_val'], w['unit'])
+        note_txt = notes or ''
+    pid = existing['id'] if existing else uid()
+    db.execute("""INSERT INTO main.perf(id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,metric,total,
+                    compliant,non_compliant,pct_compliant,pct_nc,target_val,actual_val,unit,status,notes,
+                    entry_date,cp_id,mp_id,period_key)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                  ON CONFLICT(emp_id, cp_id, period_key) DO UPDATE SET
+                    total=excluded.total, compliant=excluded.compliant, non_compliant=excluded.non_compliant,
+                    pct_compliant=excluded.pct_compliant, pct_nc=excluded.pct_nc,
+                    target_val=excluded.target_val, actual_val=excluded.actual_val, unit=excluded.unit,
+                    status=excluded.status, notes=excluded.notes, metric=excluded.metric,
+                    entry_date=excluded.entry_date, emp_code=excluded.emp_code,
+                    mp_ref=excluded.mp_ref, cp_ref=excluded.cp_ref, mp_id=excluded.mp_id""",
+               (pid, fy, month, cal.QUARTER[month], emp['id'], emp['emp_code'] or '', w['mp_ref'], cp['ref'],
+                w['metric'], total, compliant, nc, pct_c, pct_nc, w['tgt_val'], actual_val, w['unit'], status,
+                note_txt, entry_date or (existing['entry_date'] if existing else ''), cp['id'], w['mp_id'], pkey))
+    result = {'id': pid, 'fy': fy, 'bs_month': month, 'quarter': cal.QUARTER[month], 'period_key': pkey,
+              'emp_code': emp['emp_code'], 'emp_id': emp['id'], 'mp_ref': w['mp_ref'], 'cp_ref': cp['ref'],
+              'metric': w['metric'], 'total': total, 'compliant': compliant, 'non_compliant': nc,
+              'pct_compliant': pct_c, 'pct_nc': pct_nc, 'status': status, 'unit': w['unit'],
+              'notes': note_txt, 'loc': '', 'accumulated': accumulated, 'mode': mode,
+              'previous_total': old['total'] if old else 0, 'replaced': bool(old) and mode == 'replace'}
+    return result, old
 
+
+def write_result(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None, date=None, fy=None,
+                 bs_month=None, total=0, compliant=0, actual_val=0, unit=None, notes='',
+                 status_override=None, mode='add', metric=None, reason='', idem_key=None, idem_body=None,
+                 master_path=None, source='api'):
+    w = check_write(db, user, emp_id=emp_id, emp_code=emp_code, cp_id=cp_id, cp_ref=cp_ref, date=date, fy=fy,
+                    bs_month=bs_month, total=total, compliant=compliant, actual_val=actual_val, unit=unit,
+                    metric=metric, status_override=status_override, mode=mode)
     atomic_audit = mode == 'replace'
     if atomic_audit and master_path:
         core.attach(db, master_path, 'master')
@@ -211,55 +283,13 @@ def write_result(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=Non
                 out = json.loads(prev['response_json'])
                 out['replayed'] = True
                 return out
-        assert_writable(db, fy, user)
-        existing = db.execute('SELECT * FROM main.perf WHERE emp_id=? AND cp_id=? AND period_key=?',
-                              (emp['id'], cp['id'], pkey)).fetchone()
-        if existing and mode == 'skip':
-            return {'skipped': True, 'id': existing['id'], 'period_key': pkey, 'reason': 'exists'}
-        old = dict(existing) if existing else None
-        accumulated = False
-        stamp = (entry_date or datetime.date.today().isoformat())
-        if existing and mode == 'add':
-            accumulated = True
-            total = (existing['total'] or 0) + total
-            compliant = (existing['compliant'] or 0) + compliant
-            nc = total - compliant
-            actual_val = max(actual_val, existing['actual_val'] or 0)
-            pct_c = round(compliant / total * 100, 2) if total else 0
-            pct_nc = round(nc / total * 100, 2) if total else 0
-            status = 'C' if pct_c >= 95 else 'NC'
-            note_txt = existing['notes'] or ''
-            if notes:
-                note_txt = (note_txt + '\n' if note_txt else '') + f'[{stamp}] {notes}'
-        else:
-            pct_c = round(compliant / total * 100, 2) if total else 0
-            pct_nc = round(nc / total * 100, 2) if total else 0
-            status = override or calc_status(actual_val, tgt_val, unit)
-            note_txt = notes or ''
-        pid = existing['id'] if existing else uid()
-        db.execute("""INSERT INTO main.perf(id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,metric,total,
-                        compliant,non_compliant,pct_compliant,pct_nc,target_val,actual_val,unit,status,notes,
-                        entry_date,cp_id,mp_id,period_key)
-                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                      ON CONFLICT(emp_id, cp_id, period_key) DO UPDATE SET
-                        total=excluded.total, compliant=excluded.compliant, non_compliant=excluded.non_compliant,
-                        pct_compliant=excluded.pct_compliant, pct_nc=excluded.pct_nc,
-                        target_val=excluded.target_val, actual_val=excluded.actual_val, unit=excluded.unit,
-                        status=excluded.status, notes=excluded.notes, metric=excluded.metric,
-                        entry_date=excluded.entry_date, emp_code=excluded.emp_code,
-                        mp_ref=excluded.mp_ref, cp_ref=excluded.cp_ref, mp_id=excluded.mp_id""",
-                   (pid, fy, month, cal.QUARTER[month], emp['id'], emp['emp_code'] or '', mp_ref, cp['ref'],
-                    metric, total, compliant, nc, pct_c, pct_nc, tgt_val, actual_val, unit, status, note_txt,
-                    entry_date or (existing['entry_date'] if existing else ''), cp['id'], mp_id, pkey))
-        update_cache(db, fy)
-        result = {'id': pid, 'fy': fy, 'bs_month': month, 'quarter': cal.QUARTER[month], 'period_key': pkey,
-                  'emp_code': emp['emp_code'], 'emp_id': emp['id'], 'mp_ref': mp_ref, 'cp_ref': cp['ref'],
-                  'metric': metric, 'total': total, 'compliant': compliant, 'non_compliant': nc,
-                  'pct_compliant': pct_c, 'pct_nc': pct_nc, 'status': status, 'unit': unit,
-                  'notes': note_txt, 'loc': '', 'accumulated': accumulated, 'mode': mode,
-                  'previous_total': old['total'] if old else 0, 'replaced': bool(old) and mode == 'replace'}
+        result, old = _upsert_perf(db, w, notes)
+        if result.get('skipped'):
+            return result
+        update_cache(db, w['fy'])
         if atomic_audit:
-            audit_service.log_audit('PERF_REPLACE', 'perf', pid, f'Correction for {cp["ref"]} {pkey}', conn=db,
+            audit_service.log_audit('PERF_REPLACE', 'perf', result['id'],
+                                    f'Correction for {w["cp"]["ref"]} {w["pkey"]}', conn=db,
                                     old=old, new=result, reason=reason)
         if idem_key:
             db.execute('INSERT INTO main.idempotency_keys(user_id,key,body_sha256,response_json,created_at) '

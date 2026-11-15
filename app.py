@@ -815,73 +815,297 @@ def employees_template():
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         headers={'Content-Disposition':'attachment;filename=employee_import_template.xlsx'})
 
+# ── DM-1a: legacy import fixes (MPCP_DATA_MANAGEMENT_PLAN.md B.2, A.3 R5) ─────
+# Each import runs in one transaction with its audit row. A row that fails a
+# check is rejected and reported; the other rows commit. An unexpected error
+# writes nothing. Blank cells keep the stored value; #CLEAR clears an optional
+# field. Unknown references reject the row instead of being dropped silently.
+CLEAR_TOKEN = '#CLEAR'
+EMP_TEMPLATE_EXAMPLES = {('EMP000001', 'John Doe'), ('EMP000002', 'Jane Smith')}
+
+
+def _cell(row, i):
+    """Cell text, or None when the column is absent or the cell is blank."""
+    if i is None or i >= len(row):
+        return None
+    v = row[i]
+    if v is None:
+        return None
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    s = str(v).strip()
+    return s or None
+
+
+def _merge(stored, given):
+    """B.2 rule 3: a blank cell keeps the stored value; #CLEAR clears it."""
+    if given is None:
+        return stored
+    if given.upper() == CLEAR_TOKEN:
+        return ''
+    return given
+
+
+def _int_cell(v, field):
+    if v is None:
+        return None
+    if v.upper() == CLEAR_TOKEN:
+        return 0
+    try:
+        return int(float(v))
+    except ValueError:
+        raise ApiError('bad_request', f"{field} must be a number, got '{v}'")
+
+
+def _row_cap(n):
+    from services.import_readers import limits
+    cap = limits()['max_rows']
+    if n > cap:
+        raise ApiError('file_too_large', f'The file has {n} rows, over the limit of {cap} (MPCP_IMPORT_MAX_ROWS)',
+                       status=413, limit=cap, actual=n, env_var='MPCP_IMPORT_MAX_ROWS')
+
+
+def _in_savepoint(db, fn):
+    """Run one row's writes so a failure undoes that row only."""
+    db.execute('SAVEPOINT import_row')
+    try:
+        out = fn()
+    except BaseException:
+        db.execute('ROLLBACK TO import_row')
+        db.execute('RELEASE import_row')
+        raise
+    db.execute('RELEASE import_row')
+    return out
+
+
+def _owner_codes(raw, code_map):
+    """Owner_Codes cell -> (emp ids, unknown codes). None when the cell is blank."""
+    if raw is None:
+        return None, []
+    codes = [x.strip() for x in raw.split(',') if x.strip()]
+    return [code_map[c] for c in codes if c in code_map], [c for c in codes if c not in code_map]
+
+
+def _sheet_rows(f):
+    """(lower-case headers, rows from the row after the header) of the active sheet."""
+    wb = openpyxl.load_workbook(f, data_only=True)
+    ws = wb.active
+    it = ws.iter_rows(values_only=True)
+    hdrs = [str(c or '').strip().lower() for c in next(it, ())]
+    rows = [(i, list(r)) for i, r in enumerate(it, 2)]
+    return hdrs, rows
+
+
+def _col(hdrs, name, aliases=()):
+    return next((hdrs.index(a) for a in [name, *aliases] if a in hdrs), None)
+
+
 @app.route('/api/employees/import', methods=['POST'])
 def import_employees():
+    """Upsert on emp_code (DM-1a). Data starts on the row after the header; the
+    template's two example rows are skipped and reported. Blank cells keep the
+    stored value; #CLEAR clears role, email or manager. An unknown manager code
+    rejects that row."""
     f = request.files.get('file')
     if not f: return json_error('No file')
     db = get_db()
     ext = f.filename.lower().split('.')[-1]
-    imported = 0; errors = []; rows = []
-    if ext in ('xlsx','xls'):
+    raw = []
+    if ext in ('xlsx', 'xls'):
         if not HAS_OPENPYXL: return json_error('pip install openpyxl')
-        wb = openpyxl.load_workbook(f, data_only=True); ws = wb.active
-        hdrs = [str(c.value or '').strip().lower() for c in next(ws.iter_rows(min_row=1,max_row=1))]
-        def col(n,al=[]): return next((hdrs.index(a) for a in [n]+al if a in hdrs), None)
-        ci=col('emp_code',['code']); cn=col('name',['full name'])
-        cr=col('role',['designation']); cl=col('level')
-        cd=col('department',['dept']); cm=col('manager_code',['manager code'])
-        ce=col('email',['email address'])
-        for i,row in enumerate(ws.iter_rows(min_row=3,values_only=True),3):
-            try:
-                name = str(row[cn] or '').strip() if cn is not None else ''
-                if not name or name.startswith('←'): continue
-                rows.append({'emp_code':str(row[ci] or '').strip() if ci is not None else '',
-                             'name':name,'role':str(row[cr] or '') if cr is not None else '',
-                             'level':int(row[cl] or 3) if cl is not None else 3,
-                             'dept':str(row[cd] or 'Ops') if cd is not None else 'Ops',
-                             'manager_code':str(row[cm] or '').strip() if cm is not None else '',
-                             'email':str(row[ce] or '') if ce is not None else ''})
-            except Exception as e: errors.append(f"Row {i}: {e}")
+        hdrs, rows = _sheet_rows(f)
+        ci = _col(hdrs, 'emp_code', ['code']); cn = _col(hdrs, 'name', ['full name'])
+        cr = _col(hdrs, 'role', ['designation']); cl = _col(hdrs, 'level')
+        cd = _col(hdrs, 'department', ['dept']); cm = _col(hdrs, 'manager_code', ['manager code'])
+        ce = _col(hdrs, 'email', ['email address'])
+        for i, row in rows:
+            raw.append((i, {'emp_code': _cell(row, ci), 'name': _cell(row, cn), 'role': _cell(row, cr),
+                            'level': _cell(row, cl), 'dept': _cell(row, cd), 'manager_code': _cell(row, cm),
+                            'email': _cell(row, ce)}))
     else:
-        text = f.read().decode('utf-8-sig'); reader = csv.DictReader(io.StringIO(text))
-        for row in reader:
-            name = (row.get('Name','') or row.get('name','')).strip()
-            if not name: continue
-            rows.append({'emp_code':(row.get('Emp_Code','') or row.get('emp_code','')).strip(),
-                         'name':name,'role':row.get('Role',''),'level':int(row.get('Level',3) or 3),
-                         'dept':row.get('Department','Ops') or 'Ops',
-                         'manager_code':(row.get('Manager_Code','') or row.get('manager_code','')).strip(),
-                         'email':row.get('Email','') or ''})
-    # Existing employees (active rows only) are updated on emp_code, keeping their
-    # id, photo and assignments; new codes are inserted. Never INSERT OR REPLACE.
-    id_map = {r['emp_code']: r['id'] for r in db.execute(
-        "SELECT id, emp_code FROM employees WHERE deleted_at IS NULL AND emp_code IS NOT NULL")}
-    outcomes = []
-    added = updated = 0
-    for n, r in enumerate(rows, 1):
-        code = r['emp_code'] or next_emp_code(db)
-        if code in id_map:
-            db.execute("UPDATE employees SET name=?,role=?,level=?,dept=?,email=? WHERE id=?",
-                       (r['name'], r['role'], r['level'], r['dept'], r['email'], id_map[code]))
-            updated += 1
-            outcomes.append({'row': n, 'key': code, 'outcome': 'updated', 'reason': ''})
-        else:
-            eid = uid()
-            db.execute("INSERT INTO employees(id,emp_code,name,role,level,dept,manager_id,email,photo) VALUES(?,?,?,?,?,?,?,?,?)",
-                       (eid, code, r['name'], r['role'], r['level'], r['dept'], None, r['email'], ''))
-            id_map[code] = eid
-            added += 1
-            outcomes.append({'row': n, 'key': code, 'outcome': 'added', 'reason': ''})
-        r['emp_code'] = code
-    for r in rows:
-        mc = r['manager_code']
-        if mc and mc in id_map and r['emp_code'] in id_map:
-            db.execute("UPDATE employees SET manager_id=? WHERE id=?", (id_map[mc], id_map[r['emp_code']]))
-    db.commit()
-    imported = added + updated
-    log_audit('EMP_IMPORT', 'employee', 'batch', f'{added} added, {updated} updated, {len(errors)} errors')
-    return jsonify({'imported': imported, 'added': added, 'updated': updated, 'errors': errors[:10],
-                    'rows': outcomes})
+        text = f.read().decode('utf-8-sig')
+        reader = csv.DictReader(io.StringIO(text))
+        def pick(row, *names):
+            v = next((row.get(n) for n in names if (row.get(n) or '').strip()), None)
+            return v.strip() if v else None
+        for i, row in enumerate(reader, 2):
+            raw.append((i, {'emp_code': pick(row, 'Emp_Code', 'emp_code'), 'name': pick(row, 'Name', 'name'),
+                            'role': pick(row, 'Role', 'role'), 'level': pick(row, 'Level', 'level'),
+                            'dept': pick(row, 'Department', 'department'),
+                            'manager_code': pick(row, 'Manager_Code', 'manager_code'),
+                            'email': pick(row, 'Email', 'email')}))
+    _row_cap(len(raw))
+    live = {r['emp_code']: dict(r) for r in db.execute(
+        "SELECT * FROM employees WHERE deleted_at IS NULL AND emp_code IS NOT NULL")}
+    file_codes = {r['emp_code'] for _, r in raw if r['emp_code']}
+    outcomes, errors, managers = [], [], []
+
+    def reject(i, key, reason):
+        outcomes.append({'row': i, 'key': key, 'outcome': 'rejected', 'reason': reason})
+        errors.append(f'Row {i}: {reason}')
+
+    with atomic_with_master(db):
+        for i, r in raw:
+            name = r['name']
+            if not name or name.startswith('←'):
+                continue
+            code = r['emp_code']
+            if (code, name) in EMP_TEMPLATE_EXAMPLES:
+                outcomes.append({'row': i, 'key': code, 'outcome': 'skipped', 'reason': 'template example row'})
+                continue
+            mc = r['manager_code']
+            if mc and mc.upper() != CLEAR_TOKEN and mc not in live and mc not in file_codes:
+                reject(i, code or name, f'unknown manager code {mc}; row not imported')
+                continue
+            try:
+                level = _int_cell(r['level'], 'Level')
+            except ApiError as e:
+                reject(i, code or name, e.detail)
+                continue
+            code = code or next_emp_code(db)
+            if code in live:
+                old = live[code]
+                new = {'name': name, 'role': _merge(old['role'] or '', r['role']),
+                       'level': old['level'] if level is None else level,
+                       'dept': _merge(old['dept'] or '', r['dept']), 'email': _merge(old['email'] or '', r['email'])}
+                changed = any(str(new[k]) != str(old[k] if old[k] is not None else '') for k in new)
+                if changed:
+                    db.execute("UPDATE employees SET name=?,role=?,level=?,dept=?,email=? WHERE id=?",
+                               (new['name'], new['role'], new['level'], new['dept'], new['email'], old['id']))
+                    old.update(new)
+                outcomes.append({'row': i, 'key': code, 'outcome': 'updated' if changed else 'skipped',
+                                 'reason': '' if changed else 'unchanged'})
+            else:
+                eid = uid()
+                rec = {'id': eid, 'emp_code': code, 'name': name, 'role': _merge('', r['role']),
+                       'level': 3 if level is None else level, 'dept': _merge('Ops', r['dept']),
+                       'email': _merge('', r['email']), 'manager_id': None}
+                db.execute("INSERT INTO employees(id,emp_code,name,role,level,dept,manager_id,email,photo) "
+                           "VALUES(?,?,?,?,?,?,?,?,?)",
+                           (eid, code, rec['name'], rec['role'], rec['level'], rec['dept'], None, rec['email'], ''))
+                live[code] = rec
+                outcomes.append({'row': i, 'key': code, 'outcome': 'added', 'reason': ''})
+            managers.append((len(outcomes) - 1, code, mc))
+        for idx, code, mc in managers:
+            if mc is None:
+                continue
+            target = None if mc.upper() == CLEAR_TOKEN else live[mc]['id']
+            emp = live[code]
+            if emp.get('manager_id') != target:
+                db.execute("UPDATE employees SET manager_id=? WHERE id=?", (target, emp['id']))
+                emp['manager_id'] = target
+                if outcomes[idx]['outcome'] == 'skipped':
+                    outcomes[idx].update(outcome='updated', reason='')
+        n = {k: sum(1 for o in outcomes if o['outcome'] == k) for k in ('added', 'updated', 'skipped', 'rejected')}
+        log_audit('EMP_IMPORT', 'employee', 'batch', f"{n['added']} added, {n['updated']} updated, "
+                  f"{n['skipped']} skipped, {n['rejected']} rejected", conn=db, dept_code=g.dept_code)
+    return jsonify({'imported': n['added'] + n['updated'], 'added': n['added'], 'updated': n['updated'],
+                    'skipped': n['skipped'], 'rejected': n['rejected'], 'errors': errors[:10], 'rows': outcomes})
+
+
+def _import_items(kind, rows, hdrs):
+    """MP/CP Excel import body (DM-1a). Returns the response dict."""
+    db = get_db()
+    user = (current_user() or {}).get('username', '')
+    code_map = {r['emp_code']: r['id'] for r in db.execute(
+        "SELECT id, emp_code FROM employees WHERE emp_code IS NOT NULL AND deleted_at IS NULL")}
+    if kind == 'mp':
+        cols = {'ref': _col(hdrs, 'ref', ['mp ref', 'mp_ref']), 'title': _col(hdrs, 'title', ['managing point']),
+                'target': _col(hdrs, 'target', ['sla']), 'freq': _col(hdrs, 'frequency', ['freq']),
+                'kpi_total': _col(hdrs, 'kpi_total', ['total']), 'kpi_c': _col(hdrs, 'kpi_c', ['compliant', 'c']),
+                'kpi_nc': _col(hdrs, 'kpi_nc', ['non_compliant', 'nc']),
+                'owners': _col(hdrs, 'owner_codes', ['owners', 'employee codes'])}
+        text_fields, int_fields, defaults = ('title', 'target', 'freq'), ('kpi_total', 'kpi_c', 'kpi_nc'), \
+            {'title': '', 'target': '', 'freq': 'Monthly', 'kpi_total': 0, 'kpi_c': 0, 'kpi_nc': 0}
+    else:
+        cols = {'ref': _col(hdrs, 'ref', ['cp ref']), 'title': _col(hdrs, 'title', ['checking point']),
+                'target': _col(hdrs, 'target', ['sla']), 'freq': _col(hdrs, 'frequency', ['freq']),
+                'source': _col(hdrs, 'source', ['report source']), 'mp_ref': _col(hdrs, 'mp_ref', ['mp ref']),
+                'owners': _col(hdrs, 'owner_codes', ['owners'])}
+        text_fields, int_fields, defaults = ('title', 'target', 'freq', 'source'), (), \
+            {'title': '', 'target': '', 'freq': 'Daily', 'source': '', 'mp_id': ''}
+        mp_map = {r['ref']: r['id'] for r in db.execute("SELECT id, ref FROM mps WHERE deleted_at IS NULL")}
+    table = f'{kind}s'
+    outcomes, errors = [], []
+
+    def reject(i, key, reason):
+        outcomes.append({'row': i, 'key': key, 'outcome': 'rejected', 'reason': reason})
+        errors.append(f'Row {i}: {reason}')
+
+    with atomic_with_master(db):
+        for i, row in rows:
+            ref = _cell(row, cols['ref'])
+            if not ref:
+                continue
+            given = {k: _cell(row, cols[k]) for k in text_fields}
+            try:
+                nums = {k: _int_cell(_cell(row, cols[k]), k) for k in int_fields}
+            except ApiError as e:
+                reject(i, ref, e.detail)
+                continue
+            owner_ids, unknown = _owner_codes(_cell(row, cols['owners']), code_map)
+            if unknown:
+                reject(i, ref, f"unknown owner code(s) {', '.join(unknown)}; row not imported")
+                continue
+            mp_id = None
+            if kind == 'cp':
+                mp_ref = _cell(row, cols['mp_ref'])
+                if mp_ref and mp_ref.upper() != CLEAR_TOKEN:
+                    if mp_ref not in mp_map:
+                        reject(i, ref, f'unknown MP_Ref {mp_ref}; row not imported (the CP keeps its MP)')
+                        continue
+                    mp_id = mp_map[mp_ref]
+                elif mp_ref:
+                    mp_id = ''
+
+            def write():
+                ex = db.execute(f"SELECT * FROM {table} WHERE ref=? AND deleted_at IS NULL", (ref,)).fetchone()
+                if ex:
+                    old = dict(ex)
+                    new = {k: _merge(old[k] or '', given[k]) for k in text_fields}
+                    new.update({k: old[k] if nums[k] is None else nums[k] for k in int_fields})
+                    if kind == 'cp':
+                        new['mp_id'] = old['mp_id'] if mp_id is None else mp_id
+                    changed = any(str(new[k]) != str(old[k] if old[k] is not None else '') for k in new)
+                    item_id = old['id']
+                    if changed:
+                        sets = ','.join(f'{k}=?' for k in new)
+                        db.execute(f"UPDATE {table} SET {sets} WHERE id=?", (*new.values(), item_id))
+                else:
+                    old = None
+                    new = {k: (_merge(defaults[k], given[k]) or defaults[k]) for k in text_fields}
+                    new.update({k: nums[k] or 0 for k in int_fields})
+                    if kind == 'cp':
+                        new['mp_id'] = mp_id or ''
+                    item_id = uid()
+                    names = ','.join(['id', 'ref', *new])
+                    db.execute(f"INSERT INTO {table}({names}) VALUES({','.join('?' * (len(new) + 2))})",
+                               (item_id, ref, *new.values()))
+                    changed = True
+                if owner_ids is not None:
+                    current = {r[0] for r in db.execute(f"SELECT emp_id FROM {kind}_owners WHERE {kind}_id=?",
+                                                        (item_id,))}
+                    if current != set(owner_ids):
+                        _save_owners(db, kind, item_id, owner_ids)
+                        changed = True
+                if changed:
+                    asg.snapshot(db, kind, item_id, user, 'excel import', before=old)
+                return 'added' if old is None else ('updated' if changed else 'skipped')
+
+            try:
+                outcome = _in_savepoint(db, write)
+            except (sqlite3.Error, ValueError) as e:
+                reject(i, ref, str(e))
+                continue
+            outcomes.append({'row': i, 'key': ref, 'outcome': outcome,
+                             'reason': 'unchanged' if outcome == 'skipped' else ''})
+        n = {k: sum(1 for o in outcomes if o['outcome'] == k) for k in ('added', 'updated', 'skipped', 'rejected')}
+        log_audit(f'{kind.upper()}_IMPORT', kind, 'batch', f"{n['added']} added, {n['updated']} updated, "
+                  f"{n['skipped']} unchanged, {n['rejected']} rejected", conn=db, dept_code=g.dept_code)
+    return {'imported': n['added'] + n['updated'] + n['skipped'], 'added': n['added'], 'updated': n['updated'],
+            'unchanged': n['skipped'], 'skipped': n['skipped'], 'rejected': n['rejected'], 'errors': errors,
+            'rows': outcomes}
+
 
 # ── MPs ────────────────────────────────────────────────────────────────────
 def enrich_mp(m, db):
@@ -951,46 +1175,14 @@ def mp_api(mid):
 
 @app.route('/api/mps/import_excel', methods=['POST'])
 def import_mps_excel():
+    """Upsert MPs on ref in one transaction (DM-1a): blank cells keep stored values,
+    unknown or deleted owner codes reject the row, the batch is audited."""
     if not HAS_OPENPYXL: return json_error('pip install openpyxl')
     f = request.files.get('file')
     if not f: return json_error('No file')
-    db = get_db(); wb = openpyxl.load_workbook(f, data_only=True); ws = wb.active
-    hdrs = [str(c.value or '').strip().lower() for c in next(ws.iter_rows(min_row=1,max_row=1))]
-    def col(n,al=[]): return next((hdrs.index(a) for a in [n]+al if a in hdrs), None)
-    ci=col('ref',['mp ref','mp_ref']); ct=col('title',['managing point'])
-    cta=col('target',['sla']); cf=col('frequency',['freq']); ctot=col('kpi_total',['total'])
-    cc=col('kpi_c',['compliant','c']); cnc=col('kpi_nc',['non_compliant','nc'])
-    co=col('owner_codes',['owners','employee codes'])
-    code_map = {r['emp_code']:r['id'] for r in db.execute("SELECT id,emp_code FROM employees WHERE emp_code IS NOT NULL")}
-    imp = 0; errs = []
-    for i,row in enumerate(ws.iter_rows(min_row=2,values_only=True),2):
-        try:
-            ref = str(row[ci] or '').strip() if ci is not None else ''
-            if not ref: continue
-            title=str(row[ct] or '') if ct is not None else ''
-            tgt=str(row[cta] or '') if cta is not None else ''
-            freq=str(row[cf] or 'Monthly') if cf is not None else 'Monthly'
-            tot=int(row[ctot] or 0) if ctot is not None else 0
-            cv=int(row[cc] or 0) if cc is not None else 0
-            nv=int(row[cnc] or 0) if cnc is not None else 0
-            ex = db.execute("SELECT id FROM mps WHERE ref=? AND deleted_at IS NULL", (ref,)).fetchone()
-            if ex:
-                mid = ex['id']
-                db.execute("UPDATE mps SET title=?,target=?,freq=?,kpi_c=?,kpi_nc=?,kpi_total=? WHERE id=?", (title,tgt,freq,cv,nv,tot,mid))
-            else:
-                mid = uid()
-                db.execute("INSERT INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total) VALUES(?,?,?,?,?,?,?,?)", (mid,ref,title,tgt,freq,cv,nv,tot))
-            asg.snapshot(db, 'mp', mid, (current_user() or {}).get('username', ''), 'excel import')
-            if co is not None and row[co]:
-                codes = [x.strip() for x in str(row[co]).split(',') if x.strip()]
-                db.execute("DELETE FROM mp_owners WHERE mp_id=?", (mid,))
-                for code in codes:
-                    eid = code_map.get(code)
-                    if eid: db.execute("INSERT OR IGNORE INTO mp_owners(mp_id,emp_id) VALUES(?,?)", (mid, eid))
-            imp += 1
-        except Exception as e: errs.append(f"Row {i}: {e}")
-    db.commit()
-    return jsonify({'imported': imp, 'errors': errs})
+    hdrs, rows = _sheet_rows(f)
+    _row_cap(len(rows))
+    return jsonify(_import_items('mp', rows, hdrs))
 
 @app.route('/api/mps/template_excel')
 def mp_excel_template():
@@ -1065,46 +1257,15 @@ def item_versions(kind, item_id):
 
 @app.route('/api/cps/import_excel', methods=['POST'])
 def import_cps_excel():
+    """Upsert CPs on ref in one transaction (DM-1a): an unknown MP_Ref rejects the row
+    and never detaches the CP from its MP; blank cells keep stored values; unknown or
+    deleted owner codes reject the row; the batch is audited."""
     if not HAS_OPENPYXL: return json_error('pip install openpyxl')
     f = request.files.get('file')
     if not f: return json_error('No file')
-    db = get_db(); wb = openpyxl.load_workbook(f, data_only=True); ws = wb.active
-    hdrs = [str(c.value or '').strip().lower() for c in next(ws.iter_rows(min_row=1,max_row=1))]
-    def col(n,al=[]): return next((hdrs.index(a) for a in [n]+al if a in hdrs), None)
-    ci=col('ref',['cp ref']); ct=col('title',['checking point'])
-    cta=col('target',['sla']); cf=col('frequency',['freq']); cs=col('source',['report source'])
-    cmpr=col('mp_ref',['mp ref']); co=col('owner_codes',['owners'])
-    code_map = {r['emp_code']:r['id'] for r in db.execute("SELECT id,emp_code FROM employees WHERE emp_code IS NOT NULL")}
-    mp_map   = {r['ref']:r['id'] for r in db.execute("SELECT id,ref FROM mps WHERE deleted_at IS NULL")}
-    imp = 0; errs = []
-    for i,row in enumerate(ws.iter_rows(min_row=2,values_only=True),2):
-        try:
-            ref = str(row[ci] or '').strip() if ci is not None else ''
-            if not ref: continue
-            title=str(row[ct] or '') if ct is not None else ''
-            tgt=str(row[cta] or '') if cta is not None else ''
-            freq=str(row[cf] or 'Daily') if cf is not None else 'Daily'
-            src=str(row[cs] or '') if cs is not None else ''
-            mpref=str(row[cmpr] or '') if cmpr is not None else ''
-            mp_id=mp_map.get(mpref,'')
-            ex = db.execute("SELECT id FROM cps WHERE ref=? AND deleted_at IS NULL", (ref,)).fetchone()
-            if ex:
-                cid = ex['id']
-                db.execute("UPDATE cps SET title=?,target=?,freq=?,source=?,mp_id=? WHERE id=?", (title,tgt,freq,src,mp_id,cid))
-            else:
-                cid = uid()
-                db.execute("INSERT INTO cps(id,ref,title,target,freq,source,mp_id) VALUES(?,?,?,?,?,?,?)", (cid,ref,title,tgt,freq,src,mp_id))
-            asg.snapshot(db, 'cp', cid, (current_user() or {}).get('username', ''), 'excel import')
-            if co is not None and row[co]:
-                codes = [x.strip() for x in str(row[co]).split(',') if x.strip()]
-                db.execute("DELETE FROM cp_owners WHERE cp_id=?", (cid,))
-                for code in codes:
-                    eid = code_map.get(code)
-                    if eid: db.execute("INSERT OR IGNORE INTO cp_owners(cp_id,emp_id) VALUES(?,?)", (cid, eid))
-            imp += 1
-        except Exception as e: errs.append(f"Row {i}: {e}")
-    db.commit()
-    return jsonify({'imported': imp, 'errors': errs})
+    hdrs, rows = _sheet_rows(f)
+    _row_cap(len(rows))
+    return jsonify(_import_items('cp', rows, hdrs))
 
 @app.route('/api/cps/template_excel')
 def cp_excel_template():
@@ -2491,36 +2652,44 @@ def _import_summary(outcomes, extra=None):
 @app.route('/api/perf/import', methods=['POST'])
 def import_perf():
     """Keeps today's skip-existing behaviour: a row whose key already exists is
-    skipped ("skipped: exists"), never overwritten."""
+    skipped ("skipped: exists"), never overwritten. One transaction per file
+    (DM-1a): rejected rows are reported and skipped, the rest commit together with
+    the audit row; an unexpected error writes nothing."""
     f = request.files.get('file')
     if not f: return json_error('No file')
-    text   = f.read().decode('utf-8-sig'); reader = csv.DictReader(io.StringIO(text))
+    text   = f.read().decode('utf-8-sig')
+    rows   = list(csv.DictReader(io.StringIO(text)))
+    _row_cap(len(rows))
     db     = get_db()
     u = current_user()
-    outcomes = []
-    for i,row in enumerate(reader,2):
-        fy = str(row.get('FY','') or row.get('fy','')).strip()
-        if not fy: continue
-        ec  = str(row.get('Emp_Code','') or row.get('emp_code','')).strip()
-        cpr = str(row.get('CP_Ref','') or row.get('cp_ref','') or '').strip()
-        key = f"{ec}/{cpr}/{fy}/{row.get('BS_Month','') or row.get('bs_month','')}"
-        try:
-            st = str(row.get('Status','') or '').strip().upper()
-            res = subs.write_result(
-                db, u, emp_code=ec, cp_ref=cpr, fy=fy, bs_month=row.get('BS_Month','') or row.get('bs_month',''),
-                total=_num(row.get('Total')), compliant=_num(row.get('Compliant')),
-                actual_val=_num(row.get('Actual_Val') or row.get('actual_val')), unit=row.get('Unit') or None,
-                notes=str(row.get('Notes','') or ''), metric=row.get('Metric') or None, mode='skip',
-                master_path=MASTER_DB, source='import_perf')
-            if res.get('skipped'):
-                _row_outcome(outcomes, i, key, 'skipped', 'exists')
-            else:
-                _row_outcome(outcomes, i, key, 'added', 'status recomputed' if st in ('C', 'NC', 'NA') else '')
-        except ApiError as e:
-            _row_outcome(outcomes, i, key, 'rejected', e.detail)
-    out = _import_summary(outcomes)
-    log_audit('PERF_IMPORT', 'perf', 'batch', f"import_perf: {out['added']} added, {out['skipped']} skipped, "
-              f"{out['rejected']} rejected", dept_code=g.dept_code)
+    outcomes, fys = [], set()
+    with atomic_with_master(db):
+        for i, row in enumerate(rows, 2):
+            fy = str(row.get('FY','') or row.get('fy','')).strip()
+            if not fy: continue
+            ec  = str(row.get('Emp_Code','') or row.get('emp_code','')).strip()
+            cpr = str(row.get('CP_Ref','') or row.get('cp_ref','') or '').strip()
+            key = f"{ec}/{cpr}/{fy}/{row.get('BS_Month','') or row.get('bs_month','')}"
+            try:
+                st = str(row.get('Status','') or '').strip().upper()
+                w = subs.check_write(
+                    db, u, emp_code=ec, cp_ref=cpr, fy=fy, bs_month=row.get('BS_Month','') or row.get('bs_month',''),
+                    total=_num(row.get('Total')), compliant=_num(row.get('Compliant')),
+                    actual_val=_num(row.get('Actual_Val') or row.get('actual_val')), unit=row.get('Unit') or None,
+                    metric=row.get('Metric') or None, mode='skip')
+                res, _ = subs._upsert_perf(db, w, str(row.get('Notes','') or ''))
+                if res.get('skipped'):
+                    _row_outcome(outcomes, i, key, 'skipped', 'exists')
+                else:
+                    fys.add(w['fy'])
+                    _row_outcome(outcomes, i, key, 'added', 'status recomputed' if st in ('C', 'NC', 'NA') else '')
+            except ApiError as e:
+                _row_outcome(outcomes, i, key, 'rejected', e.detail)
+        for fy_ in sorted(fys):
+            subs.update_cache(db, fy_)
+        out = _import_summary(outcomes)
+        log_audit('PERF_IMPORT', 'perf', 'batch', f"import_perf: {out['added']} added, {out['skipped']} skipped, "
+                  f"{out['rejected']} rejected", conn=db, dept_code=g.dept_code)
     return jsonify(out)
 
 # ── PERF RECORD EDIT / DELETE ─────────────────────────────────────────────
@@ -3037,7 +3206,11 @@ def cps_bulk_delete():
 @app.route('/api/perf/import_simple', methods=['POST'])
 def import_perf_simple():
     """Replace per row, as today, for importers holding perf.edit. For others a
-    row whose key exists is rejected and reported; new keys are added."""
+    row whose key exists is rejected and reported; new keys are added. One
+    transaction per file (DM-1a): two rows for the same month still behave as
+    today (last wins for perf.edit holders, second rejected for others), each
+    replace is audited as PERF_REPLACE in the same transaction, and an unexpected
+    error writes nothing."""
     f = request.files.get('file')
     if not f: return json_error('No file')
     ext  = f.filename.lower().split('.')[-1]
@@ -3055,37 +3228,43 @@ def import_perf_simple():
         text = f.read().decode('utf-8-sig')
         rows = list(csv.DictReader(io.StringIO(text)))
     total_rows = len(rows)
-    outcomes = []
-    for i, row in enumerate(rows, 2):
-        row = {str(k).lower().strip(): v for k, v in row.items() if k is not None}
-        date_str = (row.get('date') or '').strip()
-        ec  = (row.get('emp_code') or '').strip()
-        cpr = (row.get('cp_ref')   or '').strip()
-        if not date_str or not ec or not cpr: continue
-        if date_str.lower().startswith('yyyy') or ec.lower().startswith('employee'): continue
-        key = f'{ec}/{cpr}/{date_str}'
-        try:
-            total = int(_num(row.get('total'), 0)); compliant = int(_num(row.get('compliant'), 0))
-            if compliant > total:
-                raise ApiError('bad_request', f'Compliant ({compliant}) cannot exceed total ({total})')
-            common = dict(emp_code=ec, cp_ref=cpr, date=date_str, total=total, compliant=compliant,
-                          actual_val=_num(row.get('actual_val')), notes=(row.get('notes') or '').strip(),
-                          master_path=MASTER_DB, source='import_simple')
-            if can_replace:
-                res = subs.write_result(db, u, mode='replace', reason='import_simple', **common)
-                _row_outcome(outcomes, i, key, 'replaced' if res.get('replaced') else 'added')
-            else:
-                res = subs.write_result(db, u, mode='skip', **common)
-                if res.get('skipped'):
+    _row_cap(total_rows)
+    outcomes, fys = [], set()
+    with atomic_with_master(db):
+        for i, row in enumerate(rows, 2):
+            row = {str(k).lower().strip(): v for k, v in row.items() if k is not None}
+            date_str = (row.get('date') or '').strip()
+            ec  = (row.get('emp_code') or '').strip()
+            cpr = (row.get('cp_ref')   or '').strip()
+            if not date_str or not ec or not cpr: continue
+            if date_str.lower().startswith('yyyy') or ec.lower().startswith('employee'): continue
+            key = f'{ec}/{cpr}/{date_str}'
+            try:
+                total = int(_num(row.get('total'), 0)); compliant = int(_num(row.get('compliant'), 0))
+                if compliant > total:
+                    raise ApiError('bad_request', f'Compliant ({compliant}) cannot exceed total ({total})')
+                w = subs.check_write(db, u, emp_code=ec, cp_ref=cpr, date=date_str, total=total,
+                                     compliant=compliant, actual_val=_num(row.get('actual_val')),
+                                     mode='replace' if can_replace else 'skip')
+                res, old = subs._upsert_perf(db, w, (row.get('notes') or '').strip())
+                if can_replace:
+                    fys.add(w['fy'])
+                    log_audit('PERF_REPLACE', 'perf', res['id'], f"Correction for {w['cp']['ref']} {w['pkey']}",
+                              conn=db, old=old, new=res, reason='import_simple')
+                    _row_outcome(outcomes, i, key, 'replaced' if res.get('replaced') else 'added')
+                elif res.get('skipped'):
                     _row_outcome(outcomes, i, key, 'rejected', 'a result already exists for this month; '
                                  'only perf.edit holders can replace it')
                 else:
+                    fys.add(w['fy'])
                     _row_outcome(outcomes, i, key, 'added')
-        except ApiError as e:
-            _row_outcome(outcomes, i, key, 'rejected', e.detail)
-    out = _import_summary(outcomes, {'total_rows': total_rows})
-    log_audit('PERF_IMPORT', 'perf', 'batch', f"import_simple: {out['added']} added, {out['replaced']} replaced, "
-              f"{out['rejected']} rejected", dept_code=g.dept_code)
+            except ApiError as e:
+                _row_outcome(outcomes, i, key, 'rejected', e.detail)
+        for fy_ in sorted(fys):
+            subs.update_cache(db, fy_)
+        out = _import_summary(outcomes, {'total_rows': total_rows})
+        log_audit('PERF_IMPORT', 'perf', 'batch', f"import_simple: {out['added']} added, {out['replaced']} replaced, "
+                  f"{out['rejected']} rejected", conn=db, dept_code=g.dept_code)
     return jsonify(out)
 
 # ── PERF EXCEPTIONS ────────────────────────────────────────────────────────

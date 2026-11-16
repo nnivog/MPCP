@@ -1444,6 +1444,21 @@ def cache_api():
     return jsonify({'ok': True})
 
 
+def _refuse_dataset_rows(db, rows):
+    """C.10 E18: a bulk or whole-FY delete that would touch a dataset-fed row is
+    refused as a whole, naming the datasets."""
+    names = set()
+    for r in rows:
+        try:
+            subs.assert_not_dataset_fed(db, row=r)
+        except ApiError as e:
+            names.add(e.details.get('dataset'))
+    if names:
+        raise ApiError('dataset_fed_cp', f"These results are filled from dataset(s) {', '.join(sorted(names))}; "
+                       'nothing was deleted. Deactivate the dataset first, or narrow the selection.',
+                       status=409, datasets=sorted(names))
+
+
 def _whole_fy_delete(fy, drop_cache_row):
     """1.3 / 1.8 whole-FY rule shared by clear_cache, delete_cache and
     perf_bulk_delete_fy: fy.delete, an unlocked FY, a typed confirmation, a
@@ -1453,6 +1468,7 @@ def _whole_fy_delete(fy, drop_cache_row):
     if not row and drop_cache_row:
         raise ApiError('fy_not_found', f'FY {fy} not found')
     subs.assert_writable(db, fy, current_user())
+    _refuse_dataset_rows(db, db.execute("SELECT * FROM main.perf WHERE fy=?", (fy,)).fetchall())
     require_confirm(fy)
     n = db.execute("SELECT COUNT(*) FROM perf WHERE fy=?", (fy,)).fetchone()[0]
     backup_id = take_backup('pre-delete', f'before deleting FY {fy} in {g.dept_code}')
@@ -2683,7 +2699,7 @@ def import_perf():
                     db, u, emp_code=ec, cp_ref=cpr, fy=fy, bs_month=row.get('BS_Month','') or row.get('bs_month',''),
                     total=_num(row.get('Total')), compliant=_num(row.get('Compliant')),
                     actual_val=_num(row.get('Actual_Val') or row.get('actual_val')), unit=row.get('Unit') or None,
-                    metric=row.get('Metric') or None, mode='skip')
+                    metric=row.get('Metric') or None, mode='skip', source='import')
                 res, _ = subs._upsert_perf(db, w, str(row.get('Notes','') or ''))
                 if res.get('skipped'):
                     _row_outcome(outcomes, i, key, 'skipped', 'exists')
@@ -2707,6 +2723,7 @@ def perf_record(pid):
     if not row:
         raise ApiError('not_found', f'Result {pid} not found')
     old = dict(row)
+    subs.assert_not_dataset_fed(db, row=row)
     if request.method == 'DELETE':
         subs.assert_writable(db, old['fy'], current_user())
         with atomic_with_master(db):
@@ -2730,6 +2747,7 @@ def perf_record(pid):
     cp = subs.find_cp(db, d.get('cp_id') or (None if d.get('cp_ref') else old['cp_id']), d.get('cp_ref'))
     if not emp: raise ApiError('emp_not_found', 'Employee not found')
     if not cp: raise ApiError('cp_not_found', 'CP not found')
+    subs.assert_not_dataset_fed(db, cp['id'])
     for fy_ in {old['fy'], new_fy}:
         subs.assert_writable(db, fy_, current_user())
     tot = int(_num(d.get('total', old['total']))); comp = int(_num(d.get('compliant', old['compliant'])))
@@ -2749,7 +2767,7 @@ def perf_record(pid):
                            existing_id=clash['id'])
         db.execute("""UPDATE main.perf SET fy=?,bs_month=?,quarter=?,emp_id=?,emp_code=?,mp_ref=?,cp_ref=?,cp_id=?,
                       period_key=?,metric=?,total=?,compliant=?,non_compliant=?,pct_compliant=?,pct_nc=?,
-                      target_val=?,actual_val=?,unit=?,status=?,notes=? WHERE id=?""",
+                      target_val=?,actual_val=?,unit=?,status=?,notes=?,source='manual' WHERE id=?""",
                    (new_fy, month, bs_q(month), emp['id'], emp['emp_code'] or '', d.get('mp_ref', old['mp_ref']),
                     cp['ref'], cp['id'], pkey, d.get('metric', old['metric']), tot, comp, nc,
                     round(comp / tot * 100, 2) if tot else 0, round(nc / tot * 100, 2) if tot else 0,
@@ -3173,6 +3191,7 @@ def perf_bulk_delete():
     if d.get('cp_ref'):   q2 += " AND cp_ref=?";    args.append(d['cp_ref'])
     rows = db.execute(q2, args).fetchall()
     if d.get('preview'): return jsonify({'count': len(rows)})
+    _refuse_dataset_rows(db, rows)
     with atomic_with_master(db):
         subs.assert_writable(db, fy, current_user())
         for r in rows:
@@ -3252,7 +3271,7 @@ def import_perf_simple():
                     raise ApiError('bad_request', f'Compliant ({compliant}) cannot exceed total ({total})')
                 w = subs.check_write(db, u, emp_code=ec, cp_ref=cpr, date=date_str, total=total,
                                      compliant=compliant, actual_val=_num(row.get('actual_val')),
-                                     mode='replace' if can_replace else 'skip')
+                                     mode='replace' if can_replace else 'skip', source='import')
                 res, old = subs._upsert_perf(db, w, (row.get('notes') or '').strip())
                 if can_replace:
                     fys.add(w['fy'])
@@ -5469,6 +5488,9 @@ def imports_preview():
     db = get_db()
     engine.expire(db, CFG)
     did = _dataset_id_for_code(db, kind.split('/', 1)[1])
+    if request.form.get('mode') == 'full_replace' and not perm.has('perf.delete', current_user()):
+        raise ApiError('forbidden_capability', 'FULL REPLACEMENT requires perf.delete (dept_admin)', status=403,
+                       capability='perf.delete', granted_by='dept_admin')
     tmp_dir = os.path.join(CFG.DATA_DIR, 'imports', '_upload')
     os.makedirs(tmp_dir, exist_ok=True)
     tmp = os.path.join(tmp_dir, uuid.uuid4().hex + ext)
@@ -5515,7 +5537,25 @@ def import_rejected_csv(bid):
 @app.route('/api/imports/<bid>/commit', methods=['POST'])
 def import_commit(bid):
     db = get_db()
-    return jsonify(engine.commit(db, CFG, current_user(), bid, master_path=MASTER_DB))
+    b = db.execute('SELECT mode, kind, coverage_from, coverage_to, status FROM import_batches WHERE id=?',
+                   (bid,)).fetchone()
+    backup_id = reason = None
+    if b and b['mode'] == 'full_replace' and b['status'] in engine.COMMITTABLE:
+        # C.4: FULL REPLACEMENT needs perf.delete, a typed confirmation, a reason and a pinned backup
+        u = current_user()
+        if not perm.has('perf.delete', u):
+            raise ApiError('forbidden_capability', 'FULL REPLACEMENT requires perf.delete (dept_admin)', status=403,
+                           capability='perf.delete', granted_by='dept_admin')
+        d = request.json or {}
+        expected = f"{b['kind'].split('/', 1)[1]} {b['coverage_from']}..{b['coverage_to']}"
+        if (d.get('confirm') or '').strip() != expected:
+            raise ApiError('confirm_mismatch', f'Type {expected} to confirm the replacement', expected=expected)
+        reason = (d.get('reason') or '').strip()
+        if not reason:
+            raise ApiError('reason_required', 'A reason is required for FULL REPLACEMENT')
+        backup_id = take_backup('pre-delete', f'before FULL REPLACEMENT {expected} in {g.dept_code}')
+    return jsonify(engine.commit(db, CFG, current_user(), bid, master_path=MASTER_DB, backup_id=backup_id,
+                                 replace_reason=reason))
 
 
 @app.route('/api/imports/<bid>/repreview', methods=['POST'])
@@ -5544,6 +5584,218 @@ def import_undo(bid):
     db = get_db()
     reason = ((request.json or {}).get('reason') or '').strip()
     return jsonify(engine.undo(db, current_user(), bid, reason, master_path=MASTER_DB))
+
+
+# ── DM-4: derived results, conflicts, held months, drill-through (MPCP_DATA_MANAGEMENT_PLAN.md C.1, C.7, F.7) ──
+from services import derivation as dv  # noqa: E402
+
+
+def _records_for(db, pid):
+    """F.5 / F.7.16: every active record behind a derived result, with a counted flag.
+    The connection's perf view limits staff to their own rows (OD6)."""
+    row = db.execute('SELECT * FROM perf WHERE id=?', (pid,)).fetchone()
+    u = current_user()
+    if not row:
+        if perm.system_role(u.get('role')) == 'staff':
+            raise ApiError('forbidden_capability', 'You can only view records behind your own results', status=403)
+        raise ApiError('not_found', f'Result {pid} not found', status=404)
+    key = (row['emp_id'], row['cp_id'], row['period_key'])
+    link = dv.linked(db).get(row['cp_id'])
+    src = row['source'] or ''
+    ds_code = src.split(':', 1)[1] if src.startswith('dataset:') else (link[1] if link else None)
+    ds = db.execute('SELECT id FROM perf_datasets WHERE code=? AND is_current=1', (ds_code,)).fetchone() if ds_code else None
+    if not ds:
+        return row, key, None, []
+    recs = R(db.execute("SELECT record_key, event_date, location_code, sector_code, raw_status, status, emp_id, "
+                        "missing_since, data_json FROM ds_records WHERE dataset_id=? AND emp_id=? AND cp_id=? "
+                        "AND period_key=? AND deactivated_at IS NULL "
+                        "ORDER BY CASE status WHEN 'NC' THEN 0 WHEN 'C' THEN 1 ELSE 2 END, event_date, record_key",
+                        (ds['id'], *key)).fetchall())
+    for r in recs:
+        r['counted'] = r['status'] in ('C', 'NC')
+        r['emp_code'] = json.loads(r.pop('data_json')).get('Emp_Code', '')
+    return row, key, ds['id'], recs
+
+
+@app.route('/api/datasets/records')
+def dataset_records():
+    db = get_db()
+    row, key, ds_id, recs = _records_for(db, request.args.get('perf_id', ''))
+    held = None
+    if ds_id:
+        h = db.execute('SELECT reason, since_batch FROM ds_held WHERE emp_id=? AND cp_id=? AND period_key=?',
+                       key).fetchone()
+        held = dict(h) if h else None
+    counted = sum(1 for r in recs if r['counted'])
+    page = max(1, int(request.args.get('page', 1) or 1))
+    per = max(1, min(int(request.args.get('per_page', 100) or 100), engine.PAGE_MAX))
+    return jsonify({'perf': dict(row), 'records': recs[(page - 1) * per: page * per], 'counted': counted,
+                    'total': row['total'], 'held': held, 'matches': held is not None or counted == row['total'],
+                    'page': {'page': page, 'per_page': per, 'total': len(recs)}})
+
+
+@app.route('/api/datasets/records.csv')
+def dataset_records_csv():
+    db = get_db()
+    row, key, ds_id, recs = _records_for(db, request.args.get('perf_id', ''))
+    import io as _io
+    buf = _io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(['record_key', 'event_date', 'branch', 'sector', 'raw_status', 'status', 'counted', 'emp_code'])
+    for r in recs:
+        w.writerow([engine.csv_safe(str(x)) for x in (r['record_key'], r['event_date'], r['location_code'],
+                                                       r['sector_code'], r['raw_status'], r['status'],
+                                                       'yes' if r['counted'] else 'no', r['emp_code'])])
+    return _csv_response(buf.getvalue(), f"records_{row['cp_ref']}_{row['period_key'].replace('/', '_')}.csv")
+
+
+@app.route('/api/datasets/conflicts')
+def dataset_conflicts():
+    db = get_db()
+    return jsonify(R(db.execute("""SELECT c.*, e.emp_code, cp.ref AS cp_ref, p.total AS manual_total,
+                                   p.compliant AS manual_compliant, p.status AS manual_status, p.source AS manual_source
+                                   FROM ds_conflicts c LEFT JOIN employees e ON e.id=c.emp_id
+                                   LEFT JOIN cps cp ON cp.id=c.cp_id
+                                   LEFT JOIN perf p ON p.emp_id=c.emp_id AND p.cp_id=c.cp_id AND p.period_key=c.period_key
+                                   WHERE c.state IN ('open','keep_manual') ORDER BY c.period_key, cp.ref""").fetchall()))
+
+
+def _resolve(db, cid, action, reason):
+    out = dv.resolve_conflict(db, cid, action, _uname(), reason)
+    log_audit('DATASET_CONFLICT_' + action.upper(), 'ds_conflict', cid, f'Conflict {action}', conn=db,
+              old=out['before'], reason=reason)
+    return out
+
+
+@app.route('/api/datasets/conflicts/<cid>/resolve', methods=['POST'])
+def dataset_conflict_resolve(cid):
+    db = get_db()
+    d = request.json or {}
+    with atomic_with_master(db):
+        out = _resolve(db, cid, d.get('action', ''), (d.get('reason') or '').strip())
+    return jsonify({'state': out['state']})
+
+
+@app.route('/api/datasets/conflicts/resolve_bulk', methods=['POST'])
+def dataset_conflicts_resolve_bulk():
+    """C.10 E29: one decision for every open conflict of a batch (first import onto CPs with history)."""
+    db = get_db()
+    d = request.json or {}
+    reason = (d.get('reason') or '').strip()
+    ids = [r[0] for r in db.execute("SELECT id FROM ds_conflicts WHERE state='open' AND (? = '' OR created_batch=?)",
+                                    (d.get('batch_id', ''), d.get('batch_id', '')))]
+    with atomic_with_master(db):
+        for cid in ids:
+            _resolve(db, cid, d.get('action', ''), reason)
+    return jsonify({'resolved': len(ids)})
+
+
+@app.route('/api/datasets/conflicts/<cid>/release', methods=['POST'])
+def dataset_conflict_release(cid):
+    """Undo a Keep manual: the key is offered again on the next derivation."""
+    db = get_db()
+    reason = ((request.json or {}).get('reason') or '').strip()
+    if not reason:
+        raise ApiError('reason_required', 'A reason is required')
+    with atomic_with_master(db):
+        cur = db.execute("UPDATE ds_conflicts SET state='open', resolved_by=?, resolved_at=?, reason=? "
+                         "WHERE id=? AND state='keep_manual'", (_uname(), datetime.datetime.now().isoformat(), reason, cid))
+        if not cur.rowcount:
+            raise ApiError('not_found', 'No Keep-manual conflict with this id', status=404)
+        log_audit('DATASET_CONFLICT_RELEASE', 'ds_conflict', cid, 'Keep manual released', conn=db, reason=reason)
+    return jsonify({'state': 'open'})
+
+
+@app.route('/api/datasets/<did>/held')
+def dataset_held(did):
+    db = get_db()
+    return jsonify(R(db.execute("""SELECT h.*, e.emp_code, cp.ref AS cp_ref FROM ds_held h
+                                   LEFT JOIN employees e ON e.id=h.emp_id LEFT JOIN cps cp ON cp.id=h.cp_id
+                                   WHERE h.dataset_id=? ORDER BY h.period_key, cp.ref""", (did,)).fetchall()))
+
+
+def _rederive(db, keys, reason, action):
+    running = engine.running(db)
+    if running:
+        raise engine.import_running_error(running)
+    with atomic_with_master(db):
+        res = dv.derive(db, keys, force_reviewed=True)
+        dv.reconcile(db, [c['key'] for c in res['changed']] + [r['key'] for r in res['removed']])
+        log_audit(action, 'dataset', 'derivation', f"{len(res['changed'])} changed, {len(res['removed'])} removed, "
+                  f"{len(res['conflicts'])} conflicts", conn=db, reason=reason)
+    return {'changed': len(res['changed']), 'removed': len(res['removed']), 'conflicts': len(res['conflicts']),
+            'locked': len(res['locked'])}
+
+
+@app.route('/api/datasets/<did>/held_months/rederive', methods=['POST'])
+def dataset_held_rederive(did):
+    """F.7.4 Re-derive now: apply the held reviewed-month changes (an explicit admin tick)."""
+    db = get_db()
+    d = request.json or {}
+    reason = (d.get('reason') or '').strip()
+    if not reason:
+        raise ApiError('reason_required', 'A reason is required')
+    q_, args = "SELECT emp_id, cp_id, period_key FROM ds_held WHERE dataset_id=? AND reason='reviewed_month'", [did]
+    if d.get('period_key'):
+        q_ += ' AND period_key=?'
+        args.append(d['period_key'])
+    keys = {tuple(r) for r in db.execute(q_, args)}
+    return jsonify(_rederive(db, keys, reason, 'DATASET_REDERIVE_HELD'))
+
+
+@app.route('/api/datasets/<did>/recompute', methods=['POST'])
+def dataset_recompute(did):
+    """Recompute the results of one period (or all) from the stored records."""
+    db = get_db()
+    dsvc.get_definition(db, did)
+    d = request.json or {}
+    reason = (d.get('reason') or '').strip()
+    if not reason:
+        raise ApiError('reason_required', 'A reason is required')
+    q_, args = 'SELECT DISTINCT emp_id, cp_id, period_key FROM ds_records WHERE dataset_id=?', [did]
+    if d.get('period_key'):
+        q_ += ' AND period_key=?'
+        args.append(d['period_key'])
+    keys = {tuple(r) for r in db.execute(q_, args) if r[2]}
+    pq, pargs = "SELECT emp_id, cp_id, period_key FROM perf WHERE source=?", ['dataset:' + dsvc.get_definition(db, did)['code']]
+    if d.get('period_key'):
+        pq += ' AND period_key=?'
+        pargs.append(d['period_key'])
+    keys |= {tuple(r) for r in db.execute(pq, pargs)}
+    return jsonify(_rederive(db, keys, reason, 'DATASET_RECOMPUTE'))
+
+
+@app.route('/api/cps/<cid>/owners/<emp_code>/valid_from', methods=['POST'])
+def cp_owner_valid_from(cid, emp_code):
+    """Back-date an open ownership (C.9; E20): only to a date with no overlapping
+    interval for the same (CP, employee) pair; audited. Lets history that predates
+    the assignment pass the owner-on-date check."""
+    db = get_db()
+    d = request.json or {}
+    new_from = cal.parse_ad(d.get('valid_from') or '').isoformat()
+    reason = (d.get('reason') or '').strip()
+    if not reason:
+        raise ApiError('reason_required', 'A reason is required')
+    emp = db.execute('SELECT id FROM employees WHERE emp_code=? AND deleted_at IS NULL', (emp_code,)).fetchone()
+    if not emp:
+        raise ApiError('emp_not_found', f'Employee {emp_code} not found')
+    with atomic_with_master(db):
+        a = db.execute("SELECT * FROM cp_assignments WHERE cp_id=? AND emp_id=? AND responsibility='owner' "
+                       "AND valid_to IS NULL ORDER BY valid_from DESC LIMIT 1", (cid, emp['id'])).fetchone()
+        if not a:
+            raise ApiError('not_found', f'{emp_code} is not a current owner of this CP', status=404)
+        if new_from >= a['valid_from']:
+            raise ApiError('bad_request', f"The new start {new_from} must be earlier than {a['valid_from']}")
+        clash = db.execute("SELECT valid_from, valid_to FROM cp_assignments WHERE cp_id=? AND emp_id=? AND id<>? "
+                           "AND responsibility='owner' AND COALESCE(valid_to,'9999-12-31') >= ? AND valid_from < ?",
+                           (cid, emp['id'], a['id'], new_from, a['valid_from'])).fetchone()
+        if clash:
+            raise ApiError('assignment_overlap', f"{emp_code} already has an ownership from {clash['valid_from']} to "
+                           f"{clash['valid_to']} in that period", status=409)
+        db.execute('UPDATE cp_assignments SET valid_from=? WHERE id=?', (new_from, a['id']))
+        log_audit('ASSIGNMENT_BACKDATE', 'cp_assignment', str(a['id']), f'{emp_code} owner from {new_from}', conn=db,
+                  old={'valid_from': a['valid_from']}, new={'valid_from': new_from}, reason=reason)
+    return jsonify({'ok': True, 'valid_from': new_from})
 
 
 IMPORT_GUARD_EXEMPT = {'logout', 'change_password', 'switch_dept'}

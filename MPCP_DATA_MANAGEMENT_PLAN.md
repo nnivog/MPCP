@@ -1021,7 +1021,7 @@ Migration numbers follow delivery order:
 
 **Nothing in Phase 2 (development) starts until the owner approves this plan and these decisions.**
 
-**Phase 2 progress.** 2026-11-15, DM-0 built (not committed): `tools/probe_dataset.py`, `services/import_readers.py`, `services/dataset_rules.py`, `docs/datasets/stpl_gdr.json`, `docs/powerquery/Report_STPL_GDR.m`, the probe codes in `docs/errors.md`, `defusedxml==0.7.1` in `requirements.txt` (OD-DM10), and `tests/test_dm0_probe.py` (13 tests). Full suite: 100 passed. The DM-0 gate (zero duplicate keys and no rejects on one real STPL GDR file) waits for the owner's export. Open prerequisites: MPCP has no GDR checking points yet, and NAV location suffixes (BT, LU, PV, CV, SCV) need a mapping to MPCP sector codes.
+**Phase 2 progress (branch `fix/phase-0-1`, not pushed).** DM-0 `9e845da` (probe, M steps, sample definition). DM-1a `a4ff3a6` (R5 fixes, one transaction per legacy import). OD-DM16 `2ab1a36` (By Location / By Sector read the masters). DM-3 `36464e9` (import engine, dataset records, m0005/m0006, Dataset Setup, Performance Datasets, Import History, `tools/import_file.py`). DM-4 (derivation into perf with the OD-DM5 (a) rule, `perf.source`, m0007, manual-row conflicts, held reviewed months, dataset-fed guard on every perf writer, FULL REPLACEMENT with backup, View records, ownership back-dating). T36 measured: 200,000 rows preview 11.7 s + commit 18.5 s, dashboard read during commit 0.6 s. Open: the DM-0 gate on a real export; an owner demo of the new screens (not yet clicked through in a browser); AD dates without the BS date in brackets; DM-1, DM-2, DM-5, DM-6 not started.
 
 
 <!-- autoplan-accepted:ceo -->

@@ -423,7 +423,7 @@ def existing_map(db, dataset_id):
     return out
 
 
-def classify(checked, dups, existing, mode, window, decisions):
+def classify(checked, dups, existing, mode, window, decisions, locked=()):
     """Outcome per file row plus the missing / flag-clear entries.
     checked: list of Checker.row() dicts. decisions: {record_key: True} reactivations ticked.
     Returns (entries, counts). Each entry: row_no, record_key, outcome, reason, entity."""
@@ -456,6 +456,10 @@ def classify(checked, dups, existing, mode, window, decisions):
             outcome = 'unchanged'
         else:
             outcome = 'updated'
+        if outcome in ('updated', 'reactivated') and ex and ex['period_key'] and ex['period_key'].split('/M')[0] in locked:
+            outcome = 'rejected'   # E7: a record cannot move out of a locked FY
+            c['reason'] = 'fy_locked'
+            c.pop('needs_decision', None)
         if outcome == 'unchanged' and ex and ex['missing_since']:
             entries.append({'row_no': None, 'key': k, 'outcome': 'flag_cleared', 'entity': 'ds_record_flag',
                             'before': {'missing_since': ex['missing_since']}})
@@ -464,7 +468,12 @@ def classify(checked, dups, existing, mode, window, decisions):
     if window:
         w0, w1 = window[0].isoformat(), window[1].isoformat()
         for k, ex in existing.items():
-            if (k not in seen and not ex['deactivated_at'] and not ex['missing_since']
+            if mode == 'full_replace':
+                if (k not in seen and not ex['deactivated_at'] and ex['event_date'] and w0 <= ex['event_date'] <= w1):
+                    entries.append({'row_no': None, 'key': k, 'outcome': 'deactivated', 'entity': 'ds_record',
+                                    'reason': 'not in the replacement file', 'existing': ex})
+                    counts['deactivated'] += 1
+            elif (k not in seen and not ex['deactivated_at'] and not ex['missing_since']
                     and ex['event_date'] and w0 <= ex['event_date'] <= w1):
                 entries.append({'row_no': None, 'key': k, 'outcome': 'missing', 'entity': 'ds_record_flag',
                                 'reason': 'in MPCP, inside the window, not in this file', 'existing': ex})
@@ -517,6 +526,14 @@ def apply(db, dataset_id, batch_id, entries, user_name):
                                              'deactivated_reason')}
             out.append((e['row_no'], 'ds_record', k, o, e.get('reason', ''), before,
                         {'id': ex['id'], 'row_hash': e['row_hash']}))
+        elif o == 'deactivated':
+            ex = e['existing']
+            reason = f"full replacement {batch_id}" + (f": {e.get('replace_reason')}" if e.get('replace_reason') else '')
+            db.execute('UPDATE main.ds_records SET deactivated_at=?, deactivated_by=?, deactivated_reason=? WHERE id=?',
+                       (now, user_name, reason, ex['id']))
+            out.append((None, 'ds_record', k, 'deactivated', e.get('reason', ''),
+                        {'id': ex['id'], 'deactivated_at': None, 'deactivated_by': None, 'deactivated_reason': None},
+                        {'id': ex['id'], 'deactivated_at': now, 'row_hash': ex['row_hash']}))
         elif o == 'missing':
             ex = e['existing']
             db.execute('UPDATE main.ds_records SET missing_since=? WHERE id=?', (batch_id, ex['id']))
@@ -568,7 +585,9 @@ def undo(db, batch, rows, user_name, reason):
         after = json.loads(r['after_json'] or '{}')
         cur = db.execute('SELECT * FROM main.ds_records WHERE id=?', (after.get('id'),)).fetchone()
         ok = cur is not None
-        if ok and r['entity'] == 'ds_record':
+        if ok and r['entity'] == 'ds_record' and r['outcome'] == 'deactivated':
+            ok = cur['deactivated_at'] == after['deactivated_at']
+        elif ok and r['entity'] == 'ds_record':
             ok = cur['row_hash'] == after['row_hash'] and not cur['deactivated_at']
         elif ok:
             ok = cur['missing_since'] == after['missing_since']
@@ -595,3 +614,27 @@ def undo(db, batch, rows, user_name, reason):
             db.execute('DELETE FROM main.ds_record_history WHERE record_id=? AND batch_id=?', (rid, r['batch_id']))
         elif r['outcome'] in ('missing', 'flag_cleared'):
             db.execute('UPDATE main.ds_records SET missing_since=? WHERE id=?', (before['missing_since'], rid))
+        elif r['outcome'] == 'deactivated':
+            db.execute('UPDATE main.ds_records SET deactivated_at=NULL, deactivated_by=NULL, deactivated_reason=NULL '
+                       'WHERE id=?', (rid,))
+
+
+def simulate_counts(existing, entries, keys):
+    """Counts per (emp, CP, month) after this batch, computed in memory for the
+    preview's "Effect on results" (no write transaction; C.10 E1)."""
+    state = {k: (ex['emp_id'], ex['cp_id'], ex['period_key'], ex['status'], not ex['deactivated_at'], ex['event_date'])
+             for k, ex in existing.items()}
+    for e in entries:
+        o, k = e['outcome'], e.get('key')
+        if o in ('new', 'updated', 'reactivated'):
+            state[k] = (e['emp_id'], e['cp_id'], e['period_key'], e['status'], True, e['event_date'])
+        elif o == 'deactivated' and k in state:
+            st = state[k]
+            state[k] = (st[0], st[1], st[2], st[3], False, st[5])
+    out = {}
+    for emp, cp, pkey, status, active, day in state.values():
+        key = (emp, cp, pkey)
+        if key in keys and active and status in ('C', 'NC'):
+            t, c, last = out.get(key, (0, 0, None))
+            out[key] = (t + 1, c + (status == 'C'), max(last or '', day or '') or None)
+    return out

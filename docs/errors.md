@@ -164,3 +164,12 @@ Returned by `/api/imports/*` and `/api/datasets/*` as problem+json (see `docs/da
 - `key_change_not_allowed` (409): the record key of a dataset is fixed; create a new dataset code.
 - `window_required` (422): this dataset takes its coverage window from the upload form.
 - `reconciliation_failed` (500): row outcomes did not add up; nothing was written. Report the request id.
+
+## Derived results (DM-4)
+
+- `dataset_fed_cp` (409): the CP is filled from a dataset (named). Correct the source report and refresh, or
+  deactivate the dataset. Bulk and whole-FY deletes that would touch such results are refused as a whole.
+- `confirm_mismatch` (400): FULL REPLACEMENT needs the typed text `<CODE> <from>..<to>` (`details.expected`).
+- `reason_required` (400): this action records a reason in the audit log.
+- `assignment_overlap` (409): back-dating would overlap another ownership of the same employee and CP.
+- `dataset_inactive` (409): the CP is no longer fed by an active dataset.

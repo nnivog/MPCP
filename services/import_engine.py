@@ -32,6 +32,7 @@ import uuid
 from database import core
 from services import audit_service
 from services import dataset_service as DS
+from services import derivation as DV
 from services import dataset_rules as R
 from services.errors import ApiError
 from services.import_readers import ReadError, limits, open_rows, read_report_range
@@ -185,6 +186,21 @@ def _basis(defn, refs):
             'refs': refs.basis([refs.cps[c][0] for c in defn['cps'] if c in refs.cps])}
 
 
+def _months_ticked(db, batch_id):
+    return {r[0] for r in db.execute("SELECT record_key FROM main.import_decisions WHERE batch_id=? "
+                                     "AND kind='reviewed_month' AND value_json='true'", (batch_id,))}
+
+
+def _effect(db, existing, entries, ticked):
+    """F.7.2 Effect on results, simulated in memory (nothing is written)."""
+    keys = DV.keys_from_entries(entries)
+    sim = DS.simulate_counts(existing, entries, keys)
+    r = DV.derive(db, keys, apply=False, counts_override=sim, ticked_months=ticked)
+    return {'changes': len(r['changed']) + len(r['removed']), 'removed': len(r['removed']),
+            'c_to_nc': r['c_to_nc'], 'nc_to_c': r['nc_to_c'], 'conflicts': len(r['conflicts']),
+            'held': len(r['held']), 'months_held': r['months_held'], 'locked': len(r['locked'])}
+
+
 def _decisions(db, batch_id):
     return {r['record_key']: json.loads(r['value_json'] or 'true') for r in db.execute(
         "SELECT record_key, value_json FROM main.import_decisions WHERE batch_id=? AND kind='reactivate'",
@@ -210,7 +226,7 @@ def _store_preview_rows(db, batch_id, entries):
 
 def _counts(chk_summary, counts, entries):
     c = {k: counts.get(k, 0) for k in ('new', 'updated', 'unchanged', 'reactivated', 'skipped', 'rejected',
-                                       'duplicate', 'missing')}
+                                       'duplicate', 'missing', 'deactivated')}
     c['file_rows'] = chk_summary['rows']
     c['needs_decision'] = sum(1 for e in entries if e.get('needs_decision') and e['outcome'] == 'skipped')
     c['review'] = [f['code'] for f in chk_summary.get('file_findings', []) if f.get('severity') == 'review']
@@ -221,8 +237,8 @@ def preview(db, cfg, user, dataset_id, upload_path, file_name, mode='upsert', sh
             manual_window=None, batch_id=None):
     """Read, check and classify a file; store the mapped CSV and the outcomes.
     Writes only import_batches / import_batch_rows. Returns the preview dict."""
-    if mode not in ('upsert', 'insert_only'):
-        raise ApiError('bad_request', "mode must be 'upsert' or 'insert_only' (FULL REPLACEMENT arrives with DM-4)")
+    if mode not in ('upsert', 'insert_only', 'full_replace'):
+        raise ApiError('bad_request', "mode must be 'upsert', 'insert_only' or 'full_replace'")
     defn = DS.runtime_definition(db, dataset_id)
     refs = DS.Refs(db)
     with open(upload_path, 'rb') as f:
@@ -232,7 +248,7 @@ def preview(db, cfg, user, dataset_id, upload_path, file_name, mode='upsert', sh
     if defn['window'] == 'manual' and not window:
         raise ApiError('window_required', 'Enter the coverage window (from / to) for this file', status=422)
     summary = chk.summary(window)
-    drop = _drop_finding(db, defn['id'], window, summary['rows'])
+    drop = _drop_finding(db, defn['id'], window, summary['rows']) if mode != 'full_replace' else None
     if drop:
         summary['file_findings'].append(drop)
     batch_id = batch_id or ('b' + uuid.uuid4().hex[:15])
@@ -265,7 +281,8 @@ def _classify_and_store(db, cfg, user, defn, refs, batch_id, chk, checked, windo
                         file_name, sha, size, info, new):
     existing = DS.existing_map(db, defn['id'])
     decisions = {} if new else _decisions(db, batch_id)
-    entries, counts = DS.classify(checked, chk.duplicates(), existing, mode, window, decisions)
+    entries, counts = DS.classify(checked, chk.duplicates(), existing, mode, window, decisions, refs.locked)
+    summary['effect'] = _effect(db, existing, entries, set() if new else _months_ticked(db, batch_id))
     dig = DS.digest(entries)
     basis = _basis(defn, refs)
     counts_d = _counts(summary, counts, entries)
@@ -302,7 +319,7 @@ def repreview(db, cfg, user, batch_id, mode):
     chk, checked = _read_mapped_csv(b['stored_path'], defn, refs)
     window = _window_of(b)
     summary = chk.summary(window)
-    drop = _drop_finding(db, defn['id'], window, summary['rows'])
+    drop = _drop_finding(db, defn['id'], window, summary['rows']) if (mode or b['mode']) != 'full_replace' else None
     if drop:
         summary['file_findings'].append(drop)
     old = json.loads(b['result_json'] or '{}')
@@ -408,7 +425,7 @@ def set_decisions(db, batch_id, decisions, user, can_manage):
     with core.immediate(db):
         for d in decisions:
             kind = d.get('kind', 'reactivate')
-            if kind in ('reactivate', 'accept_drop') and not can_manage:
+            if kind in ('reactivate', 'accept_drop', 'reviewed_month') and not can_manage:
                 raise ApiError('forbidden_capability', 'Reactivating records requires datasets.manage (dept_admin)',
                                status=403, capability='datasets.manage', granted_by='dept_admin')
             db.execute('INSERT OR REPLACE INTO main.import_decisions(batch_id,record_key,kind,value_json,reason,'
@@ -445,7 +462,7 @@ def _release(db, batch_id, status, error=None):
                    "WHERE id=? AND status='committing'", (status, error, batch_id))
 
 
-def commit(db, cfg, user, batch_id, master_path=None):
+def commit(db, cfg, user, batch_id, master_path=None, backup_id=None, replace_reason=None):
     """Commit a previewed batch. Idempotent: a committed batch returns its stored result."""
     b = _batch_row(db, batch_id)
     if b['status'] == 'committed':
@@ -473,7 +490,7 @@ def commit(db, cfg, user, batch_id, master_path=None):
         raise ApiError('batch_expired' if b['status'] == 'expired' else 'batch_not_committable',
                        f"Batch is {b['status']}", status=409, status_now=b['status'])
     try:
-        return _commit_locked(db, cfg, user, b, master_path)
+        return _commit_locked(db, cfg, user, b, master_path, backup_id, replace_reason)
     except BaseException as e:
         code = getattr(e, 'code', None)
         if code in ('preview_stale', 'decisions_required'):  # recoverable: the user can re-preview or decide
@@ -483,7 +500,7 @@ def commit(db, cfg, user, batch_id, master_path=None):
         raise
 
 
-def _commit_locked(db, cfg, user, b, master_path):
+def _commit_locked(db, cfg, user, b, master_path, backup_id=None, replace_reason=None):
     batch_id = b['id']
     # everything except the writes happens before BEGIN IMMEDIATE (E1)
     defn = DS.runtime_definition(db, b['dataset_id'])
@@ -495,9 +512,13 @@ def _commit_locked(db, cfg, user, b, master_path):
     summary = chk.summary(window)
     existing = DS.existing_map(db, defn['id'])
     decisions = _decisions(db, batch_id)
-    entries, counts = DS.classify(checked, chk.duplicates(), existing, b['mode'], window, decisions)
+    entries, counts = DS.classify(checked, chk.duplicates(), existing, b['mode'], window, decisions, refs.locked)
     # stale check (E6): decisions only turn 'skipped' into 'reactivated', so compare without them
-    entries0, _ = DS.classify(checked, chk.duplicates(), existing, b['mode'], window, {})
+    entries0, _ = DS.classify(checked, chk.duplicates(), existing, b['mode'], window, {}, refs.locked)
+    for e in entries:
+        if e['outcome'] == 'deactivated':
+            e['replace_reason'] = replace_reason
+    ticked = _months_ticked(db, batch_id)
     stale = []
     old_basis = json.loads(b['basis_json'] or '{}')
     new_basis = _basis(defn, refs)
@@ -516,7 +537,7 @@ def _commit_locked(db, cfg, user, b, master_path):
     blocking = [f for f in summary['file_findings'] if f.get('severity') not in ('warning', 'review')]
     if blocking:
         raise ApiError(blocking[0]['code'], blocking[0]['fix'], status=409)
-    drop = _drop_finding(db, defn['id'], window, summary['rows'])
+    drop = _drop_finding(db, defn['id'], window, summary['rows']) if b['mode'] != 'full_replace' else None
     if drop:
         accepted = db.execute("SELECT 1 FROM main.import_decisions WHERE batch_id=? AND kind='accept_drop' "
                               "AND value_json='true'", (batch_id,)).fetchone()
@@ -539,6 +560,21 @@ def _commit_locked(db, cfg, user, b, master_path):
     try:
         with core.immediate(db):
             written = DS.apply(db, defn['id'], batch_id, entries, user.get('username', ''))
+            # derivation into perf in the same transaction (C.1), then reconciliation (T25)
+            derived = DV.derive(db, DV.keys_from_entries(entries), batch_id=batch_id, ticked_months=ticked,
+                                locked=refs.locked)
+            DV.reconcile(db, [c['key'] for c in derived['changed']] + [r['key'] for r in derived['removed']])
+            for ch in derived['changed']:
+                written.append((None, 'perf', '/'.join(ch['key']), 'updated' if ch['before'] else 'new', '',
+                                ch['before'], {'total': ch['after'][0], 'compliant': ch['after'][1],
+                                               'status': ch['after'][2]}))
+            for rm in derived['removed']:
+                written.append((None, 'perf', '/'.join(rm['key']), 'removed', 'no counted records left',
+                                rm['before'], None))
+            for h in derived['held']:
+                written.append((None, 'perf_held', '/'.join(h['key']), 'skipped', h['reason'], None, None))
+            for k in derived['conflicts']:
+                written.append((None, 'perf_conflict', '/'.join(k), 'skipped', 'manual result exists', None, None))
             db.execute('DELETE FROM main.import_batch_rows WHERE batch_id=?', (batch_id,))
             for row_no, entity, key, outcome, reason, before, after in written:
                 db.execute('INSERT INTO main.import_batch_rows(batch_id,row_no,entity,record_key,outcome,reason,'
@@ -546,11 +582,19 @@ def _commit_locked(db, cfg, user, b, master_path):
                            (batch_id, row_no, entity, key, outcome, reason,
                             json.dumps(before, default=str) if before is not None else None,
                             json.dumps(after, default=str) if after is not None else None))
+            effect = {'changes': len(derived['changed']) + len(derived['removed']),
+                      'removed': len(derived['removed']), 'c_to_nc': derived['c_to_nc'],
+                      'nc_to_c': derived['nc_to_c'], 'conflicts': len(derived['conflicts']),
+                      'held': len(derived['held']), 'months_held': derived['months_held'],
+                      'locked': len(derived['locked'])}
+            summary['effect'] = effect
             res = {'summary': summary, 'file': json.loads(b['result_json'] or '{}').get('file', {}),
-                   'commit': {'counts': counts_d}}
+                   'commit': {'counts': counts_d, 'effect': effect}}
             db.execute("UPDATE main.import_batches SET status='committed', counts_json=?, result_json=?, "
-                       "committed_by=?, committed_at=?, committing_pid=NULL, committing_host=NULL WHERE id=?",
-                       (json.dumps(counts_d), json.dumps(res), user.get('username', ''), _iso(_now()), batch_id))
+                       "committed_by=?, committed_at=?, committing_pid=NULL, committing_host=NULL, backup_id=? "
+                       "WHERE id=?",
+                       (json.dumps(counts_d), json.dumps(res), user.get('username', ''), _iso(_now()), backup_id,
+                        batch_id))
             # audit last, so master.db is locked only for milliseconds (E2)
             audit_service.log_audit('DATASET_IMPORT', 'dataset', defn['code'],
                                     f"{batch_id}: {counts_d['new']} new, {counts_d['updated']} updated, "
@@ -578,7 +622,24 @@ def undo(db, user, batch_id, reason, master_path=None):
     if master_path:
         core.attach(db, master_path, 'master')
     with core.immediate(db):
+        ids = [json.loads(r['after_json'] or '{}').get('id') for r in rows if r['entity'].startswith('ds_record')]
+        keys = set()
+        for rid in ids:  # where the batch left each record (E7: re-derive both the old and the new key)
+            cur = db.execute('SELECT emp_id, cp_id, period_key FROM main.ds_records WHERE id=?', (rid,)).fetchone()
+            if cur and cur[2]:
+                keys.add(tuple(cur))
         DS.undo(db, dict(b), rows, user.get('username', ''), reason)
+        for r in rows:
+            if not r['entity'].startswith('ds_record'):
+                continue
+            before = json.loads(r['before_json'] or 'null') or {}
+            if before.get('period_key'):
+                keys.add((before['emp_id'], before['cp_id'], before['period_key']))
+            rid = json.loads(r['after_json'] or '{}').get('id')
+            cur = db.execute('SELECT emp_id, cp_id, period_key FROM main.ds_records WHERE id=?', (rid,)).fetchone()
+            if cur and cur[2]:
+                keys.add(tuple(cur))
+        DV.derive(db, keys, batch_id=batch_id, force_reviewed=True)
         db.execute("UPDATE main.import_batches SET status='rolled_back', undone_by=?, undone_at=?, undo_reason=? "
                    "WHERE id=?", (user.get('username', ''), _iso(_now()), reason, batch_id))
         audit_service.log_audit('IMPORT_UNDO', 'import_batch', batch_id, f'Undo {b["kind"]}: {reason}',

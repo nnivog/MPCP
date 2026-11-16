@@ -118,9 +118,32 @@ def _sha(body):
 
 # ── the single write path ───────────────────────────────────────────────────
 
+def dataset_feeding(db, cp_id):
+    """Code of the active dataset that feeds this CP, or None (ds_cp_links, E19)."""
+    try:
+        r = db.execute('SELECT d.code FROM main.ds_cp_links l JOIN main.perf_datasets d '
+                       'ON d.id=l.dataset_id AND d.is_current=1 AND d.active=1 WHERE l.cp_id=?', (cp_id,)).fetchone()
+    except Exception:  # a department not migrated to m0006 yet has no datasets
+        return None
+    return r[0] if r else None
+
+
+def assert_not_dataset_fed(db, cp_id=None, row=None):
+    """One guard for dataset-fed CPs (C.7, OD-DM7): no manual write to a CP fed by
+    an active dataset, and no edit or delete of a derived row. Derivation and
+    'Replace with derived' are the only writers that skip it."""
+    cp_id = cp_id or (row['cp_id'] if row is not None else None)
+    code = dataset_feeding(db, cp_id) if cp_id else None
+    src = (row['source'] if row is not None and 'source' in row.keys() else None) or ''
+    if code or (src.startswith('dataset:') and dataset_feeding(db, cp_id)):
+        name = code or src.split(':', 1)[1]
+        raise ApiError('dataset_fed_cp', f'This CP is filled from dataset {name}; correct the source report and '
+                       f'refresh, or deactivate dataset {name}', status=409, dataset=name)
+
+
 def check_write(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None, date=None, fy=None,
                 bs_month=None, total=0, compliant=0, actual_val=0, unit=None, metric=None,
-                status_override=None, mode='add'):
+                status_override=None, mode='add', source='manual'):
     """Every check of a performance write, in the fixed order: capability ->
     user/employee link -> CP -> ownership -> FY lock -> values. Writes nothing.
     Returns the prepared write for _upsert_perf. Raises ApiError on the first failure.
@@ -162,6 +185,7 @@ def check_write(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None
         raise ApiError('cp_deleted', f"CP {cp['ref']} is deleted", cp_ref=cp['ref'])
     if (cp['status'] or 'active') != 'active':
         raise ApiError('cp_closed', f"CP {cp['ref']} is closed", cp_ref=cp['ref'])
+    assert_not_dataset_fed(db, cp['id'])
 
     fy, month, entry_date = cal.resolve_period(date, fy, bs_month)
 
@@ -192,7 +216,7 @@ def check_write(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None
     return {'user': user, 'emp': emp, 'cp': cp, 'fy': fy, 'month': month, 'entry_date': entry_date,
             'pkey': cal.period_key(fy, month), 'total': total, 'compliant': compliant, 'actual_val': actual_val,
             'unit': unit, 'metric': metric, 'tgt_val': tgt_val, 'mp_ref': mp_ref, 'mp_id': mp_id,
-            'override': override, 'mode': mode}
+            'override': override, 'mode': mode, 'source': source}
 
 
 def _upsert_perf(db, w, notes=''):
@@ -239,18 +263,19 @@ def _upsert_perf(db, w, notes=''):
     pid = existing['id'] if existing else uid()
     db.execute("""INSERT INTO main.perf(id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,metric,total,
                     compliant,non_compliant,pct_compliant,pct_nc,target_val,actual_val,unit,status,notes,
-                    entry_date,cp_id,mp_id,period_key)
-                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    entry_date,cp_id,mp_id,period_key,source)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                   ON CONFLICT(emp_id, cp_id, period_key) DO UPDATE SET
                     total=excluded.total, compliant=excluded.compliant, non_compliant=excluded.non_compliant,
                     pct_compliant=excluded.pct_compliant, pct_nc=excluded.pct_nc,
                     target_val=excluded.target_val, actual_val=excluded.actual_val, unit=excluded.unit,
                     status=excluded.status, notes=excluded.notes, metric=excluded.metric,
                     entry_date=excluded.entry_date, emp_code=excluded.emp_code,
-                    mp_ref=excluded.mp_ref, cp_ref=excluded.cp_ref, mp_id=excluded.mp_id""",
+                    mp_ref=excluded.mp_ref, cp_ref=excluded.cp_ref, mp_id=excluded.mp_id, source=excluded.source""",
                (pid, fy, month, cal.QUARTER[month], emp['id'], emp['emp_code'] or '', w['mp_ref'], cp['ref'],
                 w['metric'], total, compliant, nc, pct_c, pct_nc, w['tgt_val'], actual_val, w['unit'], status,
-                note_txt, entry_date or (existing['entry_date'] if existing else ''), cp['id'], w['mp_id'], pkey))
+                note_txt, entry_date or (existing['entry_date'] if existing else ''), cp['id'], w['mp_id'], pkey,
+                w.get('source', 'manual')))
     result = {'id': pid, 'fy': fy, 'bs_month': month, 'quarter': cal.QUARTER[month], 'period_key': pkey,
               'emp_code': emp['emp_code'], 'emp_id': emp['id'], 'mp_ref': w['mp_ref'], 'cp_ref': cp['ref'],
               'metric': w['metric'], 'total': total, 'compliant': compliant, 'non_compliant': nc,

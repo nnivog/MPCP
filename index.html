@@ -2123,7 +2123,8 @@ async function renderDatasets(){
       <label class="text-xs">Dataset<br><select id="ds-sel" onchange="S.dsState.sel=this.value;S.dsState.batch=null;renderDatasets()">${list.map(x=>`<option value="${esc(x.code)}" ${x.code===st.sel?'selected':''}>${esc(x.code)} - ${esc(x.name)}</option>`).join('')}</select></label>
       <fieldset style="border:0;padding:0;margin:0"><legend class="text-xs">Mode</legend>
         <label class="text-sm"><input type="radio" name="ds-mode" value="upsert" ${st.mode==='upsert'?'checked':''} onchange="dsModeChange(this.value)"> UPSERT</label>
-        <label class="text-sm" style="margin-left:8px"><input type="radio" name="ds-mode" value="insert_only" ${st.mode==='insert_only'?'checked':''} onchange="dsModeChange(this.value)"> INSERT ONLY</label></fieldset>
+        <label class="text-sm" style="margin-left:8px"><input type="radio" name="ds-mode" value="insert_only" ${st.mode==='insert_only'?'checked':''} onchange="dsModeChange(this.value)"> INSERT ONLY</label>
+        ${hasCap('perf.delete')?`<label class="text-sm" style="margin-left:8px" title="Records in the window that are not in the file are deactivated (never deleted); a backup is taken first"><input type="radio" name="ds-mode" value="full_replace" ${st.mode==='full_replace'?'checked':''} onchange="dsModeChange(this.value)"> FULL REPLACEMENT</label>`:''}</fieldset>
       <label class="text-xs">File (.xlsx or .csv)<br><input type="file" id="ds-file" accept=".xlsx,.xlsm,.csv"></label>
       <label class="text-xs">Table name (xlsx, optional)<br><input id="ds-table" placeholder="MPCP_STPL_GDR" style="width:160px"></label>
       <button class="btn btn-primary" onclick="dsPreview()">Preview</button>
@@ -2135,7 +2136,49 @@ async function renderDatasets(){
   <div id="ds-preview" aria-live="polite"></div>
   <div id="ds-missing" style="margin-top:14px"></div>`
   if(st.batch) dsRenderBatch(st.batch)
-  dsRenderMissing(d)
+  await dsRenderMissing(d)
+  dsRenderAttention(d)
+}
+
+async function dsRenderAttention(d){
+  const el=q('#ds-missing'); if(!el) return
+  const manage=hasCap('datasets.manage')
+  let held=[], conf=[]
+  try { held=await api.get('/api/datasets/'+encodeURIComponent(d.id)+'/held') } catch(e){}
+  if(manage){ try { conf=await api.get('/api/datasets/conflicts') } catch(e){} }
+  let html=''
+  if(conf.length){
+    html+='<div class="card" style="padding:14px;margin-top:12px"><h3 style="margin:0 0 6px">Conflicts with manual results ('+conf.length+')</h3><p class="text-xs text-muted">MPCP never overwrites a manual result. Keep it, or replace it with the value derived from the records.</p><table><thead><tr><th>Employee</th><th>CP</th><th>Month</th><th>Manual result</th><th>State</th><th></th></tr></thead><tbody>'
+      +conf.map(c=>'<tr><td>'+esc(c.emp_code)+'</td><td>'+esc(c.cp_ref)+'</td><td>'+esc(c.period_key)+'</td><td>'+dsNum(c.manual_compliant)+' / '+dsNum(c.manual_total)+' '+esc(c.manual_status)+'</td><td>'+esc(c.state==='keep_manual'?'Kept manual':'Open')+'</td><td>'
+        +(c.state==='open'?'<button class="btn btn-ghost btn-sm" onclick="dsResolve(\''+esc(c.id)+'\',\'keep_manual\')">Keep manual</button> <button class="btn btn-ghost btn-sm" onclick="dsResolve(\''+esc(c.id)+'\',\'replace\')">Replace with derived</button>'
+          :'<button class="btn btn-ghost btn-sm" onclick="dsRelease(\''+esc(c.id)+'\')">Release</button>')+'</td></tr>').join('')
+      +'</tbody></table>'+(conf.filter(c=>c.state==='open').length>1?'<p><button class="btn btn-ghost btn-sm" onclick="dsResolveBulk(\'keep_manual\')">Keep all manual</button> <button class="btn btn-ghost btn-sm" onclick="dsResolveBulk(\'replace\')">Replace all with derived</button></p>':'')+'</div>'
+  }
+  if(held.length){
+    html+='<div class="card" style="padding:14px;margin-top:12px"><h3 style="margin:0 0 6px">Held months ('+held.length+')</h3><p class="text-xs text-muted">Records changed in reviewed months; the results keep their earlier values until re-derived.</p><table><thead><tr><th>Employee</th><th>CP</th><th>Month</th><th>Why</th></tr></thead><tbody>'
+      +held.map(h=>'<tr><td>'+esc(h.emp_code)+'</td><td>'+esc(h.cp_ref)+'</td><td>'+esc(h.period_key)+'</td><td>'+esc(h.reason==='keep_manual'?'Kept manual':'Reviewed month')+'</td></tr>').join('')
+      +'</tbody></table>'+(manage?'<button class="btn btn-ghost btn-sm" style="margin-top:8px" onclick="dsRederive(\''+esc(d.id)+'\')">Re-derive now</button>':'')+'</div>'
+  }
+  el.insertAdjacentHTML('beforeend', html)
+}
+async function dsResolve(id, action){ const reason=prompt((action==='replace'?'Replace the manual result with the derived value':'Keep the manual result')+' - reason:'); if(!reason) return
+  try { await api.post('/api/datasets/conflicts/'+id+'/resolve',{action,reason}); toast('Done','ok'); renderDatasets() } catch(e){ showErr(e) } }
+async function dsResolveBulk(action){ const reason=prompt('Reason (applies to every open conflict):'); if(!reason) return
+  try { const r=await api.post('/api/datasets/conflicts/resolve_bulk',{action,reason}); toast(r.resolved+' resolved','ok'); renderDatasets() } catch(e){ showErr(e) } }
+async function dsRelease(id){ const reason=prompt('Reason for releasing the Keep manual decision:'); if(!reason) return
+  try { await api.post('/api/datasets/conflicts/'+id+'/release',{reason}); renderDatasets() } catch(e){ showErr(e) } }
+async function dsRederive(did){ const reason=prompt('Re-derive the held months now - reason:'); if(!reason) return
+  try { const r=await api.post('/api/datasets/'+encodeURIComponent(did)+'/held_months/rederive',{reason}); toast(r.changed+' results updated','ok'); renderDatasets() } catch(e){ showErr(e) } }
+async function dsViewRecords(pid){
+  let j; try { j=await api.get('/api/datasets/records?perf_id='+encodeURIComponent(pid)) } catch(e){ showErr(e); return }
+  const p=j.perf
+  const foot=j.held?'Held: result from batch '+esc(j.held.since_batch||'')+'; record changes not yet applied ('+esc(j.held.reason)+')':'Counted: '+dsNum(j.counted)+' = result total '+dsNum(j.total)
+  const body='<p class="text-sm">'+esc(p.emp_code)+' · '+esc(p.cp_ref)+' · '+esc(p.fy)+' '+esc(p.bs_month)+' · '+statusBadge(p.status)+' row rule &ge; 95 % · Records: '+dsNum(p.compliant)+' / '+dsNum(p.total)+' ('+(p.pct_compliant||0).toFixed(1)+' %)</p>'
+    +'<div style="max-height:380px;overflow:auto"><table><thead><tr><th>Key</th><th>Event date</th><th>Branch</th><th>Sector</th><th>Raw status</th><th>Status</th><th>Counted</th><th>Employee</th></tr></thead><tbody>'
+    +j.records.map(r=>'<tr style="'+(r.counted?'':'color:var(--muted)')+'"><td>'+esc(dsKey(r.record_key))+'</td><td>'+esc(r.event_date)+'</td><td>'+esc(r.location_code)+'</td><td>'+esc(r.sector_code)+'</td><td>'+esc(r.raw_status)+'</td><td>'+esc(r.status)+'</td><td>'+(r.counted?'yes':'no ('+esc(r.status.toLowerCase())+')')+'</td><td>'+esc(r.emp_code)+'</td></tr>').join('')
+    +'</tbody></table></div><p class="text-xs" style="margin-top:6px">'+foot+'</p>'
+    +'<a class="btn btn-ghost btn-sm" href="/api/datasets/records.csv?perf_id='+encodeURIComponent(pid)+'">Download CSV</a>'
+  openModal('Records behind this result', body, [], true)
 }
 
 async function dsModeChange(mode){
@@ -2181,6 +2224,13 @@ async function dsRenderBatch(b){
   let html='<div class="card" style="padding:14px">'
   html+='<h3 style="margin:0 0 6px">'+(open?'Preview - '+esc(b.mode==='insert_only'?'INSERT ONLY':'UPSERT'):esc(DS_STATUS[b.status]||b.status))+'</h3>'
   html+='<p class="text-xs text-muted">'+esc(b.file_name||'')+' · window '+window+' · '+dsNum(c.file_rows)+' file rows · batch '+esc(b.id)+'</p>'
+  const ef=(b.summary||{}).effect
+  if(ef) html+='<p class="text-sm"><strong>Effect on results:</strong> '+dsNum(ef.changes)+' employee-months change'+(ef.c_to_nc?'; '+dsNum(ef.c_to_nc)+' move C &rarr; NC':'')+(ef.nc_to_c?'; '+dsNum(ef.nc_to_c)+' move NC &rarr; C':'')+(ef.removed?'; '+dsNum(ef.removed)+' removed (no counted records)':'')+(ef.held?'; '+dsNum(ef.held)+' held (reviewed months)':'')+(ef.conflicts?'; '+dsNum(ef.conflicts)+' collide with manual results':'')+(ef.locked?'; '+dsNum(ef.locked)+' in locked FYs':'')+'</p>'
+  if(open && ef && (ef.months_held||[]).length){
+    html+='<div class="info-box"><p><strong>Reviewed months</strong> (older than the review lag): their results change only when ticked; otherwise the records are stored and the month is held.</p>'
+    ef.months_held.forEach(m=>{ html+='<label class="text-sm"><input type="checkbox" '+(manage?'':'disabled')+' onchange="dsDecide([{record_key:\''+esc(m)+'\',kind:\'reviewed_month\',value:this.checked}])" aria-label="Apply changes to '+esc(m)+'"> Apply the changes to '+esc(m)+'</label><br>' })
+    html+='</div>'
+  }
   if(blocks.length) html+='<div class="info-box" style="border-color:var(--red);background:#fef2f2"><p><strong>Blocks commit:</strong></p><ul>'+blocks.map(x=>'<li>'+esc(x.detail||x.code)+'</li>').join('')+'</ul></div>'
   if(open && (skipped.length || drop)){
     html+='<div class="info-box"><p><strong>Needs your decision</strong></p>'
@@ -2222,7 +2272,15 @@ async function dsSubmitReview(){ try { S.dsState.batch=await api.post('/api/impo
 async function dsCommit(){
   const b=S.dsState.batch
   const box=q('#ds-preview'); if(box) box.insertAdjacentHTML('afterbegin','<p class="text-sm" id="ds-progress">Importing '+dsNum(b.counts.file_rows)+' rows… do not close this tab</p>')
-  try { S.dsState.batch=await api.post('/api/imports/'+b.id+'/commit',{}); S.dsState.outcome=''; dsRenderBatch(S.dsState.batch); toast('Import committed','ok') }
+  let body={}
+  if(b.mode==='full_replace'){
+    const expected=b.kind.replace('dataset/','')+' '+b.coverage_from+'..'+b.coverage_to
+    const typed=prompt('FULL REPLACEMENT deactivates '+dsNum(b.counts.deactivated)+' record(s) in the window that are not in this file (never deletes; a backup is taken first).\nType  '+expected+'  to confirm:')
+    if(typed===null){ q('#ds-progress')?.remove(); return }
+    const reason=prompt('Reason for the replacement (recorded in the audit log):'); if(!reason){ q('#ds-progress')?.remove(); return }
+    body={confirm:typed.trim(), reason}
+  }
+  try { S.dsState.batch=await api.post('/api/imports/'+b.id+'/commit',body); S.dsState.outcome=''; dsRenderBatch(S.dsState.batch); toast('Import committed','ok') }
   catch(e){
     if(e.code==='preview_stale'){ toast(e.message,'err'); try { S.dsState.batch=await api.post('/api/imports/'+b.id+'/repreview',{}); dsRenderBatch(S.dsState.batch) } catch(e2){ showErr(e2) } }
     else { showErr(e); q('#ds-progress')?.remove() }
@@ -2704,11 +2762,12 @@ function perfRow(p){
     <td style="text-align:right;color:var(--red)">${(p.non_compliant||0).toLocaleString()}</td>
     <td style="text-align:right;color:var(--red)">${(p.pct_nc||0).toFixed(2)}%</td>
     <td class="text-muted">${esc(p.unit)}</td>
-    <td>${statusBadge(p.status)}</td>
+    <td>${statusBadge(p.status)}${(p.source||'').startsWith('dataset:')?'<div class="text-xs text-muted" title="Status uses the row rule: C when at least 95 % of the counted records are compliant (OD-DM5). The record share is shown below.">row rule &ge; 95 %<br>Records: '+(p.compliant||0)+' / '+(p.total||0)+' ('+(p.pct_compliant||0).toFixed(1)+' %)</div>':''}</td>
     <td class="text-muted" style="max-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.notes)}</td>
-    <td><div class="row-actions">
-      <button class="btn-icon" onclick="openPerfForm('${p.id}')">✏</button>
-      <button class="btn-icon" style="color:var(--red)" onclick="delPerf('${p.id}')">🗑</button>
+    <td><div class="row-actions">${(p.source||'').startsWith('dataset:')
+      ? `<button class="btn-icon" title="View records (${esc(p.source.slice(8))})" onclick="dsViewRecords('${p.id}')">&#128196;</button>`
+      : `<button class="btn-icon" onclick="openPerfForm('${p.id}')">✏</button>
+      <button class="btn-icon" style="color:var(--red)" onclick="delPerf('${p.id}')">🗑</button>`}
     </div></td>
   </tr>`
 }

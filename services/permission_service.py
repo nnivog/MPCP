@@ -119,6 +119,16 @@ POLICY = {
     'import_decisions': {'PUT': 'perf.import'},
     'import_submit_review': {'POST': 'perf.import'},
     'import_undo': {'POST': 'datasets.manage'},
+    # DM-4 derived results
+    'dataset_records': {'GET': 'reports.view'}, 'dataset_records_csv': {'GET': 'reports.view'},
+    'dataset_conflicts': {'GET': 'datasets.manage'},
+    'dataset_conflict_resolve': {'POST': 'datasets.manage'},
+    'dataset_conflicts_resolve_bulk': {'POST': 'datasets.manage'},
+    'dataset_conflict_release': {'POST': 'datasets.manage'},
+    'dataset_held': {'GET': 'perf.import'},
+    'dataset_held_rederive': {'POST': 'datasets.manage'},
+    'dataset_recompute': {'POST': 'datasets.manage'},
+    'cp_owner_valid_from': {'POST': 'assign.manage'},
     'perf_simple_template': {'GET': R}, 'perf_template': {'GET': R}, 'export_perf': {'GET': RV},
     'perf_exceptions': {'GET': RV},
 

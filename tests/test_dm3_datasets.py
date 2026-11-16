@@ -191,7 +191,8 @@ def test_committing_marker_blocks_writes_and_recovers(ds):
     db.commit()
     r = h.post('/api/perf/quick', json={'date': '2026-11-10', 'emp_code': 'A-002', 'cp_ref': 'A-CP-1',
                                         'total': 1, 'compliant': 1})
-    assert r.status_code == 200
+    # the marker is gone; the CP is dataset-fed (DM-4 guard), so the write is refused for that reason instead
+    assert r.get_json()['code'] == 'dataset_fed_cp'
     b = h.get(f"/api/imports/{p['id']}").get_json()
     assert b['status'] == 'failed' and b['error'] == 'commit_interrupted'
     assert records() == {}

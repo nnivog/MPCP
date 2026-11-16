@@ -130,6 +130,7 @@ POLICY = {
     'dataset_held_rederive': {'POST': 'datasets.manage'},
     'dataset_recompute': {'POST': 'datasets.manage'},
     'cp_owner_valid_from': {'POST': 'assign.manage'},
+    'cp_primary_owner': {'POST': 'assign.manage'},
     'perf_simple_template': {'GET': R}, 'perf_template': {'GET': R}, 'export_perf': {'GET': RV},
     'perf_exceptions': {'GET': RV},
 

@@ -5614,6 +5614,22 @@ def cp_owner_valid_from(cid, emp_code):
     return jsonify({'ok': True, 'valid_from': new_from})
 
 
+@app.route('/api/cps/<cid>/primary_owner', methods=['POST'])
+def cp_primary_owner(cid):
+    """F.7.15 / B.2 rule 6: name the primary owner of a CP (one per CP, E20); audited."""
+    from services import relation_import as rel
+    db = get_db()
+    d = request.json or {}
+    emp = db.execute('SELECT id, emp_code FROM employees WHERE emp_code=? AND deleted_at IS NULL',
+                     ((d.get('emp_code') or '').strip(),)).fetchone()
+    if not emp:
+        raise ApiError('emp_not_found', f"Employee {d.get('emp_code')} not found")
+    with atomic_with_master(db):
+        before = rel.set_primary_owner(db, 'cp', cid, emp['id'])
+        log_audit('CP_PRIMARY_OWNER', 'cp', cid, f"Primary owner {emp['emp_code']}", conn=db,
+                  old={'primary_emp_id': before}, new={'primary_emp_id': emp['id']}, reason=d.get('reason', ''))
+    return jsonify({'ok': True, 'primary': emp['emp_code']})
+
 IMPORT_GUARD_EXEMPT = {'logout', 'change_password', 'switch_dept'}
 
 

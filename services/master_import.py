@@ -26,6 +26,7 @@ from services import assignment_service as asg
 from services import audit_service
 from services import dataset_rules as R
 from services import import_engine as engine
+from services import relation_import as REL
 from services.errors import ApiError
 from services.import_readers import ReadError, open_rows
 
@@ -81,6 +82,17 @@ SPECS = {
         ('Label', 'label', 'text', False, ()), ('Sort_Order', 'sort_order', 'int', False, ()),
         ('Active', 'active', 'bool', False, ())],
         'defaults': {'label': '', 'sort_order': '0', 'active': '1'}, 'audit': 'LOOKUP_IMPORT', 'undo': ('active', '0')},
+    # DM-2 relationship uploads (services/relation_import.py)
+    'ownership': {'table': 'assignments', 'relation': True, 'key': ('Item_Ref', 'item_ref', ('item ref', 'ref')),
+                  'cols': [('Item_Type', 'item_type', 'text', True, ('type',)),
+                           ('Emp_Code', 'emp_code', 'text', True, ('employee code',)),
+                           ('Action', 'action', 'text', False, ()), ('Valid_From', 'valid_from', 'text', False, ()),
+                           ('Primary', 'primary', 'text', False, ())],
+                  'defaults': {}, 'audit': 'OWNERSHIP_IMPORT', 'undo': 'relation'},
+    'emp_links': {'table': 'emp_links', 'relation': True, 'key': ('Emp_Code', 'emp_code', ('code',)),
+                  'cols': [('Link_Type', 'link_type', 'text', True, ('type',)), ('Code', 'code', 'text', True, ()),
+                           ('Action', 'action', 'text', False, ()), ('Primary', 'primary', 'text', False, ())],
+                  'defaults': {}, 'audit': 'EMP_LINK_IMPORT', 'undo': 'relation'},
 }
 MASTER_KINDS = tuple(SPECS)
 SENSITIVE = {'cps': ('target', 'mp_id'), 'mps': ('target',), 'employees': ('manager_id',)}
@@ -244,6 +256,12 @@ def _value(kind, col_kind, raw, ctx, file_keys):
 def classify(db, mdb, kind, rows, owners_mode='add', decisions=None, legacy=False):
     """Outcome per row: new, updated, unchanged (skipped), duplicate, rejected."""
     sp = SPECS[kind]
+    if sp.get('relation'):
+        counts_by_key = {}
+        for _, rec in rows:
+            k = REL.key_of(kind, rec)
+            counts_by_key[k] = counts_by_key.get(k, 0) + 1
+        return REL.classify(db, kind, rows, counts_by_key)
     ctx = Ctx(db, mdb, kind)
     decisions = decisions or {}
     keys = {}
@@ -498,6 +516,8 @@ def _resolve_refs(db, fields, code_to_id):
 
 def _apply(db, mdb, kind, batch_id, entries, decisions, user_name):
     sp = SPECS[kind]
+    if sp.get('relation'):
+        return REL.apply(db, kind, entries)
     tdb = mdb if sp.get('master') else db
     table = sp['table']
     keyfield = sp['key'][1]
@@ -626,6 +646,16 @@ def undo(db, mdb, user, batch_id, reason, master_path=None):
                        status=409, status_now=b['status'])
     rows = [r for r in bdb.execute('SELECT * FROM main.import_batch_rows WHERE batch_id=? AND entity LIKE ? ORDER BY id',
                                    (batch_id, 'master:%'))]
+    if sp.get('relation'):
+        if master_path:
+            core.attach(db, master_path, 'master')
+        with core.immediate(db):
+            REL.undo(db, kind, rows)
+            db.execute("UPDATE main.import_batches SET status='rolled_back', undone_by=?, undone_at=?, undo_reason=? "
+                       "WHERE id=?", (user.get('username', ''), _now(), reason, batch_id))
+            audit_service.log_audit('IMPORT_UNDO', 'import_batch', batch_id, f'Undo {kind}: {reason}',
+                                    conn=_audit_conn(db, mdb, master_path), reason=reason)
+        return engine.get_batch(db, batch_id)
     if sp['undo'] is None and any(r['outcome'] == 'new' for r in rows):
         raise ApiError('undo_not_supported', 'Sectors have no deactivation flag, so a batch that added sectors cannot '
                        'be undone; edit the sectors instead', status=409)
@@ -681,6 +711,8 @@ INSTRUCTIONS = [
     'A blank cell keeps the stored value. To clear an optional field, type #CLEAR.',
     'Values in list columns (Frequency, Type, Level, Source) must come from the Masters lists.',
     'Owner_Codes (MPs, CPs): employee codes separated by commas; added to the current owners unless you choose "Replace owners".',
+    'Ownership: Item_Type CP or MP, Action add or remove, Valid_From back-dates an ownership (only earlier, never overlapping), Primary Y/N (one per item).',
+    'Employee links: Link_Type Location, Sector or Role; Action add or remove; Primary Y/N for locations and sectors.',
     'Changes to an item that already has results (CP target or MP, deactivation, an employee\'s manager) ask for a tick and a reason.',
     'Upload in Data Manager > Master Upload, check the preview, then confirm. Import History can undo a batch.',
 ]
@@ -694,6 +726,8 @@ EXAMPLES = {
             'active', 'EMP-002'],
     'departments': ['logistics', 'Logistics', 'Y'],
     'lookups': ['frequency', 'Monthly', 'Monthly', '4', 'Y'],
+    'ownership': ['LM-VEH-2', 'CP', 'EMP-002', 'add', '2025-07-17', 'Y'],
+    'emp_links': ['EMP-002', 'Location', 'BIR', 'add', 'Y'],
 }
 
 

@@ -2359,7 +2359,7 @@ async function dsResume(bid, code){
 }
 const MS_KINDS = [['employees','Employees','masters.import'],['locations','Locations (incl. warehouses)','masters.import'],
   ['sectors','Sectors','masters.import'],['roles','Role templates','masters.import'],['mps','Managing Points','masters.import'],
-  ['cps','Checking Points','masters.import'],['departments','Departments','masters.manage'],['lookups','Lookup lists (unit, frequency, …)','masters.manage']]
+  ['cps','Checking Points','masters.import'],['ownership','CP / MP ownership','masters.import'],['emp_links','Employee links (location, sector, role)','masters.import'],['departments','Departments','masters.manage'],['lookups','Lookup lists (unit, frequency, …)','masters.manage']]
 if(!S.msState) S.msState={kind:null, owners:'add', batch:null}
 function renderMasterUpload(){
   const kinds=MS_KINDS.filter(k=>hasCap(k[2]))

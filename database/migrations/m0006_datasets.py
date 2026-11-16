@@ -5,7 +5,8 @@
   only the C.0 and kept columns; soft deactivation only.
 * ds_record_history: before-image of every update.
 * ds_cp_links: one active dataset per CP (enforces cp_already_linked).
-* import_decisions: ticks and reasons per (batch, record key, decision kind).
+* import_decisions: ticks and reasons per (batch, record key, decision kind); also in
+  master.db for departments / lookups batches.
 Additive only: no existing row is changed.
 """
 from database.migrations import run_all
@@ -46,3 +47,8 @@ STATEMENTS = [
 
 def department(conn, ctx):
     run_all(conn, STATEMENTS)
+
+
+def master(conn, ctx):
+    """Decisions on departments / lookups batches, which live in master.db."""
+    run_all(conn, [STATEMENTS[-1]])

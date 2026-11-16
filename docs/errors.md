@@ -173,3 +173,11 @@ Returned by `/api/imports/*` and `/api/datasets/*` as problem+json (see `docs/da
 - `reason_required` (400): this action records a reason in the audit log.
 - `assignment_overlap` (409): back-dating would overlap another ownership of the same employee and CP.
 - `dataset_inactive` (409): the CP is no longer fed by an active dataset.
+
+## Master upload codes (DM-1)
+
+- `undo_not_supported` (409): a batch that added sectors cannot be undone (no inactive flag for sectors).
+- `batch_undo_blocked` (409): an item was edited after the batch, or an item it added is now in use.
+- `decisions_required` (409): sensitive changes to items in use need a tick and a reason (`details.decisions`).
+- `reason_required` (400): a sensitive-change tick needs a reason.
+- `structure_changed` (422): the file has no key column for this master type.

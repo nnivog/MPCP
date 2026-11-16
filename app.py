@@ -822,48 +822,7 @@ def employees_template():
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         headers={'Content-Disposition':'attachment;filename=employee_import_template.xlsx'})
 
-# ── DM-1a: legacy import fixes (MPCP_DATA_MANAGEMENT_PLAN.md B.2, A.3 R5) ─────
-# Each import runs in one transaction with its audit row. A row that fails a
-# check is rejected and reported; the other rows commit. An unexpected error
-# writes nothing. Blank cells keep the stored value; #CLEAR clears an optional
-# field. Unknown references reject the row instead of being dropped silently.
-CLEAR_TOKEN = '#CLEAR'
-EMP_TEMPLATE_EXAMPLES = {('EMP000001', 'John Doe'), ('EMP000002', 'Jane Smith')}
-
-
-def _cell(row, i):
-    """Cell text, or None when the column is absent or the cell is blank."""
-    if i is None or i >= len(row):
-        return None
-    v = row[i]
-    if v is None:
-        return None
-    if isinstance(v, float) and v.is_integer():
-        v = int(v)
-    s = str(v).strip()
-    return s or None
-
-
-def _merge(stored, given):
-    """B.2 rule 3: a blank cell keeps the stored value; #CLEAR clears it."""
-    if given is None:
-        return stored
-    if given.upper() == CLEAR_TOKEN:
-        return ''
-    return given
-
-
-def _int_cell(v, field):
-    if v is None:
-        return None
-    if v.upper() == CLEAR_TOKEN:
-        return 0
-    try:
-        return int(float(v))
-    except ValueError:
-        raise ApiError('bad_request', f"{field} must be a number, got '{v}'")
-
-
+# ── row cap shared by the legacy perf imports (C.10 E23) ─────────────────────
 def _row_cap(n):
     from services.import_readers import limits
     cap = limits()['max_rows']
@@ -872,247 +831,27 @@ def _row_cap(n):
                        status=413, limit=cap, actual=n, env_var='MPCP_IMPORT_MAX_ROWS')
 
 
-def _in_savepoint(db, fn):
-    """Run one row's writes so a failure undoes that row only."""
-    db.execute('SAVEPOINT import_row')
+def _legacy_master_import(kind):
+    """The old one-request master upload routes, now thin wrappers over the import
+    engine (DM-1): same URL and response shape, plus batch history and undo."""
+    f = request.files.get('file')
+    if not f or not f.filename: return json_error('No file')
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in ('.xlsx', '.xlsm', '.csv'):
+        raise ApiError('file_type', f"Unsupported file type '{ext or '(none)'}'; upload .xlsx or .csv")
+    db = get_db()
+    tmp = _save_upload(f, ext)
     try:
-        out = fn()
-    except BaseException:
-        db.execute('ROLLBACK TO import_row')
-        db.execute('RELEASE import_row')
-        raise
-    db.execute('RELEASE import_row')
-    return out
-
-
-def _owner_codes(raw, code_map):
-    """Owner_Codes cell -> (emp ids, unknown codes). None when the cell is blank."""
-    if raw is None:
-        return None, []
-    codes = [x.strip() for x in raw.split(',') if x.strip()]
-    return [code_map[c] for c in codes if c in code_map], [c for c in codes if c not in code_map]
-
-
-def _sheet_rows(f):
-    """(lower-case headers, rows from the row after the header) of the active sheet."""
-    wb = openpyxl.load_workbook(f, data_only=True)
-    ws = wb.active
-    it = ws.iter_rows(values_only=True)
-    hdrs = [str(c or '').strip().lower() for c in next(it, ())]
-    rows = [(i, list(r)) for i, r in enumerate(it, 2)]
-    return hdrs, rows
-
-
-def _col(hdrs, name, aliases=()):
-    return next((hdrs.index(a) for a in [name, *aliases] if a in hdrs), None)
+        return jsonify(mimp.run_legacy(db, _master_conn(), CFG, current_user(), kind, tmp, f.filename, MASTER_DB))
+    finally:
+        _drop_upload(tmp)
 
 
 @app.route('/api/employees/import', methods=['POST'])
 def import_employees():
-    """Upsert on emp_code (DM-1a). Data starts on the row after the header; the
-    template's two example rows are skipped and reported. Blank cells keep the
-    stored value; #CLEAR clears role, email or manager. An unknown manager code
-    rejects that row."""
-    f = request.files.get('file')
-    if not f: return json_error('No file')
-    db = get_db()
-    ext = f.filename.lower().split('.')[-1]
-    raw = []
-    if ext in ('xlsx', 'xls'):
-        if not HAS_OPENPYXL: return json_error('pip install openpyxl')
-        hdrs, rows = _sheet_rows(f)
-        ci = _col(hdrs, 'emp_code', ['code']); cn = _col(hdrs, 'name', ['full name'])
-        cr = _col(hdrs, 'role', ['designation']); cl = _col(hdrs, 'level')
-        cd = _col(hdrs, 'department', ['dept']); cm = _col(hdrs, 'manager_code', ['manager code'])
-        ce = _col(hdrs, 'email', ['email address'])
-        for i, row in rows:
-            raw.append((i, {'emp_code': _cell(row, ci), 'name': _cell(row, cn), 'role': _cell(row, cr),
-                            'level': _cell(row, cl), 'dept': _cell(row, cd), 'manager_code': _cell(row, cm),
-                            'email': _cell(row, ce)}))
-    else:
-        text = f.read().decode('utf-8-sig')
-        reader = csv.DictReader(io.StringIO(text))
-        def pick(row, *names):
-            v = next((row.get(n) for n in names if (row.get(n) or '').strip()), None)
-            return v.strip() if v else None
-        for i, row in enumerate(reader, 2):
-            raw.append((i, {'emp_code': pick(row, 'Emp_Code', 'emp_code'), 'name': pick(row, 'Name', 'name'),
-                            'role': pick(row, 'Role', 'role'), 'level': pick(row, 'Level', 'level'),
-                            'dept': pick(row, 'Department', 'department'),
-                            'manager_code': pick(row, 'Manager_Code', 'manager_code'),
-                            'email': pick(row, 'Email', 'email')}))
-    _row_cap(len(raw))
-    live = {r['emp_code']: dict(r) for r in db.execute(
-        "SELECT * FROM employees WHERE deleted_at IS NULL AND emp_code IS NOT NULL")}
-    file_codes = {r['emp_code'] for _, r in raw if r['emp_code']}
-    outcomes, errors, managers = [], [], []
-
-    def reject(i, key, reason):
-        outcomes.append({'row': i, 'key': key, 'outcome': 'rejected', 'reason': reason})
-        errors.append(f'Row {i}: {reason}')
-
-    with atomic_with_master(db):
-        for i, r in raw:
-            name = r['name']
-            if not name or name.startswith('←'):
-                continue
-            code = r['emp_code']
-            if (code, name) in EMP_TEMPLATE_EXAMPLES:
-                outcomes.append({'row': i, 'key': code, 'outcome': 'skipped', 'reason': 'template example row'})
-                continue
-            mc = r['manager_code']
-            if mc and mc.upper() != CLEAR_TOKEN and mc not in live and mc not in file_codes:
-                reject(i, code or name, f'unknown manager code {mc}; row not imported')
-                continue
-            try:
-                level = _int_cell(r['level'], 'Level')
-            except ApiError as e:
-                reject(i, code or name, e.detail)
-                continue
-            code = code or next_emp_code(db)
-            if code in live:
-                old = live[code]
-                new = {'name': name, 'role': _merge(old['role'] or '', r['role']),
-                       'level': old['level'] if level is None else level,
-                       'dept': _merge(old['dept'] or '', r['dept']), 'email': _merge(old['email'] or '', r['email'])}
-                changed = any(str(new[k]) != str(old[k] if old[k] is not None else '') for k in new)
-                if changed:
-                    db.execute("UPDATE employees SET name=?,role=?,level=?,dept=?,email=? WHERE id=?",
-                               (new['name'], new['role'], new['level'], new['dept'], new['email'], old['id']))
-                    old.update(new)
-                outcomes.append({'row': i, 'key': code, 'outcome': 'updated' if changed else 'skipped',
-                                 'reason': '' if changed else 'unchanged'})
-            else:
-                eid = uid()
-                rec = {'id': eid, 'emp_code': code, 'name': name, 'role': _merge('', r['role']),
-                       'level': 3 if level is None else level, 'dept': _merge('Ops', r['dept']),
-                       'email': _merge('', r['email']), 'manager_id': None}
-                db.execute("INSERT INTO employees(id,emp_code,name,role,level,dept,manager_id,email,photo) "
-                           "VALUES(?,?,?,?,?,?,?,?,?)",
-                           (eid, code, rec['name'], rec['role'], rec['level'], rec['dept'], None, rec['email'], ''))
-                live[code] = rec
-                outcomes.append({'row': i, 'key': code, 'outcome': 'added', 'reason': ''})
-            managers.append((len(outcomes) - 1, code, mc))
-        for idx, code, mc in managers:
-            if mc is None:
-                continue
-            target = None if mc.upper() == CLEAR_TOKEN else live[mc]['id']
-            emp = live[code]
-            if emp.get('manager_id') != target:
-                db.execute("UPDATE employees SET manager_id=? WHERE id=?", (target, emp['id']))
-                emp['manager_id'] = target
-                if outcomes[idx]['outcome'] == 'skipped':
-                    outcomes[idx].update(outcome='updated', reason='')
-        n = {k: sum(1 for o in outcomes if o['outcome'] == k) for k in ('added', 'updated', 'skipped', 'rejected')}
-        log_audit('EMP_IMPORT', 'employee', 'batch', f"{n['added']} added, {n['updated']} updated, "
-                  f"{n['skipped']} skipped, {n['rejected']} rejected", conn=db, dept_code=g.dept_code)
-    return jsonify({'imported': n['added'] + n['updated'], 'added': n['added'], 'updated': n['updated'],
-                    'skipped': n['skipped'], 'rejected': n['rejected'], 'errors': errors[:10], 'rows': outcomes})
-
-
-def _import_items(kind, rows, hdrs):
-    """MP/CP Excel import body (DM-1a). Returns the response dict."""
-    db = get_db()
-    user = (current_user() or {}).get('username', '')
-    code_map = {r['emp_code']: r['id'] for r in db.execute(
-        "SELECT id, emp_code FROM employees WHERE emp_code IS NOT NULL AND deleted_at IS NULL")}
-    if kind == 'mp':
-        cols = {'ref': _col(hdrs, 'ref', ['mp ref', 'mp_ref']), 'title': _col(hdrs, 'title', ['managing point']),
-                'target': _col(hdrs, 'target', ['sla']), 'freq': _col(hdrs, 'frequency', ['freq']),
-                'kpi_total': _col(hdrs, 'kpi_total', ['total']), 'kpi_c': _col(hdrs, 'kpi_c', ['compliant', 'c']),
-                'kpi_nc': _col(hdrs, 'kpi_nc', ['non_compliant', 'nc']),
-                'owners': _col(hdrs, 'owner_codes', ['owners', 'employee codes'])}
-        text_fields, int_fields, defaults = ('title', 'target', 'freq'), ('kpi_total', 'kpi_c', 'kpi_nc'), \
-            {'title': '', 'target': '', 'freq': 'Monthly', 'kpi_total': 0, 'kpi_c': 0, 'kpi_nc': 0}
-    else:
-        cols = {'ref': _col(hdrs, 'ref', ['cp ref']), 'title': _col(hdrs, 'title', ['checking point']),
-                'target': _col(hdrs, 'target', ['sla']), 'freq': _col(hdrs, 'frequency', ['freq']),
-                'source': _col(hdrs, 'source', ['report source']), 'mp_ref': _col(hdrs, 'mp_ref', ['mp ref']),
-                'owners': _col(hdrs, 'owner_codes', ['owners'])}
-        text_fields, int_fields, defaults = ('title', 'target', 'freq', 'source'), (), \
-            {'title': '', 'target': '', 'freq': 'Daily', 'source': '', 'mp_id': ''}
-        mp_map = {r['ref']: r['id'] for r in db.execute("SELECT id, ref FROM mps WHERE deleted_at IS NULL")}
-    table = f'{kind}s'
-    outcomes, errors = [], []
-
-    def reject(i, key, reason):
-        outcomes.append({'row': i, 'key': key, 'outcome': 'rejected', 'reason': reason})
-        errors.append(f'Row {i}: {reason}')
-
-    with atomic_with_master(db):
-        for i, row in rows:
-            ref = _cell(row, cols['ref'])
-            if not ref:
-                continue
-            given = {k: _cell(row, cols[k]) for k in text_fields}
-            try:
-                nums = {k: _int_cell(_cell(row, cols[k]), k) for k in int_fields}
-            except ApiError as e:
-                reject(i, ref, e.detail)
-                continue
-            owner_ids, unknown = _owner_codes(_cell(row, cols['owners']), code_map)
-            if unknown:
-                reject(i, ref, f"unknown owner code(s) {', '.join(unknown)}; row not imported")
-                continue
-            mp_id = None
-            if kind == 'cp':
-                mp_ref = _cell(row, cols['mp_ref'])
-                if mp_ref and mp_ref.upper() != CLEAR_TOKEN:
-                    if mp_ref not in mp_map:
-                        reject(i, ref, f'unknown MP_Ref {mp_ref}; row not imported (the CP keeps its MP)')
-                        continue
-                    mp_id = mp_map[mp_ref]
-                elif mp_ref:
-                    mp_id = ''
-
-            def write():
-                ex = db.execute(f"SELECT * FROM {table} WHERE ref=? AND deleted_at IS NULL", (ref,)).fetchone()
-                if ex:
-                    old = dict(ex)
-                    new = {k: _merge(old[k] or '', given[k]) for k in text_fields}
-                    new.update({k: old[k] if nums[k] is None else nums[k] for k in int_fields})
-                    if kind == 'cp':
-                        new['mp_id'] = old['mp_id'] if mp_id is None else mp_id
-                    changed = any(str(new[k]) != str(old[k] if old[k] is not None else '') for k in new)
-                    item_id = old['id']
-                    if changed:
-                        sets = ','.join(f'{k}=?' for k in new)
-                        db.execute(f"UPDATE {table} SET {sets} WHERE id=?", (*new.values(), item_id))
-                else:
-                    old = None
-                    new = {k: (_merge(defaults[k], given[k]) or defaults[k]) for k in text_fields}
-                    new.update({k: nums[k] or 0 for k in int_fields})
-                    if kind == 'cp':
-                        new['mp_id'] = mp_id or ''
-                    item_id = uid()
-                    names = ','.join(['id', 'ref', *new])
-                    db.execute(f"INSERT INTO {table}({names}) VALUES({','.join('?' * (len(new) + 2))})",
-                               (item_id, ref, *new.values()))
-                    changed = True
-                if owner_ids is not None:
-                    current = {r[0] for r in db.execute(f"SELECT emp_id FROM {kind}_owners WHERE {kind}_id=?",
-                                                        (item_id,))}
-                    if current != set(owner_ids):
-                        _save_owners(db, kind, item_id, owner_ids)
-                        changed = True
-                if changed:
-                    asg.snapshot(db, kind, item_id, user, 'excel import', before=old)
-                return 'added' if old is None else ('updated' if changed else 'skipped')
-
-            try:
-                outcome = _in_savepoint(db, write)
-            except (sqlite3.Error, ValueError) as e:
-                reject(i, ref, str(e))
-                continue
-            outcomes.append({'row': i, 'key': ref, 'outcome': outcome,
-                             'reason': 'unchanged' if outcome == 'skipped' else ''})
-        n = {k: sum(1 for o in outcomes if o['outcome'] == k) for k in ('added', 'updated', 'skipped', 'rejected')}
-        log_audit(f'{kind.upper()}_IMPORT', kind, 'batch', f"{n['added']} added, {n['updated']} updated, "
-                  f"{n['skipped']} unchanged, {n['rejected']} rejected", conn=db, dept_code=g.dept_code)
-    return {'imported': n['added'] + n['updated'] + n['skipped'], 'added': n['added'], 'updated': n['updated'],
-            'unchanged': n['skipped'], 'skipped': n['skipped'], 'rejected': n['rejected'], 'errors': errors,
-            'rows': outcomes}
-
+    """Upsert employees on emp_code (B.2): blank cells keep stored values, #CLEAR clears,
+    unknown manager codes reject the row, the template's example rows are skipped."""
+    return _legacy_master_import('employees')
 
 # ── MPs ────────────────────────────────────────────────────────────────────
 def enrich_mp(m, db):
@@ -1182,14 +921,8 @@ def mp_api(mid):
 
 @app.route('/api/mps/import_excel', methods=['POST'])
 def import_mps_excel():
-    """Upsert MPs on ref in one transaction (DM-1a): blank cells keep stored values,
-    unknown or deleted owner codes reject the row, the batch is audited."""
-    if not HAS_OPENPYXL: return json_error('pip install openpyxl')
-    f = request.files.get('file')
-    if not f: return json_error('No file')
-    hdrs, rows = _sheet_rows(f)
-    _row_cap(len(rows))
-    return jsonify(_import_items('mp', rows, hdrs))
+    """Upsert MPs on ref (B.2) through the import engine; Owner_Codes replace owners as before."""
+    return _legacy_master_import('mps')
 
 @app.route('/api/mps/template_excel')
 def mp_excel_template():
@@ -1264,15 +997,9 @@ def item_versions(kind, item_id):
 
 @app.route('/api/cps/import_excel', methods=['POST'])
 def import_cps_excel():
-    """Upsert CPs on ref in one transaction (DM-1a): an unknown MP_Ref rejects the row
-    and never detaches the CP from its MP; blank cells keep stored values; unknown or
-    deleted owner codes reject the row; the batch is audited."""
-    if not HAS_OPENPYXL: return json_error('pip install openpyxl')
-    f = request.files.get('file')
-    if not f: return json_error('No file')
-    hdrs, rows = _sheet_rows(f)
-    _row_cap(len(rows))
-    return jsonify(_import_items('cp', rows, hdrs))
+    """Upsert CPs on ref (B.2) through the import engine: an unknown MP_Ref rejects the row
+    and never detaches the CP; Owner_Codes replace owners as before."""
+    return _legacy_master_import('cps')
 
 @app.route('/api/cps/template_excel')
 def cp_excel_template():
@@ -5378,6 +5105,56 @@ def employee_transfer(eid):
 from services import import_engine as engine, dataset_service as dsvc  # noqa: E402
 
 UPLOAD_TYPES = ('.xlsx', '.xlsm', '.csv')
+from services import master_import as mimp  # noqa: E402
+
+
+def _master_conn():
+    return _track(dbcore.connect(MASTER_DB))
+
+
+def _save_upload(f, ext):
+    tmp_dir = os.path.join(CFG.DATA_DIR, 'imports', '_upload')
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp = os.path.join(tmp_dir, uuid.uuid4().hex + ext)
+    f.save(tmp)
+    return tmp
+
+
+def _drop_upload(tmp):
+    try:
+        os.remove(tmp)  # OD-DM12: only the mapped columns are kept, never the original file
+    except OSError:
+        pass
+
+
+def _kind_cap(kind):
+    """C.10 E25: who may read, preview and commit a batch of this kind."""
+    if kind.startswith('dataset/'):
+        return 'perf.import'
+    return mimp.capability_for(kind)
+
+
+def _require_cap(cap):
+    u = current_user()
+    if not perm.has(cap, u):
+        who = perm.GRANTED_BY.get(cap, 'master_admin')
+        raise ApiError('forbidden_capability', f'Requires {cap} ({who})', status=403, capability=cap, granted_by=who)
+
+
+def _batch_db(bid):
+    """The connection that holds this batch: the department DB, or master.db for
+    departments / lookups batches (masters.manage)."""
+    db = get_db()
+    r = db.execute('SELECT kind FROM import_batches WHERE id=?', (bid,)).fetchone()
+    if r:
+        _require_cap(_kind_cap(r['kind']))
+        return db, r['kind']
+    if perm.has('masters.manage', current_user()):
+        m = _master_conn()
+        r = m.execute('SELECT kind FROM import_batches WHERE id=?', (bid,)).fetchone()
+        if r:
+            return m, r['kind']
+    raise ApiError('not_found', f'Import batch {bid} not found', status=404)
 
 
 def _uname():
@@ -5477,8 +5254,23 @@ def dataset_records_deactivate(did):
 @app.route('/api/imports/preview', methods=['POST'])
 def imports_preview():
     kind = (request.form.get('kind') or '').strip()
+    if mimp.is_master_kind(kind):
+        _require_cap(mimp.capability_for(kind))
+        f = request.files.get('file')
+        if not f or not f.filename:
+            raise ApiError('bad_request', 'Choose a file to upload')
+        ext = os.path.splitext(f.filename)[1].lower()
+        if ext not in UPLOAD_TYPES:
+            raise ApiError('file_type', f"Unsupported file type '{ext or '(none)'}'; upload .xlsx or .csv")
+        db = get_db()
+        tmp = _save_upload(f, ext)
+        try:
+            return jsonify(mimp.preview(db, _master_conn(), CFG, current_user(), kind, tmp, f.filename,
+                                        owners_mode=request.form.get('owners', 'add')))
+        finally:
+            _drop_upload(tmp)
     if not kind.startswith('dataset/'):
-        raise ApiError('bad_request', "kind must be 'dataset/<code>' (master uploads arrive with DM-1)")
+        raise ApiError('bad_request', f"kind must be 'dataset/<code>' or one of {', '.join(mimp.MASTER_KINDS)}")
     f = request.files.get('file')
     if not f or not f.filename:
         raise ApiError('bad_request', 'Choose a file to upload')
@@ -5513,7 +5305,23 @@ def imports_preview():
 def imports_list():
     db = get_db()
     engine.expire(db, CFG)
-    return jsonify(engine.list_batches(db))
+    u = current_user()
+    out = [b for b in engine.list_batches(db, '') if perm.has(_kind_cap(b['kind']), u)]
+    if perm.has('masters.manage', u):
+        m = _master_conn()
+        engine.expire(m, CFG)
+        out += engine.list_batches(m, '')
+    return jsonify(sorted(out, key=lambda b: b['created_at'] or '', reverse=True))
+
+
+@app.route('/api/imports/<kind>/template')
+def imports_template(kind):
+    if not mimp.is_master_kind(kind):
+        raise ApiError('not_found', f'No template for {kind}', status=404)
+    from flask import Response
+    return Response(mimp.template(kind, _master_conn()),
+                    mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    headers={'Content-Disposition': f'attachment; filename="{kind}_template.xlsx"'})
 
 
 @app.route('/api/imports/pending_review_count')
@@ -5523,7 +5331,7 @@ def imports_pending_review_count():
 
 @app.route('/api/imports/<bid>')
 def import_detail(bid):
-    db = get_db()
+    db, _ = _batch_db(bid)
     a = request.args
     return jsonify(engine.get_batch(db, bid, page=a.get('page', 1), per_page=a.get('per_page', 100),
                                     outcome=a.get('outcome') or None, q=a.get('q') or None))
@@ -5531,12 +5339,16 @@ def import_detail(bid):
 
 @app.route('/api/imports/<bid>/rejected.csv')
 def import_rejected_csv(bid):
-    return _csv_response(engine.rejected_csv(get_db(), bid), f'rejected_rows_{bid}.csv')
+    db, _ = _batch_db(bid)
+    return _csv_response(engine.rejected_csv(db, bid), f'rejected_rows_{bid}.csv')
 
 
 @app.route('/api/imports/<bid>/commit', methods=['POST'])
 def import_commit(bid):
-    db = get_db()
+    bdb, kind = _batch_db(bid)
+    if mimp.is_master_kind(kind):
+        return jsonify(mimp.commit(get_db(), _master_conn(), CFG, current_user(), bid, master_path=MASTER_DB))
+    db = bdb
     b = db.execute('SELECT mode, kind, coverage_from, coverage_to, status FROM import_batches WHERE id=?',
                    (bid,)).fetchone()
     backup_id = reason = None
@@ -5566,7 +5378,7 @@ def import_repreview(bid):
 
 @app.route('/api/imports/<bid>/decisions', methods=['PUT'])
 def import_decisions(bid):
-    db = get_db()
+    db, _ = _batch_db(bid)
     u = current_user()
     engine.set_decisions(db, bid, (request.json or {}).get('decisions') or [], u, perm.has('datasets.manage', u))
     return jsonify(engine.get_batch(db, bid))
@@ -5574,16 +5386,20 @@ def import_decisions(bid):
 
 @app.route('/api/imports/<bid>/submit_review', methods=['POST'])
 def import_submit_review(bid):
-    db = get_db()
+    db, _ = _batch_db(bid)
     engine.submit_review(db, bid)
     return jsonify(engine.get_batch(db, bid))
 
 
 @app.route('/api/imports/<bid>/undo', methods=['POST'])
 def import_undo(bid):
-    db = get_db()
+    bdb, kind = _batch_db(bid)
     reason = ((request.json or {}).get('reason') or '').strip()
-    return jsonify(engine.undo(db, current_user(), bid, reason, master_path=MASTER_DB))
+    if mimp.is_master_kind(kind):
+        _require_cap(mimp.capability_for(kind))
+        return jsonify(mimp.undo(get_db(), _master_conn(), current_user(), bid, reason, master_path=MASTER_DB))
+    _require_cap('datasets.manage')
+    return jsonify(engine.undo(bdb, current_user(), bid, reason, master_path=MASTER_DB))
 
 
 # ── DM-4: derived results, conflicts, held months, drill-through (MPCP_DATA_MANAGEMENT_PLAN.md C.1, C.7, F.7) ──

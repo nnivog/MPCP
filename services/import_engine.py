@@ -425,6 +425,8 @@ def set_decisions(db, batch_id, decisions, user, can_manage):
     with core.immediate(db):
         for d in decisions:
             kind = d.get('kind', 'reactivate')
+            if kind == 'sensitive' and d.get('value', True) and not (d.get('reason') or '').strip():
+                raise ApiError('reason_required', 'A sensitive change needs a reason (B.3)', record_key=d['record_key'])
             if kind in ('reactivate', 'accept_drop', 'reviewed_month') and not can_manage:
                 raise ApiError('forbidden_capability', 'Reactivating records requires datasets.manage (dept_admin)',
                                status=403, capability='datasets.manage', granted_by='dept_admin')

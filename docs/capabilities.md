@@ -6,8 +6,8 @@ panel (`tab_permissions`) only controls which tabs are visible; it never grants 
 | Stored role | System role | Capabilities |
 |---|---|---|
 | `master_admin` | master_admin | everything below, plus `fy.lock`, `fy.delete`, `departments.manage`, `masters.manage`, `audit.view`, `system.admin`, `users.manage_all`, `hard.delete`, `employees.transfer` |
-| `dept_admin` | dept_admin | `data.read`, `reports.view`, `perf.submit.own`, `perf.submit.any`, `perf.edit`, `perf.delete`, `perf.import`, `mpcp.edit`, `assign.manage`, `fy.manage`, `users.manage` (own department, never master_admins), `history.restore`, `datasets.manage` (dataset definitions, reactivations, record deactivation, undo of dataset imports) |
-| `moderator` | dept_head | `data.read`, `reports.view`, `perf.submit.own`, `perf.submit.any`, `perf.edit`, `perf.import`, `mpcp.edit`, `assign.manage` |
+| `dept_admin` | dept_admin | `data.read`, `reports.view`, `perf.submit.own`, `perf.submit.any`, `perf.edit`, `perf.delete`, `perf.import`, `mpcp.edit`, `assign.manage`, `fy.manage`, `users.manage` (own department, never master_admins), `history.restore`, `datasets.manage` (dataset definitions, reactivations, record deactivation, undo of dataset imports), `masters.import` (Master Upload and the employee/MP/CP upload routes, OD-DM8) |
+| `moderator` | dept_head | `data.read`, `reports.view`, `perf.submit.own`, `perf.submit.any`, `perf.edit`, `perf.import`, `mpcp.edit`, `assign.manage` (no master uploads since DM-1, OD-DM8) |
 | `management_viewer` | management_viewer | `data.read`, `reports.view` |
 | `user` | staff | `data.read`, `reports.view`, `perf.submit.own` (own CPs only); sees only their own results (OD6) |
 

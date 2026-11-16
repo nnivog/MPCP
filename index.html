@@ -711,6 +711,7 @@ tbody tr:hover .row-actions{opacity:1}
       <button class="sub-tab active" onclick="switchData('perf',this)">Performance Records</button>
       <button class="sub-tab" onclick="switchData('cache',this)">FY Cache Manager</button>
       <button class="sub-tab" onclick="switchData('bulk',this)">🗑 Bulk Delete</button>
+      <button class="sub-tab" id="dm-sub-masters" style="display:none" onclick="switchData('masters',this)">Master Upload</button>
       <button class="sub-tab" id="dm-sub-datasets" style="display:none" onclick="switchData('datasets',this)">Performance Datasets</button>
       <button class="sub-tab" id="dm-sub-dssetup" style="display:none" onclick="switchData('dssetup',this)">Dataset Setup</button>
       <button class="sub-tab" id="dm-sub-imports" style="display:none" onclick="switchData('imports',this)">Import History</button>
@@ -786,7 +787,7 @@ const PROVISIONAL_BANNER_TEXT = 'Scores are provisional until the scoring rules 
 function csrfToken(){ const m=document.querySelector('meta[name="csrf-token"]'); return (m&&m.content)||(S.authUser&&S.authUser.csrf)||'' }
 function newKey(){ return (window.crypto&&crypto.randomUUID)?crypto.randomUUID():(Date.now().toString(36)+Math.random().toString(36).slice(2)) }
 function hasCap(c){ return !!(S.authUser && (S.authUser.capabilities||[]).indexOf(c)!==-1) }
-const CAP_ROLE = {'datasets.manage':'dept_admin','perf.import':'dept_head','perf.edit':'dept_admin','perf.delete':'dept_admin','fy.lock':'master_admin','fy.delete':'master_admin','history.restore':'dept_admin','employees.transfer':'master_admin','mpcp.edit':'dept_head'}
+const CAP_ROLE = {'masters.import':'dept_admin','masters.manage':'master_admin','datasets.manage':'dept_admin','perf.import':'dept_head','perf.edit':'dept_admin','perf.delete':'dept_admin','fy.lock':'master_admin','fy.delete':'master_admin','history.restore':'dept_admin','employees.transfer':'master_admin','mpcp.edit':'dept_head'}
 function needs(c){ return 'Requires '+(CAP_ROLE[c]||'an administrator') }
 async function apiFetch(url, opts){
   opts = Object.assign({}, opts||{})
@@ -2079,6 +2080,7 @@ function renderData() {
   dsSubTabs()
   if(S.dataSub==='cache') renderCacheManager()
   else if(S.dataSub==='bulk') renderBulkDelete()
+  else if(S.dataSub==='masters') renderMasterUpload()
   else if(S.dataSub==='datasets') renderDatasets()
   else if(S.dataSub==='dssetup') renderDatasetSetup()
   else if(S.dataSub==='imports') renderImportHistory()
@@ -2086,6 +2088,7 @@ function renderData() {
 }
 function dsSubTabs(){
   const show=(id,on)=>{ const b=q('#'+id); if(b) b.style.display=on?'':'none' }
+  show('dm-sub-masters', hasCap('masters.import') || hasCap('masters.manage'))
   show('dm-sub-datasets', hasCap('perf.import'))
   show('dm-sub-dssetup', hasCap('datasets.manage'))
   show('dm-sub-imports', hasCap('perf.import'))
@@ -2288,7 +2291,7 @@ async function dsCommit(){
 }
 async function dsUndo(bid){
   const reason=prompt('Reason for undoing this import (recorded in the audit log):'); if(!reason) return
-  try { const b=await api.post('/api/imports/'+bid+'/undo',{reason}); toast('Batch undone','ok'); if(S.dsState.batch&&S.dsState.batch.id===bid){S.dsState.batch=b} if(S.dataSub==='imports') renderImportHistory(); else renderDatasets() } catch(e){ showErr(e) }
+  try { const b=await api.post('/api/imports/'+bid+'/undo',{reason}); toast('Batch undone','ok'); if(S.dsState.batch&&S.dsState.batch.id===bid){S.dsState.batch=b} if(S.msState&&S.msState.batch&&S.msState.batch.id===bid){S.msState.batch=b} if(S.dataSub==='imports') renderImportHistory(); else if(S.dataSub==='masters') renderMasterUpload(); else renderDatasets() } catch(e){ showErr(e) }
 }
 async function dsRenderMissing(d){
   const el=q('#ds-missing'); if(!el) return
@@ -2344,15 +2347,80 @@ async function renderImportHistory(){
   const el=q('#data-content'); el.innerHTML='<div class="spinner"></div>'
   let list=[]; try { list=await api.get('/api/imports') } catch(e){ el.innerHTML='<p>'+esc(e.message)+'</p>'; return }
   if(!list.length){ el.innerHTML='<div class="section-head"><div><h2>Import History</h2></div></div><p class="text-sm text-muted">No imports yet.</p>'; return }
-  el.innerHTML='<div class="section-head"><div><h2>Import History</h2><p>Every dataset batch, newest first.</p></div></div><table><thead><tr><th>When</th><th>Who</th><th>Dataset</th><th>File</th><th>Mode</th><th>Status</th><th>New / Updated / Rejected</th><th></th></tr></thead><tbody>'
+  el.innerHTML='<div class="section-head"><div><h2>Import History</h2><p>Every dataset batch, newest first.</p></div></div><table><thead><tr><th>When</th><th>Who</th><th>Kind</th><th>File</th><th>Mode</th><th>Status</th><th>New / Updated / Rejected</th><th></th></tr></thead><tbody>'
     +list.map(b=>'<tr><td>'+esc((b.committed_at||b.created_at||'').replace('T',' '))+'</td><td>'+esc(b.committed_by||b.created_by)+'</td><td>'+esc(b.kind.replace('dataset/',''))+'</td><td title="'+esc(b.file_sha256)+'">'+esc(b.file_name)+'</td><td>'+esc(b.mode)+'</td><td>'+esc(DS_STATUS[b.status]||b.status)+(b.error?' ('+esc(b.error)+')':'')+'</td><td>'+dsNum(b.counts.new)+' / '+dsNum(b.counts.updated)+' / '+dsNum(b.counts.rejected)+'</td><td>'
-      +((b.status==='previewed'||b.status==='awaiting_review')?'<button class="btn btn-ghost btn-sm" onclick="dsResume(\''+esc(b.id)+'\',\''+esc(b.kind.replace('dataset/',''))+'\')">Open</button>':'')
-      +(b.status==='committed'?'<button class="btn btn-ghost btn-sm" onclick="dsResume(\''+esc(b.id)+'\',\''+esc(b.kind.replace('dataset/',''))+'\')">View</button>'+(hasCap('datasets.manage')?' <button class="btn btn-ghost btn-sm" onclick="dsUndo(\''+esc(b.id)+'\')">Undo</button>':''):'')
+      +((b.status==='previewed'||b.status==='awaiting_review'||b.status==='committed')?'<button class="btn btn-ghost btn-sm" onclick="'+(b.kind.startsWith('dataset/')?'dsResume':'msResume')+'(\''+esc(b.id)+'\',\''+esc(b.kind.replace('dataset/',''))+'\')">'+(b.status==='committed'?'View':'Open')+'</button>':'')
+      +(b.status==='committed'&&(b.kind.startsWith('dataset/')?hasCap('datasets.manage'):(hasCap('masters.import')||hasCap('masters.manage')))?' <button class="btn btn-ghost btn-sm" onclick="dsUndo(\''+esc(b.id)+'\')">Undo</button>':'')
       +'</td></tr>').join('')+'</tbody></table>'
 }
 async function dsResume(bid, code){
   try { S.dsState.batch=await api.get('/api/imports/'+bid); S.dsState.sel=code; S.dsState.mode=S.dsState.batch.mode; S.dsState.outcome=''; S.dsState.page=1
     const btn=q('#dm-sub-datasets'); switchData('datasets',btn) } catch(e){ showErr(e) }
+}
+const MS_KINDS = [['employees','Employees','masters.import'],['locations','Locations (incl. warehouses)','masters.import'],
+  ['sectors','Sectors','masters.import'],['roles','Role templates','masters.import'],['mps','Managing Points','masters.import'],
+  ['cps','Checking Points','masters.import'],['departments','Departments','masters.manage'],['lookups','Lookup lists (unit, frequency, …)','masters.manage']]
+if(!S.msState) S.msState={kind:null, owners:'add', batch:null}
+function renderMasterUpload(){
+  const kinds=MS_KINDS.filter(k=>hasCap(k[2]))
+  const st=S.msState; if(!st.kind || !kinds.find(k=>k[0]===st.kind)) st.kind=kinds[0]?kinds[0][0]:null
+  if(!st.kind){ q('#data-content').innerHTML='<p class="text-sm text-muted">You have no master types to upload.</p>'; return }
+  q('#data-content').innerHTML=`
+  <div class="section-head"><div><h2>Master Upload</h2><p>Upload a filled template, check the preview, then confirm. Blank cells keep the stored value; #CLEAR clears a field. Nothing is deleted.</p></div></div>
+  <div class="card" style="padding:14px;margin-bottom:12px"><div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
+    <label class="text-xs">Master type<br><select onchange="S.msState.kind=this.value;S.msState.batch=null;renderMasterUpload()">${kinds.map(k=>`<option value="${k[0]}" ${k[0]===st.kind?'selected':''}>${esc(k[1])}</option>`).join('')}</select></label>
+    ${(st.kind==='mps'||st.kind==='cps')?`<label class="text-xs">Owner_Codes column<br><select onchange="S.msState.owners=this.value"><option value="add" ${st.owners==='add'?'selected':''}>Add to current owners</option><option value="replace" ${st.owners==='replace'?'selected':''}>Replace owners</option></select></label>`:''}
+    <a class="btn btn-ghost btn-sm" href="/api/imports/${st.kind}/template">Download template</a>
+    <label class="text-xs">File (.xlsx or .csv)<br><input type="file" id="ms-file" accept=".xlsx,.xlsm,.csv"></label>
+    <button class="btn btn-primary" onclick="msPreview()">Preview</button>
+  </div></div><div id="ms-preview" aria-live="polite"></div>`
+  if(st.batch) msRenderBatch(st.batch)
+}
+async function msPreview(){
+  const f=q('#ms-file')?.files?.[0]; if(!f){ toast('Choose a file first','err'); return }
+  const fd=new FormData(); fd.append('kind',S.msState.kind); fd.append('owners',S.msState.owners); fd.append('file',f)
+  const box=q('#ms-preview'); box.innerHTML='<p class="text-sm text-muted">Reading '+esc(f.name)+'…</p>'
+  const r=await apiFetch('/api/imports/preview',{method:'POST',body:fd}); const j=await r.json()
+  if(!r.ok){ box.innerHTML=dsErrorBox(j); return }
+  S.msState.batch=j; msRenderBatch(j)
+}
+function msChanges(r){
+  let info={}; try{ info=JSON.parse(r.before_json||'{}') }catch(e){}
+  const ch=Object.entries(info.changes||{}).map(([f,v])=>esc(f)+': '+esc(v[0]==null?'':String(v[0]))+' &rarr; '+esc(String(v[1]).replace(/^@/,''))).join('<br>')
+  const ow=info.owner_change?'<br>owners: '+esc(info.owner_change[0].join(', ')||'none')+' &rarr; '+esc(info.owner_change[1].join(', ')||'none'):''
+  return {html:ch+ow, sensitive:info.sensitive||[]}
+}
+function msRenderBatch(b){
+  const box=q('#ms-preview'); if(!box) return
+  const c=b.counts||{}, open=b.status==='previewed'||b.status==='awaiting_review'
+  const rows=b.rows||[]
+  let html='<div class="card" style="padding:14px"><h3 style="margin:0 0 6px">'+(open?'Preview':esc(DS_STATUS[b.status]||b.status))+' - '+esc(b.kind)+'</h3>'
+  html+='<p class="text-xs text-muted">'+esc(b.file_name||'')+' · batch '+esc(b.id)+'</p>'
+  html+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0">'+['new','updated','unchanged','skipped','duplicate','rejected'].map(k=>'<span class="btn btn-sm btn-ghost">'+DS_OUTCOMES[k][0]+' '+dsNum(c[k])+'</span>').join('')+'</div>'
+  const sens=rows.filter(r=>msChanges(r).sensitive.length)
+  if(open && sens.length){
+    html+='<div class="info-box"><p><strong>Needs your decision:</strong> changes to items that already have results. Tick each one and give a reason (kept in the version history).</p>'
+    sens.forEach(r=>{ const k=r.record_key, done=(b.sensitive||{})[k]
+      html+='<div class="text-sm" style="margin:4px 0"><label><input type="checkbox" id="ms-s-'+esc(k)+'" aria-label="Confirm change to '+esc(k)+'"> '+esc(k)+' ('+esc(msChanges(r).sensitive.join(', '))+')</label> <input id="ms-r-'+esc(k)+'" placeholder="Reason" aria-label="Reason for '+esc(k)+'" style="width:260px"> <button class="btn btn-ghost btn-sm" onclick="msDecide(\''+esc(k)+'\')">Save</button></div>' })
+    html+='</div>'
+  }
+  html+=rows.length?'<div style="max-height:360px;overflow:auto"><table><thead><tr><th>Row</th><th>Key</th><th>Outcome</th><th>Changes / reason</th></tr></thead><tbody>'
+    +rows.map(r=>'<tr><td>'+(r.row_no==null?'':esc(String(r.row_no)))+'</td><td>'+esc(r.record_key)+'</td><td>'+dsOutcome(r.outcome)+'</td><td>'+(r.outcome==='updated'?msChanges(r).html:esc(r.reason||''))+'</td></tr>').join('')
+    +'</tbody></table></div>':'<p class="text-xs text-muted">Unchanged rows are counted, not listed.</p>'
+  if(open) html+='<div style="margin-top:12px;display:flex;gap:8px"><button class="btn btn-primary" onclick="msCommit()">Confirm import</button><button class="btn btn-ghost" onclick="S.msState.batch=null;renderMasterUpload()">Cancel</button></div>'
+  else if(b.status==='committed') html+='<div class="info-box" style="margin-top:10px;border-color:'+((c.rejected||c.duplicate)?'var(--amber)':'var(--green)')+'"><p><strong>Committed:</strong> '+dsNum(c.new)+' added, '+dsNum(c.updated)+' updated'+((c.rejected||c.duplicate)?', '+dsNum((c.rejected||0)+(c.duplicate||0))+' rejected':'')+'</p>'+((c.rejected||c.duplicate)?'<a class="btn btn-ghost btn-sm" href="/api/imports/'+encodeURIComponent(b.id)+'/rejected.csv">Download rejected rows (CSV)</a> ':'')+'<button class="btn btn-ghost btn-sm" onclick="dsUndo(\''+esc(b.id)+'\')">Undo this batch</button></div>'
+  html+='</div>'; box.innerHTML=html
+}
+async function msDecide(k){
+  const on=q('#ms-s-'+CSS.escape(k))?.checked, reason=(q('#ms-r-'+CSS.escape(k))?.value||'').trim()
+  try { await api.put('/api/imports/'+S.msState.batch.id+'/decisions',{decisions:[{record_key:k,kind:'sensitive',value:!!on,reason}]}); toast('Saved','ok') } catch(e){ showErr(e) }
+}
+async function msCommit(){
+  try { S.msState.batch=await api.post('/api/imports/'+S.msState.batch.id+'/commit',{}); msRenderBatch(S.msState.batch); toast('Import committed','ok'); loadAll() }
+  catch(e){ if(e.code==='preview_stale'){ toast(e.message,'err'); S.msState.batch=null; renderMasterUpload() } else showErr(e) }
+}
+async function msResume(bid, kind){
+  try { S.msState.batch=await api.get('/api/imports/'+bid); S.msState.kind=kind; switchData('masters', q('#dm-sub-masters')) } catch(e){ showErr(e) }
 }
 async function dsPendingBadge(){
   if(!hasCap('datasets.manage')) return

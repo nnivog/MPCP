@@ -28,7 +28,7 @@ ROLE_CAPS = {
                           'mpcp.edit', 'assign.manage'},
     'dept_admin': _BASE | {'perf.submit.own', 'perf.submit.any', 'perf.edit', 'perf.delete',
                            'perf.import', 'mpcp.edit', 'assign.manage', 'fy.manage',
-                           'users.manage', 'history.restore', 'datasets.manage'},
+                           'users.manage', 'history.restore', 'datasets.manage', 'masters.import'},
 }
 ROLE_CAPS['master_admin'] = set().union(*ROLE_CAPS.values()) | {
     'fy.lock', 'fy.delete', 'departments.manage', 'masters.manage', 'audit.view',
@@ -42,7 +42,7 @@ GRANTED_BY = {
     'users.manage': 'dept_admin', 'history.restore': 'dept_admin', 'hard.delete': 'master_admin',
     'departments.manage': 'master_admin', 'masters.manage': 'master_admin',
     'audit.view': 'master_admin', 'system.admin': 'master_admin',
-    'employees.transfer': 'master_admin', 'perf.submit.own': 'staff', 'datasets.manage': 'dept_admin',
+    'employees.transfer': 'master_admin', 'perf.submit.own': 'staff', 'datasets.manage': 'dept_admin', 'masters.import': 'dept_admin',
 }
 
 R, W = 'data.read', 'mpcp.edit'
@@ -69,12 +69,12 @@ POLICY = {
     'employee_photo': {'POST': 'photo.self_or_edit', 'DELETE': 'photo.self_or_edit'},
     'employee_api': {'PUT': W, 'DELETE': W}, 'employee_restore': {'POST': 'history.restore'},
     'emp_links': _rw(write='assign.manage'), 'employees_template': {'GET': R},
-    'import_employees': {'POST': W}, 'employees_bulk_delete': {'POST': W},
+    'import_employees': {'POST': 'masters.import'}, 'employees_bulk_delete': {'POST': W},
     'employee_transfer': {'POST': 'employees.transfer', 'GET': 'employees.transfer'},
     'mps_api': _rw(), 'mp_api': {'PUT': W, 'DELETE': W}, 'mp_restore': {'POST': 'history.restore'},
-    'import_mps_excel': {'POST': W}, 'mp_excel_template': {'GET': R}, 'mps_bulk_delete': {'POST': W},
+    'import_mps_excel': {'POST': 'masters.import'}, 'mp_excel_template': {'GET': R}, 'mps_bulk_delete': {'POST': W},
     'cps_api': _rw(), 'cp_api': {'PUT': W, 'DELETE': W}, 'cp_restore': {'POST': 'history.restore'},
-    'import_cps_excel': {'POST': W}, 'cp_excel_template': {'GET': R}, 'cps_bulk_delete': {'POST': W},
+    'import_cps_excel': {'POST': 'masters.import'}, 'cp_excel_template': {'GET': R}, 'cps_bulk_delete': {'POST': W},
     'item_versions': {'GET': R},
     'roles_api': _rw(), 'role_api': {'PUT': W, 'DELETE': W},
     'sectors_api': _rw(), 'sector_api': {'PUT': W, 'DELETE': W},
@@ -118,7 +118,8 @@ POLICY = {
     'import_repreview': {'POST': 'perf.import'},
     'import_decisions': {'PUT': 'perf.import'},
     'import_submit_review': {'POST': 'perf.import'},
-    'import_undo': {'POST': 'datasets.manage'},
+    'import_undo': {'POST': 'perf.import'},
+    'imports_template': {'GET': 'data.read'},
     # DM-4 derived results
     'dataset_records': {'GET': 'reports.view'}, 'dataset_records_csv': {'GET': 'reports.view'},
     'dataset_conflicts': {'GET': 'datasets.manage'},

@@ -3419,34 +3419,27 @@ def employee_trend(emp_code):
 
 @app.route('/api/analytics/by_location')
 def analytics_by_location():
+    """Results grouped by each employee's location from the Locations master
+    (primary link first). OD-DM16: the old query read p.loc, a column perf does
+    not have, and swallowed the error, so this view was always empty."""
     db = get_db()
     fy = request.args.get('fy','')
     params = []
     sql = """
-        SELECT
-            COALESCE(NULLIF(p.loc,''),
-                (SELECT l.name FROM employees e
-                 JOIN emp_locations el ON el.emp_id = e.id
-                 JOIN locations l ON l.id = el.loc_id
-                 WHERE e.emp_code = p.emp_code
-                 ORDER BY el.is_primary DESC LIMIT 1),
-                'Unassigned') grp,
-            COUNT(*) tot,
-            SUM(CASE WHEN p.status='C' THEN 1 ELSE 0 END) comp
+        SELECT COALESCE((SELECT l.name FROM emp_locations el JOIN locations l ON l.id = el.loc_id
+                         WHERE el.emp_id = p.emp_id
+                         ORDER BY el.is_primary DESC, l.code LIMIT 1), 'Unassigned') grp,
+               COUNT(*) tot,
+               SUM(CASE WHEN p.status='C' THEN 1 ELSE 0 END) comp
         FROM perf p WHERE 1=1
     """
     if fy:
         sql += " AND p.fy=?"; params.append(fy)
     sql += " GROUP BY 1 ORDER BY 1"
-    try:
-        rows = db.execute(sql, params).fetchall()
-    except Exception:
-        rows = []
     result = {}
-    for r in rows:
+    for r in db.execute(sql, params).fetchall():
         tot = r[1] or 0; comp = r[2] or 0
-        loc = r[0] or 'Unassigned'
-        result[loc] = {
+        result[r[0]] = {
             'total': tot, 'compliant': comp,
             'non_compliant': tot - comp,
             'pct': round(comp/tot*100, 1) if tot else 0
@@ -3456,30 +3449,34 @@ def analytics_by_location():
 # ── DASHBOARD LAYOUTS ──────────────────────────────────────────────────────
 @app.route('/api/analytics/by_sector')
 def analytics_by_sector():
+    """Results grouped by each employee's sector from the Sectors master (primary
+    link first). OD-DM16: the old query grouped by the free-text employees.dept."""
     db = get_db()
     fy = request.args.get('fy','')
     params = []
-    sql = ('SELECT COALESCE(NULLIF(e.dept,\'\'),\'Unassigned\') grp,'
-           ' COUNT(DISTINCT p.emp_code) emp_count,'
-           ' COUNT(*) tot,'
-           ' SUM(CASE WHEN p.status=\'C\' THEN 1 ELSE 0 END) comp'
-           ' FROM perf p'
-           ' LEFT JOIN employees e ON e.emp_code=p.emp_code'
-           ' WHERE 1=1')
+    sql = """
+        SELECT COALESCE(s.name, 'Unassigned') grp, COALESCE(s.color, '#475569') color,
+               COUNT(DISTINCT p.emp_id) emp_count, COUNT(*) tot,
+               SUM(CASE WHEN p.status='C' THEN 1 ELSE 0 END) comp
+        FROM perf p
+        LEFT JOIN sectors s ON s.id = (SELECT es.sector_id FROM emp_sectors es JOIN sectors s2 ON s2.id = es.sector_id
+                                       WHERE es.emp_id = p.emp_id
+                                       ORDER BY es.is_primary DESC, s2.sort_order, s2.code LIMIT 1)
+        WHERE 1=1
+    """
     if fy:
         sql += ' AND p.fy=?'; params.append(fy)
-    sql += ' GROUP BY 1 ORDER BY 1'
-    rows = db.execute(sql, params).fetchall()
+    sql += ' GROUP BY 1, 2 ORDER BY 1'
     result = {}
-    for r in rows:
-        tot = r[2] or 0; comp = r[3] or 0
-        grp = r[0] or 'Unassigned'
+    for r in db.execute(sql, params).fetchall():
+        tot = r[3] or 0; comp = r[4] or 0
+        grp = r[0]
         result[grp] = {
-            'name': grp, 'emp_count': r[1] or 0,
+            'name': grp, 'emp_count': r[2] or 0,
             'total': tot, 'compliant': comp,
             'nc': tot - comp,
             'pct': round(comp/tot*100,1) if tot else 0,
-            'color': '#475569'
+            'color': r[1]
         }
     return jsonify(result)
 

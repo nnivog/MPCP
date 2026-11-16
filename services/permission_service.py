@@ -28,7 +28,7 @@ ROLE_CAPS = {
                           'mpcp.edit', 'assign.manage'},
     'dept_admin': _BASE | {'perf.submit.own', 'perf.submit.any', 'perf.edit', 'perf.delete',
                            'perf.import', 'mpcp.edit', 'assign.manage', 'fy.manage',
-                           'users.manage', 'history.restore'},
+                           'users.manage', 'history.restore', 'datasets.manage'},
 }
 ROLE_CAPS['master_admin'] = set().union(*ROLE_CAPS.values()) | {
     'fy.lock', 'fy.delete', 'departments.manage', 'masters.manage', 'audit.view',
@@ -42,7 +42,7 @@ GRANTED_BY = {
     'users.manage': 'dept_admin', 'history.restore': 'dept_admin', 'hard.delete': 'master_admin',
     'departments.manage': 'master_admin', 'masters.manage': 'master_admin',
     'audit.view': 'master_admin', 'system.admin': 'master_admin',
-    'employees.transfer': 'master_admin', 'perf.submit.own': 'staff',
+    'employees.transfer': 'master_admin', 'perf.submit.own': 'staff', 'datasets.manage': 'dept_admin',
 }
 
 R, W = 'data.read', 'mpcp.edit'
@@ -102,6 +102,23 @@ POLICY = {
     'perf_record': {'PUT': 'perf.edit', 'DELETE': 'perf.delete'},
     'perf_bulk_delete': {'POST': 'perf.delete'}, 'perf_bulk_delete_fy': {'POST': 'fy.delete'},
     'import_perf': {'POST': 'perf.import'}, 'import_perf_simple': {'POST': 'perf.import'},
+    # DM-3 datasets and import engine (MPCP_DATA_MANAGEMENT_PLAN.md F, C.9)
+    'datasets_api': {'GET': 'data.read', 'POST': 'datasets.manage'},
+    'dataset_api': {'GET': 'data.read', 'PUT': 'datasets.manage'},
+    'dataset_deactivate': {'POST': 'datasets.manage'},
+    'dataset_expected_columns': {'GET': 'perf.import'},
+    'dataset_missing': {'GET': 'perf.import'},
+    'dataset_records_deactivate': {'POST': 'datasets.manage'},
+    'imports_preview': {'POST': 'perf.import'},
+    'imports_list': {'GET': 'perf.import'},
+    'imports_pending_review_count': {'GET': 'datasets.manage'},
+    'import_detail': {'GET': 'perf.import'},
+    'import_rejected_csv': {'GET': 'perf.import'},
+    'import_commit': {'POST': 'perf.import'},
+    'import_repreview': {'POST': 'perf.import'},
+    'import_decisions': {'PUT': 'perf.import'},
+    'import_submit_review': {'POST': 'perf.import'},
+    'import_undo': {'POST': 'datasets.manage'},
     'perf_simple_template': {'GET': R}, 'perf_template': {'GET': R}, 'export_perf': {'GET': RV},
     'perf_exceptions': {'GET': RV},
 

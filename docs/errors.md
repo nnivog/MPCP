@@ -147,3 +147,20 @@ Rejected-row reason codes, each printed with its fix: `missing_key`, `company_no
 `unknown_cp`, `unknown_emp`, `ambiguous_emp`, `not_owner_on_date`, `unknown_branch`, `unknown_sector`,
 `invalid_status`, `missing_date`, `date_format`, `date_out_of_range`, `fy_locked`, `duplicate_key`
 (the list and fix text live in `services/dataset_rules.py`).
+
+## Dataset import codes (DM-3)
+
+Returned by `/api/imports/*` and `/api/datasets/*` as problem+json (see `docs/datasets.md`).
+
+- `structure_changed` (422): a standard column is missing; `details.missing`, `details.found`.
+- `duplicate_key_in_file` (409): two rows share a record key; fix the file and upload again.
+- `preview_stale` (409): something changed since the preview (`details.changed`); preview again.
+- `batch_expired` (410): the 24 h preview expired; upload the file again.
+- `batch_not_committable` (409): the batch is not previewed or awaiting review (`details.status_now`).
+- `decisions_required` (409): a dataset admin must take a decision first (`details.decisions`).
+- `import_running` (409, `Retry-After: 30`): another import is committing in this department; names who and when.
+- `batch_undo_blocked` (409): a later import or edit changed the same records; undo that one first.
+- `cp_already_linked` (409): the CP is fed by another active dataset (named).
+- `key_change_not_allowed` (409): the record key of a dataset is fixed; create a new dataset code.
+- `window_required` (422): this dataset takes its coverage window from the upload form.
+- `reconciliation_failed` (500): row outcomes did not add up; nothing was written. Report the request id.

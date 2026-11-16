@@ -276,6 +276,13 @@ def auth_guard():
         return problem('forbidden_capability',
                        f'Requires {pol} ({who}); ask your {"department admin" if who != "master_admin" else "system administrator"}',
                        capability=pol, role=perm.system_role(u.get('role')), granted_by=who)
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and ep not in IMPORT_GUARD_EXEMPT:
+        busy = _import_running_for(u)
+        if busy:
+            e = engine.import_running_error(busy)
+            resp = problem(e.code, e.detail, e.status, **e.details)
+            resp.headers['Retry-After'] = '30'
+            return resp
 
 
 def _refresh_session_user(u):
@@ -5346,6 +5353,216 @@ def employee_transfer(eid):
     db.close()
     res = asg.transfer(g.dept_path, MASTER_DB, tgt_path, src, target, eid, d.get('effective_date'), current_user())
     return jsonify({'ok': True, **res})
+
+
+# ── DM-3: performance datasets and the import engine (MPCP_DATA_MANAGEMENT_PLAN.md) ──
+from services import import_engine as engine, dataset_service as dsvc  # noqa: E402
+
+UPLOAD_TYPES = ('.xlsx', '.xlsm', '.csv')
+
+
+def _uname():
+    return (current_user() or {}).get('username', '')
+
+
+def _dataset_id_for_code(db, code):
+    row = db.execute('SELECT id FROM perf_datasets WHERE code=? AND is_current=1', (code.upper(),)).fetchone()
+    if not row:
+        raise ApiError('not_found', f'Dataset {code} not found', status=404)
+    return row['id']
+
+
+def _csv_response(text, name):
+    from flask import Response
+    return Response('﻿' + text, mimetype='text/csv',
+                    headers={'Content-Disposition': f'attachment; filename="{name}"'})
+
+
+@app.route('/api/datasets', methods=['GET', 'POST'])
+def datasets_api():
+    db = get_db()
+    if request.method == 'GET':
+        return jsonify(dsvc.list_definitions(db))
+    body = request.json or {}
+    with atomic_with_master(db):
+        d = dsvc.create_definition(db, body, _uname())
+        log_audit('DATASET_CREATE', 'dataset', d['id'], f"Created dataset {d['code']}", conn=db, new=body)
+    return jsonify(d)
+
+
+@app.route('/api/datasets/<did>', methods=['GET', 'PUT'])
+def dataset_api(did):
+    db = get_db()
+    if request.method == 'GET':
+        return jsonify(dsvc.get_definition(db, did))
+    body = request.json or {}
+    old = dsvc.get_definition(db, did)
+    with atomic_with_master(db):
+        d = dsvc.update_definition(db, did, body, _uname())
+        log_audit('DATASET_UPDATE', 'dataset', did, f"Dataset {d['code']} version {d['version']}", conn=db,
+                  old=old, new=body, reason=body.get('reason', ''))
+    return jsonify(d)
+
+
+@app.route('/api/datasets/<did>/deactivate', methods=['POST'])
+def dataset_deactivate(did):
+    db = get_db()
+    reason = (request.json or {}).get('reason', '').strip()
+    if not reason:
+        raise ApiError('reason_required', 'A reason is required to deactivate a dataset')
+    with atomic_with_master(db):
+        dsvc.deactivate_definition(db, did)
+        log_audit('DATASET_DEACTIVATE', 'dataset', did, 'Dataset deactivated; its CPs are released', conn=db,
+                  reason=reason)
+    return jsonify(dsvc.get_definition(db, did))
+
+
+@app.route('/api/datasets/<did>/expected_columns.csv')
+def dataset_expected_columns(did):
+    db = get_db()
+    defn = dsvc.runtime_definition(db, did)
+    return _csv_response(engine.expected_columns_csv(defn), f"{defn['code']}_expected_columns.csv")
+
+
+@app.route('/api/datasets/<did>/missing')
+def dataset_missing(did):
+    db = get_db()
+    dsvc.get_definition(db, did)
+    page = max(1, int(request.args.get('page', 1) or 1))
+    per = max(1, min(int(request.args.get('per_page', 100) or 100), engine.PAGE_MAX))
+    total = db.execute('SELECT COUNT(*) FROM ds_records WHERE dataset_id=? AND missing_since IS NOT NULL '
+                       'AND deactivated_at IS NULL', (did,)).fetchone()[0]
+    rows = R(db.execute('SELECT record_key, event_date, period_key, status, raw_status, missing_since, last_batch '
+                        'FROM ds_records WHERE dataset_id=? AND missing_since IS NOT NULL AND deactivated_at IS NULL '
+                        'ORDER BY event_date, record_key LIMIT ? OFFSET ?', (did, per, (page - 1) * per)).fetchall())
+    return jsonify({'rows': rows, 'page': {'page': page, 'per_page': per, 'total': total}})
+
+
+@app.route('/api/datasets/<did>/records/deactivate', methods=['POST'])
+def dataset_records_deactivate(did):
+    db = get_db()
+    d = request.json or {}
+    keys = d.get('record_keys') or []
+    reason = (d.get('reason') or '').strip()
+    dsvc.get_definition(db, did)
+    running = engine.running(db)
+    if running:
+        raise engine.import_running_error(running)
+    with atomic_with_master(db):
+        n = dsvc.deactivate_records(db, did, keys, reason, _uname())
+        log_audit('DATASET_RECORDS_DEACTIVATE', 'dataset', did, f'{n} records deactivated', conn=db, reason=reason,
+                  new={'record_keys': keys[:200]})
+    return jsonify({'deactivated': n})
+
+
+@app.route('/api/imports/preview', methods=['POST'])
+def imports_preview():
+    kind = (request.form.get('kind') or '').strip()
+    if not kind.startswith('dataset/'):
+        raise ApiError('bad_request', "kind must be 'dataset/<code>' (master uploads arrive with DM-1)")
+    f = request.files.get('file')
+    if not f or not f.filename:
+        raise ApiError('bad_request', 'Choose a file to upload')
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in UPLOAD_TYPES:
+        raise ApiError('file_type', f"Unsupported file type '{ext or '(none)'}'; upload .xlsx or .csv")
+    db = get_db()
+    engine.expire(db, CFG)
+    did = _dataset_id_for_code(db, kind.split('/', 1)[1])
+    tmp_dir = os.path.join(CFG.DATA_DIR, 'imports', '_upload')
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp = os.path.join(tmp_dir, uuid.uuid4().hex + ext)
+    f.save(tmp)
+    try:
+        res = engine.preview(db, CFG, current_user(), did, tmp, f.filename,
+                             mode=request.form.get('mode', 'upsert'), sheet=request.form.get('sheet') or None,
+                             table=request.form.get('table') or None,
+                             manual_window=(request.form.get('window_from') or None,
+                                            request.form.get('window_to') or None))
+    finally:
+        try:
+            os.remove(tmp)  # OD-DM12: only the mapped columns are kept, never the original file
+        except OSError:
+            pass
+    return jsonify(res)
+
+
+@app.route('/api/imports')
+def imports_list():
+    db = get_db()
+    engine.expire(db, CFG)
+    return jsonify(engine.list_batches(db))
+
+
+@app.route('/api/imports/pending_review_count')
+def imports_pending_review_count():
+    return jsonify({'count': engine.pending_review_count(get_db())})
+
+
+@app.route('/api/imports/<bid>')
+def import_detail(bid):
+    db = get_db()
+    a = request.args
+    return jsonify(engine.get_batch(db, bid, page=a.get('page', 1), per_page=a.get('per_page', 100),
+                                    outcome=a.get('outcome') or None, q=a.get('q') or None))
+
+
+@app.route('/api/imports/<bid>/rejected.csv')
+def import_rejected_csv(bid):
+    return _csv_response(engine.rejected_csv(get_db(), bid), f'rejected_rows_{bid}.csv')
+
+
+@app.route('/api/imports/<bid>/commit', methods=['POST'])
+def import_commit(bid):
+    db = get_db()
+    return jsonify(engine.commit(db, CFG, current_user(), bid, master_path=MASTER_DB))
+
+
+@app.route('/api/imports/<bid>/repreview', methods=['POST'])
+def import_repreview(bid):
+    db = get_db()
+    return jsonify(engine.repreview(db, CFG, current_user(), bid, (request.json or {}).get('mode')))
+
+
+@app.route('/api/imports/<bid>/decisions', methods=['PUT'])
+def import_decisions(bid):
+    db = get_db()
+    u = current_user()
+    engine.set_decisions(db, bid, (request.json or {}).get('decisions') or [], u, perm.has('datasets.manage', u))
+    return jsonify(engine.get_batch(db, bid))
+
+
+@app.route('/api/imports/<bid>/submit_review', methods=['POST'])
+def import_submit_review(bid):
+    db = get_db()
+    engine.submit_review(db, bid)
+    return jsonify(engine.get_batch(db, bid))
+
+
+@app.route('/api/imports/<bid>/undo', methods=['POST'])
+def import_undo(bid):
+    db = get_db()
+    reason = ((request.json or {}).get('reason') or '').strip()
+    return jsonify(engine.undo(db, current_user(), bid, reason, master_path=MASTER_DB))
+
+
+IMPORT_GUARD_EXEMPT = {'logout', 'change_password', 'switch_dept'}
+
+
+def _import_running_for(u):
+    """C.10 E3: while a batch commits in this department (from the app or a CLI
+    process), other writes get import_running at once instead of Busy after 5 s."""
+    dept = (request.args.get('dept') or u.get('active_dept')) if is_master_admin(u) else u.get('dept_code')
+    if not dept:
+        return None
+    path = get_dept_db_path(dept)
+    if not os.path.exists(path):
+        return None
+    c = dbcore.connect(path)
+    try:
+        return engine.running(c)
+    finally:
+        c.close()
 
 
 def serve():

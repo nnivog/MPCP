@@ -711,6 +711,9 @@ tbody tr:hover .row-actions{opacity:1}
       <button class="sub-tab active" onclick="switchData('perf',this)">Performance Records</button>
       <button class="sub-tab" onclick="switchData('cache',this)">FY Cache Manager</button>
       <button class="sub-tab" onclick="switchData('bulk',this)">🗑 Bulk Delete</button>
+      <button class="sub-tab" id="dm-sub-datasets" style="display:none" onclick="switchData('datasets',this)">Performance Datasets</button>
+      <button class="sub-tab" id="dm-sub-dssetup" style="display:none" onclick="switchData('dssetup',this)">Dataset Setup</button>
+      <button class="sub-tab" id="dm-sub-imports" style="display:none" onclick="switchData('imports',this)">Import History</button>
     </div>
     <div id="data-content"><div class="spinner"></div></div>
   </div>
@@ -783,7 +786,7 @@ const PROVISIONAL_BANNER_TEXT = 'Scores are provisional until the scoring rules 
 function csrfToken(){ const m=document.querySelector('meta[name="csrf-token"]'); return (m&&m.content)||(S.authUser&&S.authUser.csrf)||'' }
 function newKey(){ return (window.crypto&&crypto.randomUUID)?crypto.randomUUID():(Date.now().toString(36)+Math.random().toString(36).slice(2)) }
 function hasCap(c){ return !!(S.authUser && (S.authUser.capabilities||[]).indexOf(c)!==-1) }
-const CAP_ROLE = {'perf.edit':'dept_admin','perf.delete':'dept_admin','fy.lock':'master_admin','fy.delete':'master_admin','history.restore':'dept_admin','employees.transfer':'master_admin','mpcp.edit':'dept_head'}
+const CAP_ROLE = {'datasets.manage':'dept_admin','perf.import':'dept_head','perf.edit':'dept_admin','perf.delete':'dept_admin','fy.lock':'master_admin','fy.delete':'master_admin','history.restore':'dept_admin','employees.transfer':'master_admin','mpcp.edit':'dept_head'}
 function needs(c){ return 'Requires '+(CAP_ROLE[c]||'an administrator') }
 async function apiFetch(url, opts){
   opts = Object.assign({}, opts||{})
@@ -2073,9 +2076,229 @@ async function removeLink(eid){
 
 // ── DATA MANAGER ─────────────────────────────────────────────────────────────
 function renderData() {
+  dsSubTabs()
   if(S.dataSub==='cache') renderCacheManager()
   else if(S.dataSub==='bulk') renderBulkDelete()
+  else if(S.dataSub==='datasets') renderDatasets()
+  else if(S.dataSub==='dssetup') renderDatasetSetup()
+  else if(S.dataSub==='imports') renderImportHistory()
   else renderPerfData()
+}
+function dsSubTabs(){
+  const show=(id,on)=>{ const b=q('#'+id); if(b) b.style.display=on?'':'none' }
+  show('dm-sub-datasets', hasCap('perf.import'))
+  show('dm-sub-dssetup', hasCap('datasets.manage'))
+  show('dm-sub-imports', hasCap('perf.import'))
+  dsPendingBadge()
+}
+
+// ── DM-3: performance datasets, dataset setup, import history (MPCP_DATA_MANAGEMENT_PLAN.md F, F.7) ──
+const DS_OUTCOMES = {
+  new:['New','Not in MPCP before; will be added'], updated:['Updated','Values changed since the last import'],
+  unchanged:['Unchanged','Same as stored; nothing written'], reactivated:['Reactivate','Was deactivated; returns only if ticked'],
+  skipped:['Skipped','Reactivation not ticked'], duplicate:['Duplicate key','Key appears more than once in this file'],
+  rejected:['Rejected','See reason'], missing:['Missing from source','In MPCP, inside the window, not in this file'],
+  deactivated:['Deactivated','Taken out of counts, not deleted'], removed:['Removed','Derived result removed, restorable by Undo'],
+  flag_cleared:['Back in source','Was missing; this file has it again']
+}
+const DS_STATUS = {previewed:'Previewed', awaiting_review:'Awaiting review', committing:'Import running', committed:'Committed',
+  failed:'Failed', expired:'Expired', rolled_back:'Undone'}
+function dsOutcome(o){ const l=DS_OUTCOMES[o]; return l?'<span title="'+esc(l[1])+'">'+esc(l[0])+'</span>':esc(o) }
+function dsKey(k){ try { return JSON.parse(k).filter(Boolean).join(' / ') } catch(e){ return k||'' } }
+function dsNum(n){ return String(n==null?0:n) }
+if(!S.dsState) S.dsState = {sel:null, mode:'upsert', batch:null, page:1, outcome:''}
+
+async function renderDatasets(){
+  const el=q('#data-content'); el.innerHTML='<div class="spinner"></div>'
+  let list=[]
+  try { list=(await api.get('/api/datasets')).filter(d=>d.active) } catch(e){ el.innerHTML='<p class="text-sm text-muted">'+esc(e.message)+'</p>'; return }
+  const st=S.dsState
+  if(!list.length){ el.innerHTML='<div class="info-box"><p>No datasets yet. A dept admin creates one in Dataset Setup.</p></div>'; return }
+  if(!st.sel || !list.find(d=>d.code===st.sel)) st.sel=list[0].code
+  const d=list.find(x=>x.code===st.sel)
+  el.innerHTML = `
+  <div class="section-head"><div><h2>Performance Datasets</h2><p>Upload a report in the standard format, preview it, then confirm.</p></div></div>
+  <div class="card" style="padding:14px;margin-bottom:12px">
+    <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
+      <label class="text-xs">Dataset<br><select id="ds-sel" onchange="S.dsState.sel=this.value;S.dsState.batch=null;renderDatasets()">${list.map(x=>`<option value="${esc(x.code)}" ${x.code===st.sel?'selected':''}>${esc(x.code)} - ${esc(x.name)}</option>`).join('')}</select></label>
+      <fieldset style="border:0;padding:0;margin:0"><legend class="text-xs">Mode</legend>
+        <label class="text-sm"><input type="radio" name="ds-mode" value="upsert" ${st.mode==='upsert'?'checked':''} onchange="dsModeChange(this.value)"> UPSERT</label>
+        <label class="text-sm" style="margin-left:8px"><input type="radio" name="ds-mode" value="insert_only" ${st.mode==='insert_only'?'checked':''} onchange="dsModeChange(this.value)"> INSERT ONLY</label></fieldset>
+      <label class="text-xs">File (.xlsx or .csv)<br><input type="file" id="ds-file" accept=".xlsx,.xlsm,.csv"></label>
+      <label class="text-xs">Table name (xlsx, optional)<br><input id="ds-table" placeholder="MPCP_STPL_GDR" style="width:160px"></label>
+      <button class="btn btn-primary" onclick="dsPreview()">Preview</button>
+      <a class="btn btn-ghost btn-sm" href="/api/datasets/${encodeURIComponent(d.id)}/expected_columns.csv">Expected columns (CSV)</a>
+    </div>
+    <p class="text-xs text-muted" style="margin-top:8px">Key ${esc(d.key)} · CPs ${esc((d.linked_cps||[]).join(', ')||'none linked')} · ${dsNum(d.records)} active records${d.last_import?' · last import '+esc(d.last_import.committed_at):''}</p>
+    ${(d.linked_cps||[]).length?'':'<p class="text-xs" style="color:var(--amber)">This dataset feeds no CP yet; records are stored but no results change.</p>'}
+  </div>
+  <div id="ds-preview" aria-live="polite"></div>
+  <div id="ds-missing" style="margin-top:14px"></div>`
+  if(st.batch) dsRenderBatch(st.batch)
+  dsRenderMissing(d)
+}
+
+async function dsModeChange(mode){
+  S.dsState.mode=mode
+  const b=S.dsState.batch
+  if(b && (b.status==='previewed'||b.status==='awaiting_review')){
+    try { S.dsState.batch=await api.post('/api/imports/'+b.id+'/repreview',{mode}); dsRenderBatch(S.dsState.batch) } catch(e){ showErr(e) }
+  }
+}
+
+async function dsPreview(){
+  const f=q('#ds-file')?.files?.[0]
+  if(!f){ toast('Choose a file first','err'); return }
+  const fd=new FormData()
+  fd.append('kind','dataset/'+S.dsState.sel); fd.append('mode',S.dsState.mode); fd.append('file',f)
+  const t=q('#ds-table')?.value?.trim(); if(t) fd.append('table',t)
+  const box=q('#ds-preview'); box.innerHTML='<p class="text-sm text-muted">Reading '+esc(f.name)+'…</p>'
+  const r=await apiFetch('/api/imports/preview',{method:'POST',body:fd})
+  const j=await r.json()
+  if(!r.ok){ box.innerHTML=dsErrorBox(j); return }
+  S.dsState.batch=j; S.dsState.page=1; S.dsState.outcome=''
+  dsRenderBatch(j)
+}
+
+function dsErrorBox(j){
+  let extra=''
+  if(j.code==='structure_changed') extra='<p class="text-xs">Missing: '+esc((j.details.missing||[]).join(', '))+'<br>Found: '+esc((j.details.found||[]).join(', '))+'</p>'
+  if(j.code==='data_model_only') extra='<p class="text-xs">See docs/powerquery/Report_STPL_GDR.m for the steps that load the report to a table.</p>'
+  return '<div class="info-box" style="border-color:var(--red)"><p><strong>'+esc(j.title||j.code)+':</strong> '+esc(j.detail||j.error||'')+'</p>'+extra+'</div>'
+}
+
+async function dsRenderBatch(b){
+  const box=q('#ds-preview'); if(!box) return
+  const c=b.counts||{}, st=S.dsState
+  const manage=hasCap('datasets.manage')
+  const open=b.status==='previewed'||b.status==='awaiting_review'
+  const blocks=b.blocks||[]
+  const skipped=(b.rows||[]).filter(r=>r.outcome==='skipped')
+  const drop=(c.review||[]).indexOf('row_drop')!==-1
+  const dropDone=!!b.accept_drop
+  const needsAdmin=open && !manage && ((c.needs_decision||0)>0 || (drop && !dropDone))
+  const window=b.coverage_from?(esc(b.coverage_from)+' .. '+esc(b.coverage_to)):'not set'
+  let html='<div class="card" style="padding:14px">'
+  html+='<h3 style="margin:0 0 6px">'+(open?'Preview - '+esc(b.mode==='insert_only'?'INSERT ONLY':'UPSERT'):esc(DS_STATUS[b.status]||b.status))+'</h3>'
+  html+='<p class="text-xs text-muted">'+esc(b.file_name||'')+' · window '+window+' · '+dsNum(c.file_rows)+' file rows · batch '+esc(b.id)+'</p>'
+  if(blocks.length) html+='<div class="info-box" style="border-color:var(--red);background:#fef2f2"><p><strong>Blocks commit:</strong></p><ul>'+blocks.map(x=>'<li>'+esc(x.detail||x.code)+'</li>').join('')+'</ul></div>'
+  if(open && (skipped.length || drop)){
+    html+='<div class="info-box"><p><strong>Needs your decision</strong></p>'
+    if(drop){ const f=(b.summary.file_findings||[]).find(x=>x.code==='row_drop')||{}
+      html+='<label class="text-sm"><input type="checkbox" '+(dropDone?'checked':'')+' '+(manage?'':'disabled')+' onchange="dsDecide([{record_key:\'*\',kind:\'accept_drop\',value:this.checked}])" aria-label="Accept the row drop"> Accept the row drop: '+esc(f.detail||'')+'</label><br>' }
+    skipped.slice(0,50).forEach(r=>{ html+='<label class="text-sm"><input type="checkbox" '+(manage?'':'disabled')+' onchange="dsDecide([{record_key:'+esc(JSON.stringify(r.record_key))+',kind:\'reactivate\',value:this.checked}])" aria-label="Reactivate '+esc(dsKey(r.record_key))+'"> Reactivate '+esc(dsKey(r.record_key))+' <span class="text-muted">('+esc(r.reason)+')</span></label><br>' })
+    if(needsAdmin) html+='<p class="text-xs">Needs admin: a dataset admin must take these decisions. <button class="btn btn-ghost btn-sm" onclick="dsSubmitReview()">Send for review</button></p>'
+    html+='</div>'
+  }
+  const chips=['new','updated','unchanged','reactivated','skipped','missing','duplicate','rejected']
+  html+='<div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">'+chips.map(k=>'<button class="btn btn-sm '+(st.outcome===k?'btn-primary':'btn-ghost')+'" aria-pressed="'+(st.outcome===k)+'" onclick="dsFilter(\''+k+'\')">'+DS_OUTCOMES[k][0]+' '+dsNum(c[k])+'</button>').join('')
+    +'<button class="btn btn-sm btn-ghost" aria-pressed="'+(!st.outcome)+'" onclick="dsFilter(\'\')">All</button></div>'
+  const rows=b.rows||[]
+  html+=rows.length?'<div style="max-height:360px;overflow:auto"><table><thead><tr><th>Row</th><th>Key</th><th>Outcome</th><th>Reason</th></tr></thead><tbody>'
+    +rows.map(r=>'<tr><td>'+(r.row_no==null?'':esc(String(r.row_no)))+'</td><td>'+esc(dsKey(r.record_key))+'</td><td>'+dsOutcome(r.outcome)+'</td><td>'+esc(r.reason||'')+'</td></tr>').join('')
+    +'</tbody></table></div>':'<p class="text-xs text-muted">'+(st.outcome?'No rows match this filter.':'Unchanged rows are counted, not listed.')+'</p>'
+  const pg=b.page||{page:1,per_page:100,total:0}
+  if(pg.total>pg.per_page) html+='<p class="text-xs">Page '+pg.page+' of '+Math.ceil(pg.total/pg.per_page)+' <button class="btn btn-ghost btn-sm" '+(pg.page<=1?'disabled':'')+' onclick="dsPage(-1)">Previous</button> <button class="btn btn-ghost btn-sm" '+(pg.page*pg.per_page>=pg.total?'disabled':'')+' onclick="dsPage(1)">Next</button></p>'
+  if(open){
+    const reason=blocks.length?'Fix the file: '+esc(blocks[0].detail||blocks[0].code):(needsAdmin?'Waiting for a dataset admin':'')
+    html+='<div style="margin-top:12px;display:flex;gap:8px;align-items:center"><button class="btn btn-primary" '+(reason?'disabled':'')+' onclick="dsCommit()">Confirm import</button><button class="btn btn-ghost" onclick="S.dsState.batch=null;renderDatasets()">Cancel</button>'+(reason?'<span class="text-xs" style="color:var(--red)">'+reason+'</span>':'')+'</div>'
+  } else if(b.status==='committed'){
+    const ok=!(c.rejected||0)
+    html+='<div class="info-box" style="margin-top:10px;border-color:'+(ok?'var(--green)':'var(--amber)')+'"><p><strong>'+(ok?'Committed':'Committed with exceptions')+':</strong> '+dsNum(c.new)+' new, '+dsNum(c.updated)+' updated, '+dsNum(c.reactivated)+' reactivated, '+dsNum(c.missing)+' flagged missing'+(c.rejected?', '+dsNum(c.rejected)+' rejected':'')+'</p>'
+      +(c.rejected?'<a class="btn btn-ghost btn-sm" href="/api/imports/'+encodeURIComponent(b.id)+'/rejected.csv">Download rejected rows (CSV)</a> ':'')
+      +(manage?'<button class="btn btn-ghost btn-sm" onclick="dsUndo(\''+esc(b.id)+'\')">Undo this batch</button>':'')+'</div>'
+  }
+  html+='</div>'
+  box.innerHTML=html
+}
+
+async function dsReload(){ const b=S.dsState.batch; if(!b) return
+  const qs=new URLSearchParams({page:S.dsState.page, outcome:S.dsState.outcome})
+  try { S.dsState.batch=await api.get('/api/imports/'+b.id+'?'+qs.toString()); dsRenderBatch(S.dsState.batch) } catch(e){ showErr(e) } }
+function dsFilter(o){ S.dsState.outcome=o; S.dsState.page=1; dsReload() }
+function dsPage(d){ S.dsState.page=Math.max(1,S.dsState.page+d); dsReload() }
+async function dsDecide(decisions){ try { await api.put('/api/imports/'+S.dsState.batch.id+'/decisions',{decisions}); await dsReload() } catch(e){ showErr(e) } }
+async function dsSubmitReview(){ try { S.dsState.batch=await api.post('/api/imports/'+S.dsState.batch.id+'/submit_review',{}); toast('Sent for review','ok'); dsRenderBatch(S.dsState.batch) } catch(e){ showErr(e) } }
+async function dsCommit(){
+  const b=S.dsState.batch
+  const box=q('#ds-preview'); if(box) box.insertAdjacentHTML('afterbegin','<p class="text-sm" id="ds-progress">Importing '+dsNum(b.counts.file_rows)+' rows… do not close this tab</p>')
+  try { S.dsState.batch=await api.post('/api/imports/'+b.id+'/commit',{}); S.dsState.outcome=''; dsRenderBatch(S.dsState.batch); toast('Import committed','ok') }
+  catch(e){
+    if(e.code==='preview_stale'){ toast(e.message,'err'); try { S.dsState.batch=await api.post('/api/imports/'+b.id+'/repreview',{}); dsRenderBatch(S.dsState.batch) } catch(e2){ showErr(e2) } }
+    else { showErr(e); q('#ds-progress')?.remove() }
+  }
+}
+async function dsUndo(bid){
+  const reason=prompt('Reason for undoing this import (recorded in the audit log):'); if(!reason) return
+  try { const b=await api.post('/api/imports/'+bid+'/undo',{reason}); toast('Batch undone','ok'); if(S.dsState.batch&&S.dsState.batch.id===bid){S.dsState.batch=b} if(S.dataSub==='imports') renderImportHistory(); else renderDatasets() } catch(e){ showErr(e) }
+}
+async function dsRenderMissing(d){
+  const el=q('#ds-missing'); if(!el) return
+  let m; try { m=await api.get('/api/datasets/'+encodeURIComponent(d.id)+'/missing') } catch(e){ return }
+  if(!m.rows.length){ el.innerHTML=''; return }
+  const manage=hasCap('datasets.manage')
+  el.innerHTML='<div class="card" style="padding:14px"><h3 style="margin:0 0 6px">Missing from source ('+dsNum(m.page.total)+')</h3><p class="text-xs text-muted">Still active and counted. A dataset admin can deactivate them with a reason.</p>'
+    +'<table><thead><tr>'+(manage?'<th></th>':'')+'<th>Key</th><th>Event date</th><th>Status</th><th>Missing since batch</th></tr></thead><tbody>'
+    +m.rows.map(r=>'<tr>'+(manage?'<td><input type="checkbox" class="ds-miss" value="'+esc(r.record_key)+'" aria-label="Select '+esc(dsKey(r.record_key))+'"></td>':'')+'<td>'+esc(dsKey(r.record_key))+'</td><td>'+esc(r.event_date)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.missing_since)+'</td></tr>').join('')
+    +'</tbody></table>'+(manage?'<button class="btn btn-ghost btn-sm" style="margin-top:8px" onclick="dsDeactivateMissing(\''+esc(d.id)+'\')">Deactivate selected</button>':'')+'</div>'
+}
+async function dsDeactivateMissing(did){
+  const keys=qq('.ds-miss').filter(x=>x.checked).map(x=>x.value)
+  if(!keys.length){ toast('Select records first','err'); return }
+  const reason=prompt('Reason for deactivating '+keys.length+' record(s):'); if(!reason) return
+  try { const r=await api.post('/api/datasets/'+encodeURIComponent(did)+'/records/deactivate',{record_keys:keys,reason}); toast(r.deactivated+' deactivated','ok'); renderDatasets() } catch(e){ showErr(e) }
+}
+
+async function renderDatasetSetup(){
+  const el=q('#data-content'); el.innerHTML='<div class="spinner"></div>'
+  let list=[]; try { list=await api.get('/api/datasets') } catch(e){ el.innerHTML='<p>'+esc(e.message)+'</p>'; return }
+  el.innerHTML='<div class="section-head"><div><h2>Dataset Setup</h2><p>One dataset per report. Every report uses the standard columns (Company, Doc_No, Doc_Line, CP_Ref, Emp_Code, Event_Date, Branch_Code, Sector_Code, Status).</p></div><button class="btn btn-primary btn-sm" onclick="dsEditForm()">New dataset</button></div>'
+    +(list.length?'<table><thead><tr><th>Code</th><th>Name</th><th>Key</th><th>CPs</th><th>Records</th><th>Version</th><th>State</th><th></th></tr></thead><tbody>'
+    +list.map(d=>'<tr><td>'+esc(d.code)+'</td><td>'+esc(d.name)+'</td><td>'+esc(d.key)+'</td><td>'+esc((d.linked_cps||[]).join(', '))+'</td><td>'+dsNum(d.records)+'</td><td>'+dsNum(d.version)+'</td><td>'+(d.active?'Active':'Deactivated')+'</td><td>'
+      +(d.active?'<button class="btn btn-ghost btn-sm" onclick="dsEditForm(\''+esc(d.id)+'\')">Edit</button> <button class="btn btn-ghost btn-sm" onclick="dsDeactivate(\''+esc(d.id)+'\')">Deactivate</button>':'')+'</td></tr>').join('')
+    +'</tbody></table>':'<p class="text-sm text-muted">No datasets yet.</p>')
+  S.dsSetupList=list
+}
+function dsEditForm(id){
+  const d=(S.dsSetupList||[]).find(x=>x.id===id)||{key:'Doc_No+Doc_Line',window:'columns',owner_check:'reject',reviewed_month_lag:1,companies:[],cps:[],keep:[]}
+  const f=(k,label,v,ro)=>'<label class="text-xs" style="display:block;margin-bottom:8px">'+label+'<br><input id="dsf-'+k+'" value="'+esc(v)+'" '+(ro?'readonly':'')+' style="width:100%"></label>'
+  const sel=(k,label,opts,v,ro)=>'<label class="text-xs" style="display:block;margin-bottom:8px">'+label+'<br><select id="dsf-'+k+'" '+(ro?'disabled':'')+'>'+opts.map(o=>'<option value="'+o[0]+'" '+(o[0]===v?'selected':'')+'>'+o[1]+'</option>').join('')+'</select></label>'
+  const body=f('code','Code',d.code||'',!!id)+f('name','Name',d.name||'')+f('companies','Allowed companies (comma separated)',(d.companies||[]).join(','))
+    +sel('key','Document key (fixed after the first version)',[['Doc_No+Doc_Line','Doc_No + Doc_Line'],['Doc_No','Doc_No']],d.key,!!id)
+    +f('cps','CPs fed by this dataset (CP refs, comma separated)',(d.linked_cps||d.cps||[]).join(','))
+    +sel('window','Coverage window from',[['columns','Window_From / Window_To columns'],['report_range','The ReportRange table'],['manual','Entered at upload']],d.window)
+    +f('keep','Extra columns to keep for drill-through (comma separated)',(d.keep||[]).join(','))
+    +sel('owner_check','Emp_Code not owner of CP_Ref on Event_Date',[['reject','Reject the row'],['warn','Accept with a warning']],d.owner_check)
+    +f('reviewed_month_lag','Reviewed-month lag (months)',String(d.reviewed_month_lag==null?1:d.reviewed_month_lag))
+    +f('source_system','Source system (note)',d.source_system||'')
+  openModal(id?'Edit dataset '+d.code:'New dataset', body, [{label:'Save', fn:async()=>{
+    const v=k=>q('#dsf-'+k).value
+    const payload={name:v('name'),companies:v('companies'),key:v('key'),cps:v('cps'),window:v('window'),keep:v('keep'),owner_check:v('owner_check'),reviewed_month_lag:v('reviewed_month_lag'),source_system:v('source_system')}
+    try { if(id) await api.put('/api/datasets/'+encodeURIComponent(id),payload); else await api.post('/api/datasets',Object.assign({code:v('code')},payload)); closeModal(); toast('Saved','ok'); renderDatasetSetup() } catch(e){ showErr(e) }
+  }}])
+}
+async function dsDeactivate(id){
+  const reason=prompt('Reason for deactivating this dataset (its CPs are released):'); if(!reason) return
+  try { await api.post('/api/datasets/'+encodeURIComponent(id)+'/deactivate',{reason}); toast('Dataset deactivated','ok'); renderDatasetSetup() } catch(e){ showErr(e) }
+}
+
+async function renderImportHistory(){
+  const el=q('#data-content'); el.innerHTML='<div class="spinner"></div>'
+  let list=[]; try { list=await api.get('/api/imports') } catch(e){ el.innerHTML='<p>'+esc(e.message)+'</p>'; return }
+  if(!list.length){ el.innerHTML='<div class="section-head"><div><h2>Import History</h2></div></div><p class="text-sm text-muted">No imports yet.</p>'; return }
+  el.innerHTML='<div class="section-head"><div><h2>Import History</h2><p>Every dataset batch, newest first.</p></div></div><table><thead><tr><th>When</th><th>Who</th><th>Dataset</th><th>File</th><th>Mode</th><th>Status</th><th>New / Updated / Rejected</th><th></th></tr></thead><tbody>'
+    +list.map(b=>'<tr><td>'+esc((b.committed_at||b.created_at||'').replace('T',' '))+'</td><td>'+esc(b.committed_by||b.created_by)+'</td><td>'+esc(b.kind.replace('dataset/',''))+'</td><td title="'+esc(b.file_sha256)+'">'+esc(b.file_name)+'</td><td>'+esc(b.mode)+'</td><td>'+esc(DS_STATUS[b.status]||b.status)+(b.error?' ('+esc(b.error)+')':'')+'</td><td>'+dsNum(b.counts.new)+' / '+dsNum(b.counts.updated)+' / '+dsNum(b.counts.rejected)+'</td><td>'
+      +((b.status==='previewed'||b.status==='awaiting_review')?'<button class="btn btn-ghost btn-sm" onclick="dsResume(\''+esc(b.id)+'\',\''+esc(b.kind.replace('dataset/',''))+'\')">Open</button>':'')
+      +(b.status==='committed'?'<button class="btn btn-ghost btn-sm" onclick="dsResume(\''+esc(b.id)+'\',\''+esc(b.kind.replace('dataset/',''))+'\')">View</button>'+(hasCap('datasets.manage')?' <button class="btn btn-ghost btn-sm" onclick="dsUndo(\''+esc(b.id)+'\')">Undo</button>':''):'')
+      +'</td></tr>').join('')+'</tbody></table>'
+}
+async function dsResume(bid, code){
+  try { S.dsState.batch=await api.get('/api/imports/'+bid); S.dsState.sel=code; S.dsState.mode=S.dsState.batch.mode; S.dsState.outcome=''; S.dsState.page=1
+    const btn=q('#dm-sub-datasets'); switchData('datasets',btn) } catch(e){ showErr(e) }
+}
+async function dsPendingBadge(){
+  if(!hasCap('datasets.manage')) return
+  try { const r=await api.get('/api/imports/pending_review_count'); const b=q('#dm-sub-imports'); if(b) b.textContent='Import History'+(r.count?' ('+r.count+' awaiting review)':'') } catch(e){}
 }
 
 // ── BULK DELETE ────────────────────────────────────────────────────────────────

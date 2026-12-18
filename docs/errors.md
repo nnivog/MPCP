@@ -163,6 +163,7 @@ Returned by `/api/imports/*` and `/api/datasets/*` as problem+json (see `docs/da
 - `cp_already_linked` (409): the CP is fed by another active dataset (named).
 - `key_change_not_allowed` (409): the record key of a dataset is fixed; create a new dataset code.
 - `window_required` (422): this dataset takes its coverage window from the upload form.
+- `repreview_not_supported` (409): only a dataset batch can be re-previewed; upload a master file again.
 - `reconciliation_failed` (500): row outcomes did not add up; nothing was written. Report the request id.
 
 ## Derived results (DM-4)

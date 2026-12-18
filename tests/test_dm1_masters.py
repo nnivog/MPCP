@@ -157,3 +157,29 @@ def test_permissions_and_template(heada):
     assert wb.sheetnames == ['Data', 'Instructions', 'Example']
     assert [c.value for c in wb['Data'][1]] == ['Ref', 'Title', 'Target', 'Frequency', 'Source', 'MP_Ref', 'Status',
                                                 'Owner_Codes']
+
+
+def test_auto_employee_codes_keep_counting_past_999(heada):
+    """The suffix is a number: EMP-999 is followed by EMP-1000, not by EMP-1000 twice."""
+    from services import master_import as mimp
+    db = dept_db('demo_a')
+    db.execute("INSERT INTO employees(id,emp_code,name) VALUES('E999','EMP-999','Nine')")
+    db.commit()
+    assert mimp.next_emp_code(db) == 'EMP-1000'
+    db.execute("INSERT INTO employees(id,emp_code,name) VALUES('E1000','EMP-1000','Thousand')")
+    db.commit()
+    assert mimp.next_emp_code(db) == 'EMP-1001'
+    p = preview(heada, 'employees', [['Emp_Code', 'Name'], [None, 'No Code One'], [None, 'No Code Two']])
+    assert p.status_code == 200, p.get_json()
+    assert commit(heada, p.get_json()['id']).status_code == 200
+    codes = [r[0] for r in dept_db('demo_a').execute(
+        "SELECT emp_code FROM employees WHERE name LIKE 'No Code%' ORDER BY name")]
+    assert len(set(codes)) == 2, codes
+
+
+def test_a_master_batch_cannot_be_re_previewed(heada):
+    """Re-preview belongs to dataset imports; a master batch is resolved, then refused."""
+    p = preview(heada, 'employees', [['Emp_Code', 'Name'], ['A-060', 'Repreview Me']])
+    assert p.status_code == 200, p.get_json()
+    r = heada.post(f"/api/imports/{p.get_json()['id']}/repreview", json={'mode': 'upsert'})
+    assert r.status_code == 409 and r.get_json()['code'] == 'repreview_not_supported'

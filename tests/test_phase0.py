@@ -77,6 +77,35 @@ def test_csrf_required_on_mutations(heada):
     assert heada.post('/api/mps', json={'ref': 'X-1', 'title': 'x'}).status_code == 200
 
 
+def test_logout_is_a_post_with_csrf(heada):
+    """A GET /logout would let any third-party page sign the user out."""
+    assert heada.c.get('/logout').status_code == 405
+    assert heada.c.post('/logout').status_code == 403                  # no CSRF token
+    assert heada.post('/logout').status_code == 302
+    assert heada.c.get('/api/auth/me').status_code == 401
+
+
+def test_server_rendered_pages_sign_out_with_their_form_token(admin):
+    """The admin panel and the change-password page post the form field, not a header."""
+    for path in ('/admin', '/change_password'):
+        html = admin.c.get(path).get_data(as_text=True)
+        assert 'action="/logout"' in html, path
+        assert re.search(r'name="csrf_token" value="[^"]+"', html), path
+    token = re.search(r'name="csrf_token" value="([^"]+)"',
+                      admin.c.get('/admin').get_data(as_text=True)).group(1)
+    assert admin.c.post('/logout', data={'csrf_token': 'wrong'}).status_code == 403
+    assert admin.c.post('/logout', data={'csrf_token': token}).status_code == 302
+    assert admin.c.get('/api/auth/me').status_code == 401
+
+
+def test_find_backup_refuses_a_path_outside_the_backup_dir(env):
+    b = backup.create_backup(A.CFG, 'manual')
+    assert backup.find_backup(A.CFG, b['id'])
+    for bad in ('../' + b['id'], '..\\' + b['id'], 'sub/' + b['id'], '.hidden'):
+        with pytest.raises(backup.BackupError):
+            backup.find_backup(A.CFG, bad)
+
+
 def test_session_cookie_flags(env):
     c = A.app.test_client()
     r = c.post('/login', data={'username': 'heada', 'password': 'DemoHeadA-2083'})

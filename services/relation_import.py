@@ -274,7 +274,7 @@ def undo(db, kind, rows):
                 db.execute(f'INSERT INTO main.{t}(emp_id, {c}) VALUES(?,?)', (after['emp_id'], after['target']))
             elif not before['present'] and after['present']:
                 db.execute(f'DELETE FROM main.{t} WHERE emp_id=? AND {c}=?', (after['emp_id'], after['target']))
-            if t != 'emp_roles' and after['present'] and before['present']:
+            if t != 'emp_roles' and before['present']:   # the row exists again: restore its primary flag
                 db.execute(f'UPDATE main.{t} SET is_primary=0 WHERE emp_id=?', (after['emp_id'],))
                 for target in before.get('primary_was') or []:
                     db.execute(f'UPDATE main.{t} SET is_primary=1 WHERE emp_id=? AND {c}=?', (after['emp_id'], target))

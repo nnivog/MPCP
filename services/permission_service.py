@@ -1,7 +1,7 @@
 """Capabilities, roles and the route policy (plan 1.6, OD6).
 
 Every Flask endpoint has exactly one policy entry:
-  PUBLIC            no login (login page, logout, static files)
+  PUBLIC            no login (login page, static files)
   LOGIN_ONLY        any signed-in user, including one flagged must_change_password
                     (read-only, or limited to the user's own data)
   {METHOD: cap}     the capability required per HTTP method
@@ -14,6 +14,9 @@ from flask import session
 
 PUBLIC = 'PUBLIC'
 LOGIN_ONLY = 'LOGIN_ONLY'
+# required_for() returns this when a route accepts a method its policy does not list:
+# auth_guard denies it, so a method added to a route cannot ship unprotected.
+METHOD_NOT_IN_POLICY = 'method.not_allowed'
 
 # Stored role value -> system role. Stored values are kept for compatibility.
 ROLE_ALIASES = {'moderator': 'dept_head', 'user': 'staff'}
@@ -57,7 +60,7 @@ def _rw(read=R, write=W, methods=('POST',)):
 
 
 POLICY = {
-    'static': PUBLIC, 'login': PUBLIC, 'logout': PUBLIC,
+    'static': PUBLIC, 'login': PUBLIC, 'logout': LOGIN_ONLY,
     'index': LOGIN_ONLY, 'change_password_page': LOGIN_ONLY, 'change_password': LOGIN_ONLY,
     'auth_me': LOGIN_ONLY, 'sample_file': LOGIN_ONLY, 'masters_api_get': LOGIN_ONLY,
     'masters_by_category': LOGIN_ONLY, 'get_tab_permissions': LOGIN_ONLY,
@@ -166,7 +169,7 @@ POLICY = {
 }
 
 # LOGIN_ONLY routes that mutate, each limited to the signed-in user's own data.
-SELF_SCOPED_MUTATIONS = {'change_password_page', 'change_password', 'release_note_seen'}
+SELF_SCOPED_MUTATIONS = {'change_password_page', 'change_password', 'release_note_seen', 'logout'}
 
 
 def system_role(stored_role):
@@ -194,7 +197,7 @@ def required_for(endpoint, method):
         method = 'GET'
     if method == 'OPTIONS':
         return LOGIN_ONLY
-    return pol.get(method, 'method.not_allowed')
+    return pol.get(method, METHOD_NOT_IN_POLICY)
 
 
 def can_manage_user(actor, target_dept, target_role):

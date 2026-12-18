@@ -225,7 +225,7 @@ def atomic_with_master(db):
 
 
 # ── AUTH, CSRF AND THE ROUTE POLICY ────────────────────────────────────────
-CSRF_EXEMPT = {'login', 'logout', 'static'}
+CSRF_EXEMPT = {'login', 'static'}
 PW_CHANGE_ALLOWED = {'change_password_page', 'change_password', 'auth_me', 'logout', 'static',
                      'errors_doc'}
 
@@ -242,8 +242,8 @@ def auth_guard():
     if ep is None:
         return  # unknown route: the 404 handler answers
     pol = perm.required_for(ep, request.method)
-    if pol is None:
-        # every route must have a policy entry (tests/test_routes.py enforces this)
+    if pol is None or pol == perm.METHOD_NOT_IN_POLICY:
+        # every route needs a policy entry for every method it accepts (tests/test_phase1.py enforces this)
         return problem('forbidden_capability', 'Route has no access policy', 403)
     if pol == perm.PUBLIC:
         return
@@ -264,7 +264,7 @@ def auth_guard():
         sent = request.headers.get('X-CSRF-Token') or request.form.get('csrf_token') or ''
         if not session.get('csrf') or not hmac.compare_digest(str(sent), str(session.get('csrf'))):
             return problem('csrf_failed', 'Security check failed: reload the page and try again')
-    if pol in (perm.LOGIN_ONLY, 'method.not_allowed'):
+    if pol == perm.LOGIN_ONLY:
         return
     if pol == 'photo.self_or_edit':
         if perm.has('mpcp.edit', u) or (u.get('employee_id') and
@@ -547,13 +547,6 @@ def active_clause(alias=''):
     return '' if show_deleted() else f' AND {alias}deleted_at IS NULL'
 
 
-def next_emp_code(db):
-    last = db.execute("SELECT emp_code FROM employees WHERE emp_code LIKE 'EMP-%' ORDER BY emp_code DESC LIMIT 1").fetchone()
-    try: num = int(last['emp_code'].split('-')[1]) + 1 if last else 1
-    except Exception: num = 1
-    return f"EMP-{num:03d}"
-
-
 def assert_unique(db, table, col, value, exclude_id=None, code='duplicate_ref'):
     """Duplicate refs / codes are rejected with 409, naming the existing row."""
     if not value:
@@ -668,7 +661,7 @@ def employees_api():
     eid = d.get('id') or uid()
     if db.execute('SELECT 1 FROM employees WHERE id=?', (eid,)).fetchone():
         raise ApiError('duplicate_key', f'Employee id {eid} already exists; use PUT to edit it')
-    code = (d.get('emp_code') or '').strip() or next_emp_code(db)
+    code = (d.get('emp_code') or '').strip() or mimp.next_emp_code(db)
     assert_unique(db, 'employees', 'emp_code', code, code='duplicate_emp_code')
     db.execute("INSERT INTO employees(id,emp_code,name,role,level,dept,manager_id,email,photo) VALUES(?,?,?,?,?,?,?,?,?)",
                (eid,code,d['name'],d.get('role',''),d.get('level',3),d.get('dept','Ops'),d.get('manager_id') or None,d.get('email',''),d.get('photo','')))
@@ -3684,7 +3677,8 @@ body{font-family:'Montserrat',sans-serif;background:#F4F4F4;min-height:100vh;dis
     </form>
   </div>
   {% if not forced %}<a href="/" class="back">&#8592; Back to the app</a>{% endif %}
-  <a href="/logout" class="back">Sign out</a>
+  <form method="POST" action="/logout"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="back" style="background:none;border:0;cursor:pointer;font:inherit">Sign out</button></form>
   <div class="foot">&copy; Govinda Upadhyay &mdash; MPCP Management V 3.1</div>
 </div>
 </body></html>"""
@@ -3877,7 +3871,7 @@ def login():
     return render_template_string(LOGIN_HTML, error=error, prefill_username='',
                                   year=datetime.datetime.now().year), status
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
     u = current_user()
     if u:
@@ -4315,7 +4309,8 @@ tbody tr:last-child td{border-bottom:none}
   <div class="topbar-actions">
     {% if current_user_role == 'master_admin' %}<span class="badge b-master_admin">Master Admin</span>{% elif current_user_role == 'dept_admin' %}<span class="badge b-dept_admin">Dept Admin &mdash; {{ current_dept_name }}</span>{% endif %}
     <a href="/" class="tbtn">&#8592; Back to App</a>
-    <a href="/logout" class="tbtn">Sign Out &#128682;</a>
+    <form method="POST" action="/logout" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="tbtn" style="font:inherit;cursor:pointer">Sign Out &#128682;</button></form>
   </div>
 </div>
 <div class="container">
@@ -4992,7 +4987,7 @@ def health():
         c = sqlite3.connect(p)
         try:
             counts = {t_: c.execute(f'SELECT COUNT(*) FROM "{t_}"').fetchone()[0] for t_ in dbcore.tables(c)}
-            mism = asg.mismatches(dbcore.connect(p)) if name != 'master.db' else {}
+            mism = asg.mismatches(c) if name != 'master.db' else {}
         finally:
             c.close()
         dbs[name] = {'migration_version': migrations.version_of(p), 'rows': counts,
@@ -5372,7 +5367,10 @@ def import_commit(bid):
 
 @app.route('/api/imports/<bid>/repreview', methods=['POST'])
 def import_repreview(bid):
-    db = get_db()
+    db, kind = _batch_db(bid)
+    if mimp.is_master_kind(kind):
+        raise ApiError('repreview_not_supported', 'Re-preview is for dataset imports only; upload the file again',
+                       status=409, kind=kind)
     return jsonify(engine.repreview(db, CFG, current_user(), bid, (request.json or {}).get('mode')))
 
 
@@ -5498,8 +5496,12 @@ def dataset_conflicts_resolve_bulk():
     db = get_db()
     d = request.json or {}
     reason = (d.get('reason') or '').strip()
-    ids = [r[0] for r in db.execute("SELECT id FROM ds_conflicts WHERE state='open' AND (? = '' OR created_batch=?)",
-                                    (d.get('batch_id', ''), d.get('batch_id', '')))]
+    batch_id = str(d.get('batch_id') or '').strip()
+    if not batch_id:
+        raise ApiError('bad_request', 'batch_id is required: a bulk decision applies to one batch',
+                       field='batch_id')
+    ids = [r[0] for r in db.execute("SELECT id FROM ds_conflicts WHERE state='open' AND created_batch=?",
+                                    (batch_id,))]
     with atomic_with_master(db):
         for cid in ids:
             _resolve(db, cid, d.get('action', ''), reason)

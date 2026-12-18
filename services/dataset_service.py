@@ -326,8 +326,14 @@ class Checker:
                     if defn['owner_check'] == 'reject':
                         reject('not_owner_on_date', f'{emp_code} on {cp_ref}')
                     else:
-                        warn('not_owner_on_date')
-                        emp_id = emp_rows[0][0] if len(emp_rows) == 1 else None
+                        # no ownership row to pick the employee: the code must still name exactly
+                        # one employee, else the row has no emp_id and ds_records.emp_id is NOT NULL
+                        cands = [e for e, gone in emp_rows if not gone] or [e for e, _ in emp_rows]
+                        if len(cands) == 1:
+                            warn('not_owner_on_date')
+                            emp_id = cands[0]
+                        else:
+                            reject('ambiguous_emp', emp_code)
                     g = self.gaps.setdefault((emp_code, cp_ref), {'emp': emp_code, 'cp': cp_ref,
                                                                   'earliest': day.isoformat(), 'rows': 0})
                     g['rows'] += 1
@@ -431,6 +437,8 @@ def classify(checked, dups, existing, mode, window, decisions, locked=()):
     seen = set()
     for c in checked:
         k = c['key']
+        if k:
+            seen.add(k)   # the key is in the file even when its row is rejected or duplicated
         if k and k in dups:
             entries.append(dict(c, outcome='duplicate', reason='key appears more than once in this file'))
             counts['duplicate'] += 1
@@ -439,7 +447,6 @@ def classify(checked, dups, existing, mode, window, decisions, locked=()):
             entries.append(dict(c, outcome='rejected', reason=', '.join(c['reasons'])))
             counts['rejected'] += 1
             continue
-        seen.add(k)
         ex = existing.get(k)
         h = row_hash(c['values'])
         c = dict(c, row_hash=h)

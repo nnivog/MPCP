@@ -98,6 +98,15 @@ MASTER_KINDS = tuple(SPECS)
 SENSITIVE = {'cps': ('target', 'mp_id'), 'mps': ('target',), 'employees': ('manager_id',)}
 
 
+def next_emp_code(db):
+    """Next free auto code. The suffix is compared as a number, so EMP-1000 follows
+    EMP-999; a text MAX would stay at EMP-999 and repeat it forever."""
+    nums = [int(c.split('-', 1)[1]) for (c,) in
+            db.execute("SELECT emp_code FROM main.employees WHERE emp_code LIKE 'EMP-%'")
+            if c.split('-', 1)[1].isdigit()]
+    return f'EMP-{max(nums) + 1 if nums else 1:03d}'
+
+
 def is_master_kind(kind):
     return kind in SPECS
 
@@ -536,14 +545,7 @@ def _apply(db, mdb, kind, batch_id, entries, decisions, user_name):
         rid = _uid()
         key_value = (e['values'].get(sp['key'][0]) or '').strip()
         if kind == 'employees' and not key_value:
-            from services.submission_service import find_employee  # noqa: F401
-            last = db.execute("SELECT emp_code FROM main.employees WHERE emp_code LIKE 'EMP-%' ORDER BY emp_code DESC "
-                              "LIMIT 1").fetchone()
-            try:
-                num = int(last[0].split('-')[1]) + 1 if last else 1
-            except (ValueError, IndexError):
-                num = 1
-            key_value = f'EMP-{num:03d}'
+            key_value = next_emp_code(db)
         mgr = vals.pop('manager_id', None)
         row = {'id': rid, keyfield: key_value, **vals}
         if sp.get('category'):

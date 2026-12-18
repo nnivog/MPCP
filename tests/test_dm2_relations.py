@@ -107,3 +107,16 @@ def test_primary_owner_action(h):
     assert open_asg()['A2'][1] == 1 and open_asg()['A3'][1] == 0
     assert h.post('/api/cps/cpA1/primary_owner', json={'emp_code': 'A-001'}).status_code == 404   # not an owner
     assert login('staffa').post('/api/cps/cpA1/primary_owner', json={'emp_code': 'A-002'}).status_code == 403
+
+
+def test_undo_of_a_removed_primary_link_restores_the_flag(h):
+    db = dept_db('demo_a')
+    db.execute("INSERT INTO locations(id,code,name,type) VALUES('L1','BIR','Birgunj','Office')")
+    db.execute("INSERT INTO emp_locations(emp_id,loc_id,is_primary) VALUES('A2','L1',1)")
+    db.commit()
+    p, c = go(h, 'emp_links', [LNK, ['A-002', 'Location', 'BIR', 'remove', '']])
+    assert p['counts']['updated'] == 1
+    assert dept_db('demo_a').execute("SELECT COUNT(*) FROM emp_locations WHERE emp_id='A2'").fetchone()[0] == 0
+    assert h.post(f"/api/imports/{p['id']}/undo", json={'reason': 'wrong row'}).status_code == 200
+    back = dept_db('demo_a').execute("SELECT loc_id, is_primary FROM emp_locations WHERE emp_id='A2'").fetchall()
+    assert [tuple(r) for r in back] == [('L1', 1)]                     # the link and its primary flag

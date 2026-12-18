@@ -112,12 +112,15 @@ def test_manual_rows_are_never_overwritten(ds):
     assert m['total'] == 7 and m['source'] == 'manual'                         # T23: untouched
     conflicts = h.get('/api/datasets/conflicts').get_json()
     assert len(conflicts) == 1 and conflicts[0]['state'] == 'open'
-    cid = conflicts[0]['id']
+    cid, cbatch = conflicts[0]['id'], conflicts[0]['created_batch']
     assert h.post(f'/api/datasets/conflicts/{cid}/resolve', json={'action': 'keep_manual', 'reason': 'audited'}).status_code == 200
     imp(h, csv_of(row('G1', status='NC'), row('G2', status='C')))
     assert perf()['total'] == 7                                                  # Keep manual holds later batches
     assert h.post(f'/api/datasets/conflicts/{cid}/release', json={'reason': 'reconsidered'}).status_code == 200
-    r = h.post('/api/datasets/conflicts/resolve_bulk', json={'action': 'replace', 'reason': 'use the report'})
+    assert h.post('/api/datasets/conflicts/resolve_bulk',
+                  json={'action': 'replace', 'reason': 'use the report'}).status_code == 400  # one batch at a time
+    r = h.post('/api/datasets/conflicts/resolve_bulk',
+               json={'batch_id': cbatch, 'action': 'replace', 'reason': 'use the report'})
     assert r.get_json()['resolved'] == 1
     m = perf()
     assert (m['total'], m['compliant'], m['source']) == (2, 1, 'dataset:T_GDR')

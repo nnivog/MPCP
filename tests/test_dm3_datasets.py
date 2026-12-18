@@ -263,3 +263,44 @@ def test_structure_change_is_refused(ds):
     r = preview(h, b'Company,Doc_No\nSTPL,G1\n')
     assert r.status_code == 422 and r.get_json()['code'] == 'structure_changed'
     assert 'Status' in r.get_json()['details']['missing']
+
+
+def test_owner_check_warn_always_resolves_one_employee(ds):
+    """An accepted row must name exactly one employee: ds_records.emp_id is NOT NULL."""
+    h, d = ds
+    a = login('admin_demo', dept='demo_a')
+    assert a.put(f"/api/datasets/{d['id']}", json=dict(d, owner_check='warn')).status_code == 200
+    db = dept_db('demo_a')
+    # ux_employees_code skips deleted rows, so a re-created employee shares the old code
+    db.execute("INSERT INTO employees(id,emp_code,name,deleted_at) VALUES('A3OLD','A-003','Old row','2026-01-01')")
+    db.commit()
+    db.close()
+    p, c = imp(h, csv_of(row('G9', cp='A-CP-2', emp='A-003')))  # A-003 owns no A-CP-2: warned, not rejected
+    assert p['counts']['new'] == 1 and p['summary']['warnings']['not_owner_on_date'] == 1
+    assert [r['emp_id'] for r in records().values()] == ['A3']  # the live row, never NULL
+    db = dept_db('demo_a')
+    db.execute("UPDATE employees SET deleted_at='2026-02-01' WHERE id='A3'")   # now no live row holds the code
+    db.commit()
+    db.close()
+    pr = preview(h, csv_of(row('G8', cp='A-CP-2', emp='A-003')))
+    assert pr.status_code == 200, pr.get_json()
+    b = pr.get_json()
+    assert b['counts'].get('new', 0) == 0
+    assert [r['reason'] for r in b['rows'] if r['outcome'] == 'rejected'] == ['ambiguous_emp']
+    assert commit(h, b['id']).status_code == 200                # commits nothing; no IntegrityError
+    assert len(records()) == 1
+
+
+def test_full_replace_keeps_a_record_whose_file_row_was_rejected(ds):
+    """A rejected row is not imported; it must not deactivate the stored record either."""
+    h, _ = ds
+    imp(h, csv_of(row('G1'), row('G2')))
+    a = login('admin_demo', dept='demo_a')
+    p = preview(a, csv_of(row('G1'), row('G2', branch='NOPE')), mode='full_replace')
+    assert p.status_code == 200, p.get_json()
+    b = p.get_json()
+    assert b['counts']['rejected'] == 1 and not b['counts'].get('deactivated')
+    c = a.post(f"/api/imports/{b['id']}/commit",
+               json={'confirm': f'T_GDR {W.replace(",", "..")}', 'reason': 'partial resend'})
+    assert c.status_code == 200, c.get_json()
+    assert [r['deactivated_at'] for r in records().values()] == [None, None]

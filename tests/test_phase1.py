@@ -2,7 +2,9 @@
 import datetime
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import threading
 import uuid
 
@@ -25,6 +27,14 @@ def test_every_route_has_a_policy():
     assert not sorted(eps - set(perm.POLICY)), sorted(eps - set(perm.POLICY))
 
 
+def test_every_accepted_method_has_a_policy():
+    """A method added to a route must be added to its policy: an unlisted method is denied."""
+    missing = [(r.endpoint, m) for r in A.app.url_map.iter_rules()
+               for m in sorted(set(r.methods) - {'HEAD', 'OPTIONS'})
+               if perm.required_for(r.endpoint, m) == perm.METHOD_NOT_IN_POLICY]
+    assert not missing, missing
+
+
 def test_login_only_routes_are_read_only_or_self_scoped():
     for r in A.app.url_map.iter_rules():
         if perm.POLICY.get(r.endpoint) == perm.LOGIN_ONLY:
@@ -37,6 +47,30 @@ def test_index_has_no_bare_fetch():
     bare = re.findall(r'(?<![\w.$])fetch\(', src)
     assert bare == []
     assert src.count('window.fetch(') == 2  # only inside apiFetch (request + one 503 retry)
+
+
+def test_inline_handler_arguments_survive_quotes_and_angle_brackets(tmp_path):
+    """jsq(): a record key or sector name with a quote must reach the handler unchanged."""
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed')
+    src = open(os.path.join(ROOT, 'index.html'), encoding='utf-8').read()
+    defs = re.findall(r'^const (?:esc|jsq) = .*$', src, re.M)
+    assert len(defs) == 2, defs
+    js = tmp_path / 'jsq.js'
+    js.write_text('\n'.join(defs) + r"""
+const key = process.argv[2]
+const attr = 'onclick="msDecide(' + jsq(key) + ')"'
+const value = attr.slice('onclick="'.length, -1)          // what the browser reads from the attribute
+  .replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+let got = null
+const msDecide = v => { got = v }
+eval(value)
+if (got !== key) { console.error(JSON.stringify({got, key})); process.exit(1) }
+""", encoding='utf-8')
+    key = 'O\'BRIEN "X" <b>&amp; \\ end'
+    r = subprocess.run([node, str(js), key], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr or r.stdout
 
 
 def test_no_replace_or_ignore_on_perf():

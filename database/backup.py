@@ -143,8 +143,10 @@ def integrity(path):
 
 
 def find_backup(cfg, backup_id):
-    p = os.path.join(cfg.BACKUP_DIR, backup_id)
-    if not os.path.isdir(p) or os.path.sep in backup_id or backup_id.startswith('.'):
+    root = os.path.realpath(cfg.BACKUP_DIR)
+    p = os.path.realpath(os.path.join(root, backup_id))
+    # the id must name a direct child of BACKUP_DIR, whichever separator it uses
+    if os.path.dirname(p) != root or backup_id.startswith('.') or not os.path.isdir(p):
         raise BackupError('backup_not_found', f'backup {backup_id} not found')
     return p
 

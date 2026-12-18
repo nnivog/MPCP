@@ -814,6 +814,11 @@ async function apiFetch(url, opts){
     return r
   } finally { if(trigger){ trigger.dataset.inflight=''; trigger.disabled=false } }
 }
+// Signing out changes state, so it is a POST with the CSRF token (a GET could be triggered by any page).
+async function doLogout(){
+  try { await apiFetch('/logout', {method:'POST'}) } catch(e){}
+  window.location = '/login'
+}
 function qeDraft(){ const o={}; ['qe-date','qe-emp','qe-cp','qe-total','qe-valb','qe-notes','qe-metric'].forEach(function(id){const el=q('#'+id); if(el) o[id]=el.value}); return o }
 function qeRestoreDraft(){ try { const d=JSON.parse(sessionStorage.getItem('qe-draft')||'null'); if(!d) return; Object.keys(d).forEach(function(id){const el=q('#'+id); if(el) el.value=d[id]}); sessionStorage.removeItem('qe-draft'); toast('Your unsaved entry was restored','ok') } catch(e){} }
 class ApiErr extends Error { constructor(j,status){ super(j.detail||j.error||('HTTP '+status)); this.code=j.code; this.details=j.details||{}; this.ref=j.instance||''; this.status=status } }
@@ -911,6 +916,8 @@ const $ = id => document.getElementById(id)
 const q = sel => document.querySelector(sel)
 const qq = sel => [...document.querySelectorAll(sel)]
 const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')
+// A string argument for an inline handler: a JS literal (quotes and backslashes escaped), then HTML-escaped.
+const jsq = s => esc(JSON.stringify(String(s==null?'':s)))
 const dc = d => {
   if(S.sectors&&S.sectors.length){const s=S.sectors.find(x=>x.name===d);if(s)return s.color}
   return DC[d]||'#475569'
@@ -1670,7 +1677,7 @@ function renderUserBadge() {
     + '<div style="font-size:9px;color:#FF6B74;text-transform:uppercase;letter-spacing:.5px;font-weight:700;font-family:var(--font-head)">'+esc((u.role||'').replace(/_/g,' '))+'</div>'
     + '</div></div>'
     + (canAdmin() ? '<a href="/admin" target="_blank" title="User Management" style="display:flex;align-items:center;justify-content:center;width:30px;height:30px;background:rgba(255,255,255,.05);border-radius:6px;color:#B8C4E0;font-size:14px;text-decoration:none;border:1px solid rgba(255,255,255,.08);flex-shrink:0;transition:all .2s" onmouseover="this.style.borderColor=\'rgba(45,158,255,.4)\';this.style.color=\'#2D9EFF\'" onmouseout="this.style.borderColor=\'rgba(255,255,255,.08)\';this.style.color=\'#B8C4E0\'">&#128101;</a>' : '')
-    + '<a href="/logout" id="logout-btn" title="Sign Out" style="display:flex;align-items:center;justify-content:center;width:30px;height:30px;background:rgba(255,45,58,.08);border-radius:6px;color:#FF6B74;font-size:14px;text-decoration:none;border:1px solid rgba(255,45,58,.2);flex-shrink:0;transition:all .2s" onmouseover="this.style.background=\'rgba(255,45,58,.2)\';this.style.borderColor=\'rgba(255,45,58,.5)\'" onmouseout="this.style.background=\'rgba(255,45,58,.08)\';this.style.borderColor=\'rgba(255,45,58,.2)\'">&#128682;</a>'
+    + '<a href="/login" id="logout-btn" onclick="doLogout();return false" title="Sign Out" style="display:flex;align-items:center;justify-content:center;width:30px;height:30px;background:rgba(255,45,58,.08);border-radius:6px;color:#FF6B74;font-size:14px;text-decoration:none;border:1px solid rgba(255,45,58,.2);flex-shrink:0;transition:all .2s" onmouseover="this.style.background=\'rgba(255,45,58,.2)\';this.style.borderColor=\'rgba(255,45,58,.5)\'" onmouseout="this.style.background=\'rgba(255,45,58,.08)\';this.style.borderColor=\'rgba(255,45,58,.2)\'">&#128682;</a>'
     + '</div>'
 
   // Populate dept switcher for master admin
@@ -2401,7 +2408,7 @@ function msRenderBatch(b){
   if(open && sens.length){
     html+='<div class="info-box"><p><strong>Needs your decision:</strong> changes to items that already have results. Tick each one and give a reason (kept in the version history).</p>'
     sens.forEach(r=>{ const k=r.record_key, done=(b.sensitive||{})[k]
-      html+='<div class="text-sm" style="margin:4px 0"><label><input type="checkbox" id="ms-s-'+esc(k)+'" aria-label="Confirm change to '+esc(k)+'"> '+esc(k)+' ('+esc(msChanges(r).sensitive.join(', '))+')</label> <input id="ms-r-'+esc(k)+'" placeholder="Reason" aria-label="Reason for '+esc(k)+'" style="width:260px"> <button class="btn btn-ghost btn-sm" onclick="msDecide(\''+esc(k)+'\')">Save</button></div>' })
+      html+='<div class="text-sm" style="margin:4px 0"><label><input type="checkbox" id="ms-s-'+esc(k)+'" aria-label="Confirm change to '+esc(k)+'"> '+esc(k)+' ('+esc(msChanges(r).sensitive.join(', '))+')</label> <input id="ms-r-'+esc(k)+'" placeholder="Reason" aria-label="Reason for '+esc(k)+'" style="width:260px"> <button class="btn btn-ghost btn-sm" onclick="msDecide('+jsq(k)+')">Save</button></div>' })
     html+='</div>'
   }
   html+=rows.length?'<div style="max-height:360px;overflow:auto"><table><thead><tr><th>Row</th><th>Key</th><th>Outcome</th><th>Changes / reason</th></tr></thead><tbody>'
@@ -4150,7 +4157,7 @@ function renderSectors() {
             <span class="dept-badge" style="background:${col};font-size:13px;padding:4px 12px">${esc(s.name)}</span>
             <div style="display:flex;gap:6px">
               <button class="btn-icon" onclick="openSectorForm('${s.id}')">✏</button>
-              <button class="btn-icon" style="color:var(--red)" onclick="delSector('${s.id}','${esc(s.name)}')">🗑</button>
+              <button class="btn-icon" style="color:var(--red)" onclick="delSector('${s.id}',${jsq(s.name)})">🗑</button>
             </div>
           </div>
           ${s.description ? `<p class="text-xs text-muted mb-10">${esc(s.description)}</p>` : ''}

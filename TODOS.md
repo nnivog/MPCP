@@ -4,18 +4,6 @@ Deferred work collected by the /autoplan review of `PHASE_0_AND_PHASE_1_IMPLEMEN
 
 ## Infrastructure
 
-### CI workflow running the tests on Windows and Linux
-
-**What:** A GitHub Actions workflow that runs `pytest` on Windows and Linux for every push to a fix branch.
-
-**Why:** The Phase 0 gate checks both operating systems by hand once; later changes could break one platform unnoticed.
-
-**Context:** Deferred in the DX review (decision 33). The test suite and the shared CLI contract come from Phase 0 steps 0.10 and 0.13. Start from the existing `.github/workflows/` folder.
-
-**Effort:** S
-**Priority:** P2
-**Depends on:** Phase 0 test harness (0.10)
-
 ### Scheduled automatic daily backup
 
 **What:** Run `tools/backup.py` on a daily schedule.

@@ -1,0 +1,14 @@
+{
+  "_note": "Sample dataset definition for the STPL Good Dispatch Register (plan C.2, C.9). The two CP refs below are placeholders: MPCP has no GDR checking points yet. Create the dispatch and receipt CPs in MPCP (Logistics), then put their real refs here and in the MPCP_CP_Map table of the workbook.",
+  "code": "STPL_GDR",
+  "name": "STPL Good Dispatch Register",
+  "source_system": "NAV 2013 R2 / Power Query Report_STPL_GDR -> MPCP_STPL_GDR, 2026-11",
+  "companies": ["STPL"],
+  "key": "Doc_No+Doc_Line",
+  "cps": ["LOG-CP-GDR-DISPATCH", "LOG-CP-GDR-RECEIPT"],
+  "window": "columns",
+  "keep": [],
+  "owner_check": "reject",
+  "date_format": null,
+  "reviewed_month_lag": 1
+}

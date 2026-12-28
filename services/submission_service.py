@@ -1,0 +1,328 @@
+"""Race-free performance writes (plan 1.8 / 1.9).
+
+Every perf write path goes through check_write() + _upsert_perf() (write_result()
+wraps them in one BEGIN IMMEDIATE; file imports wrap a whole file), so no write bypasses the
+UNIQUE(emp_id, cp_id, period_key) key. Checks run in this fixed order:
+capability -> user/employee link -> CP (exists, active, not deleted) ->
+ownership -> FY lock. The write runs inside BEGIN IMMEDIATE with
+INSERT ... ON CONFLICT DO UPDATE.
+
+mode 'add'      accumulate entries into the month (today's intended behaviour,
+                now atomic). Status overrides are rejected here.
+mode 'replace'  a correction: needs perf.edit, is audited with old and new
+                values in the same transaction. Explicit C/NC/NA overrides are
+                accepted only here, stored as given.
+mode 'skip'     import_perf semantics: an existing key is skipped, never
+                overwritten.
+
+The C/NC formula itself is unchanged until the scoring policy is approved
+(Phase 2): a new row uses calc_status(actual, target, unit); an accumulated
+row uses the existing >= 95 % rule.
+"""
+import datetime
+import hashlib
+import json
+import random
+import string
+
+from database import core
+from services import audit_service, calendar_service as cal, permission_service as perm
+from services.errors import ApiError
+
+
+def uid():
+    return ''.join(random.choices(string.ascii_lowercase + string.digits, k=8))
+
+
+def calc_status(actual, target, unit):
+    """Existing formula, unchanged until Phase 2 (D1/D9/D10)."""
+    try:
+        a, t = float(actual), float(target)
+    except (TypeError, ValueError):
+        return 'C'
+    lb = any(u in str(unit).lower() for u in ['day', 'hour', 'hr'])
+    return 'C' if (a <= t * 1.05 if lb else a >= t * 0.95) else 'NC'
+
+
+def parse_target(raw):
+    raw = (raw or '').strip()
+    num = ''.join(c for c in raw if c.isdigit() or c == '.')
+    try:
+        val = float(num)
+    except ValueError:
+        val = 0.0
+    parts = raw.split()
+    return val, (parts[-1] if parts else '%')
+
+
+# ── FY lock (1.8) ───────────────────────────────────────────────────────────
+
+def lock_state(db, fy):
+    r = db.execute('SELECT locked, locked_by, locked_at, lock_reason FROM main.perf_cache WHERE fy=?',
+                   (fy,)).fetchone()
+    return dict(r) if r else None
+
+
+def assert_writable(db, fy, user=None):
+    st = lock_state(db, fy)
+    if st and st['locked']:
+        who = st.get('locked_by') or 'an administrator'
+        why = st.get('lock_reason') or 'no reason recorded'
+        raise ApiError('fy_locked', f'FY {fy} is locked by {who}: {why}', fy=fy,
+                       locked_by=st.get('locked_by'), locked_at=st.get('locked_at'), reason=st.get('lock_reason'))
+
+
+def update_cache(db, fy):
+    cnt = db.execute('SELECT COUNT(*) FROM main.perf WHERE fy=?', (fy,)).fetchone()[0]
+    now = datetime.datetime.now().isoformat()
+    db.execute('INSERT OR IGNORE INTO main.perf_cache(fy,label,record_count,created_at,updated_at,locked) '
+               'VALUES(?,?,?,?,?,?)', (fy, f'FY {fy}', cnt, now, now, 0))
+    db.execute('UPDATE main.perf_cache SET record_count=?, updated_at=? WHERE fy=?', (cnt, now, fy))
+
+
+# ── lookups ─────────────────────────────────────────────────────────────────
+
+def find_employee(db, emp_id=None, emp_code=None):
+    if emp_id:
+        r = db.execute('SELECT * FROM main.employees WHERE id=?', (emp_id,)).fetchone()
+    elif emp_code:
+        r = db.execute('SELECT * FROM main.employees WHERE emp_code=? AND deleted_at IS NULL',
+                       (str(emp_code).strip(),)).fetchone()
+    else:
+        r = None
+    return r
+
+
+def find_cp(db, cp_id=None, cp_ref=None):
+    if cp_id:
+        return db.execute('SELECT * FROM main.cps WHERE id=?', (cp_id,)).fetchone()
+    if cp_ref:
+        r = db.execute('SELECT * FROM main.cps WHERE ref=? AND deleted_at IS NULL', (cp_ref,)).fetchone()
+        return r or db.execute('SELECT * FROM main.cps WHERE ref=? ORDER BY deleted_at DESC LIMIT 1',
+                               (cp_ref,)).fetchone()
+    return None
+
+
+def is_owner(db, emp_id, cp_id, on_date=None):
+    """1b: effective-dated cp_assignments decide ownership."""
+    day = (on_date or datetime.date.today().isoformat())[:10]
+    r = db.execute("""SELECT 1 FROM main.cp_assignments WHERE cp_id=? AND emp_id=? AND responsibility='owner'
+                      AND valid_from<=? AND (valid_to IS NULL OR valid_to>=?) LIMIT 1""",
+                   (cp_id, emp_id, day, day)).fetchone()
+    return r is not None
+
+
+def _sha(body):
+    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
+
+
+# ── the single write path ───────────────────────────────────────────────────
+
+def dataset_feeding(db, cp_id):
+    """Code of the active dataset that feeds this CP, or None (ds_cp_links, E19)."""
+    try:
+        r = db.execute('SELECT d.code FROM main.ds_cp_links l JOIN main.perf_datasets d '
+                       'ON d.id=l.dataset_id AND d.is_current=1 AND d.active=1 WHERE l.cp_id=?', (cp_id,)).fetchone()
+    except Exception:  # a department not migrated to m0006 yet has no datasets
+        return None
+    return r[0] if r else None
+
+
+def assert_not_dataset_fed(db, cp_id=None, row=None):
+    """One guard for dataset-fed CPs (C.7, OD-DM7): no manual write to a CP fed by
+    an active dataset, and no edit or delete of a derived row. Derivation and
+    'Replace with derived' are the only writers that skip it."""
+    cp_id = cp_id or (row['cp_id'] if row is not None else None)
+    code = dataset_feeding(db, cp_id) if cp_id else None
+    src = (row['source'] if row is not None and 'source' in row.keys() else None) or ''
+    if code or (src.startswith('dataset:') and dataset_feeding(db, cp_id)):
+        name = code or src.split(':', 1)[1]
+        raise ApiError('dataset_fed_cp', f'This CP is filled from dataset {name}; correct the source report and '
+                       f'refresh, or deactivate dataset {name}', status=409, dataset=name)
+
+
+def check_write(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None, date=None, fy=None,
+                bs_month=None, total=0, compliant=0, actual_val=0, unit=None, metric=None,
+                status_override=None, mode='add', source='manual'):
+    """Every check of a performance write, in the fixed order: capability ->
+    user/employee link -> CP -> ownership -> FY lock -> values. Writes nothing.
+    Returns the prepared write for _upsert_perf. Raises ApiError on the first failure.
+    Used by write_result() and by the file imports (one transaction per file)."""
+    caps = perm.caps_for(user.get('role'))
+    # 1. capability
+    if not ({'perf.submit.own', 'perf.submit.any'} & caps):
+        raise ApiError('forbidden_capability', 'Requires perf.submit.own (staff)', capability='perf.submit.own')
+    if mode == 'replace' and 'perf.edit' not in caps:
+        raise ApiError('forbidden_capability', 'Correcting a total requires perf.edit (dept_admin); '
+                       'ask your department admin', capability='perf.edit', granted_by='dept_admin')
+    any_emp = 'perf.submit.any' in caps
+    override = (status_override or '').strip().upper()
+    if override and override not in ('C', 'NC', 'NA'):
+        raise ApiError('bad_request', f"Status override must be C, NC or NA, got '{status_override}'")
+    if override and mode != 'replace':
+        raise ApiError('override_requires_replace',
+                       'A C/NC/NA override can only be set through "Correct total (replace)"')
+
+    # 2. employee and user link
+    emp = find_employee(db, emp_id, emp_code)
+    if not any_emp:
+        own = user.get('employee_id')
+        if not own:
+            raise ApiError('not_linked', 'Your account is not linked to an employee record; '
+                           'contact your department admin')
+        if not emp or emp['id'] != own:
+            raise ApiError('not_owner', 'You can only enter results for yourself')
+    if not emp:
+        raise ApiError('emp_not_found', f'Employee not found: {emp_code or emp_id}', emp_code=emp_code)
+    if emp['deleted_at']:
+        raise ApiError('emp_not_found', f"Employee {emp['emp_code']} is deleted")
+
+    # 3. CP
+    cp = find_cp(db, cp_id, cp_ref)
+    if not cp:
+        raise ApiError('cp_not_found', f'CP not found: {cp_ref or cp_id}', cp_ref=cp_ref)
+    if cp['deleted_at']:
+        raise ApiError('cp_deleted', f"CP {cp['ref']} is deleted", cp_ref=cp['ref'])
+    if (cp['status'] or 'active') != 'active':
+        raise ApiError('cp_closed', f"CP {cp['ref']} is closed", cp_ref=cp['ref'])
+    assert_not_dataset_fed(db, cp['id'])
+
+    fy, month, entry_date = cal.resolve_period(date, fy, bs_month)
+
+    # 4. ownership
+    if not any_emp and not is_owner(db, emp['id'], cp['id'], entry_date or None):
+        raise ApiError('not_owner', f"You are not an owner of CP {cp['ref']}", cp_ref=cp['ref'])
+
+    # 5. FY lock (checked again inside the transaction by _upsert_perf)
+    assert_writable(db, fy, user)
+
+    # 6. values
+    total = int(float(total or 0))
+    compliant = int(float(compliant or 0))
+    if total < 0 or compliant < 0:
+        raise ApiError('bad_request', 'Counts cannot be negative')
+    if not override and total <= 0:
+        raise ApiError('bad_request', 'Total must be greater than 0')
+    if compliant > total:
+        raise ApiError('bad_request', f'Compliant ({compliant}) cannot exceed total ({total})')
+    tgt_val, tgt_unit = parse_target(cp['target'])
+    unit = (unit or tgt_unit or '%')[:20]
+    actual_val = float(actual_val or 0)
+    metric = (metric or (cp['title'] or cp['ref'] or ''))[:60]
+    mp_ref, mp_id = '', cp['mp_id'] or None
+    if cp['mp_id']:
+        mp = db.execute('SELECT ref FROM main.mps WHERE id=?', (cp['mp_id'],)).fetchone()
+        mp_ref = mp['ref'] if mp else ''
+    return {'user': user, 'emp': emp, 'cp': cp, 'fy': fy, 'month': month, 'entry_date': entry_date,
+            'pkey': cal.period_key(fy, month), 'total': total, 'compliant': compliant, 'actual_val': actual_val,
+            'unit': unit, 'metric': metric, 'tgt_val': tgt_val, 'mp_ref': mp_ref, 'mp_id': mp_id,
+            'override': override, 'mode': mode, 'source': source}
+
+
+def _upsert_perf(db, w, notes=''):
+    """Write one prepared result (from check_write). Transaction-free: the caller
+    holds the transaction and calls update_cache() once per touched FY.
+    Returns (result, old_row_dict_or_None); result has 'skipped' for mode 'skip'
+    on an existing key."""
+    emp, cp, fy, month, pkey, mode = w['emp'], w['cp'], w['fy'], w['month'], w['pkey'], w['mode']
+    override, entry_date = w['override'], w['entry_date']
+    total, compliant, actual_val = w['total'], w['compliant'], w['actual_val']
+    assert_writable(db, fy, w['user'])
+    existing = db.execute('SELECT * FROM main.perf WHERE emp_id=? AND cp_id=? AND period_key=?',
+                          (emp['id'], cp['id'], pkey)).fetchone()
+    if existing and mode == 'skip':
+        return {'skipped': True, 'id': existing['id'], 'period_key': pkey, 'reason': 'exists'}, dict(existing)
+    old = dict(existing) if existing else None
+    if override == 'NA':
+        compliant, nc = 0, 0
+    elif override == 'C':
+        compliant, nc = total, 0
+    elif override == 'NC':
+        compliant, nc = 0, total
+    else:
+        nc = total - compliant
+    accumulated = False
+    stamp = (entry_date or datetime.date.today().isoformat())
+    if existing and mode == 'add':
+        accumulated = True
+        total = (existing['total'] or 0) + total
+        compliant = (existing['compliant'] or 0) + compliant
+        nc = total - compliant
+        actual_val = max(actual_val, existing['actual_val'] or 0)
+        pct_c = round(compliant / total * 100, 2) if total else 0
+        pct_nc = round(nc / total * 100, 2) if total else 0
+        status = 'C' if pct_c >= 95 else 'NC'
+        note_txt = existing['notes'] or ''
+        if notes:
+            note_txt = (note_txt + '\n' if note_txt else '') + f'[{stamp}] {notes}'
+    else:
+        pct_c = round(compliant / total * 100, 2) if total else 0
+        pct_nc = round(nc / total * 100, 2) if total else 0
+        status = override or calc_status(actual_val, w['tgt_val'], w['unit'])
+        note_txt = notes or ''
+    pid = existing['id'] if existing else uid()
+    db.execute("""INSERT INTO main.perf(id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,metric,total,
+                    compliant,non_compliant,pct_compliant,pct_nc,target_val,actual_val,unit,status,notes,
+                    entry_date,cp_id,mp_id,period_key,source)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                  ON CONFLICT(emp_id, cp_id, period_key) DO UPDATE SET
+                    total=excluded.total, compliant=excluded.compliant, non_compliant=excluded.non_compliant,
+                    pct_compliant=excluded.pct_compliant, pct_nc=excluded.pct_nc,
+                    target_val=excluded.target_val, actual_val=excluded.actual_val, unit=excluded.unit,
+                    status=excluded.status, notes=excluded.notes, metric=excluded.metric,
+                    entry_date=excluded.entry_date, emp_code=excluded.emp_code,
+                    mp_ref=excluded.mp_ref, cp_ref=excluded.cp_ref, mp_id=excluded.mp_id, source=excluded.source""",
+               (pid, fy, month, cal.QUARTER[month], emp['id'], emp['emp_code'] or '', w['mp_ref'], cp['ref'],
+                w['metric'], total, compliant, nc, pct_c, pct_nc, w['tgt_val'], actual_val, w['unit'], status,
+                note_txt, entry_date or (existing['entry_date'] if existing else ''), cp['id'], w['mp_id'], pkey,
+                w.get('source', 'manual')))
+    result = {'id': pid, 'fy': fy, 'bs_month': month, 'quarter': cal.QUARTER[month], 'period_key': pkey,
+              'emp_code': emp['emp_code'], 'emp_id': emp['id'], 'mp_ref': w['mp_ref'], 'cp_ref': cp['ref'],
+              'metric': w['metric'], 'total': total, 'compliant': compliant, 'non_compliant': nc,
+              'pct_compliant': pct_c, 'pct_nc': pct_nc, 'status': status, 'unit': w['unit'],
+              'notes': note_txt, 'loc': '', 'accumulated': accumulated, 'mode': mode,
+              'previous_total': old['total'] if old else 0, 'replaced': bool(old) and mode == 'replace'}
+    return result, old
+
+
+def write_result(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None, date=None, fy=None,
+                 bs_month=None, total=0, compliant=0, actual_val=0, unit=None, notes='',
+                 status_override=None, mode='add', metric=None, reason='', idem_key=None, idem_body=None,
+                 master_path=None, source='api'):
+    w = check_write(db, user, emp_id=emp_id, emp_code=emp_code, cp_id=cp_id, cp_ref=cp_ref, date=date, fy=fy,
+                    bs_month=bs_month, total=total, compliant=compliant, actual_val=actual_val, unit=unit,
+                    metric=metric, status_override=status_override, mode=mode)
+    atomic_audit = mode == 'replace'
+    if atomic_audit and master_path:
+        core.attach(db, master_path, 'master')
+    body_sha = _sha(idem_body) if idem_key else None
+
+    with core.immediate(db):
+        if idem_key:
+            prev = db.execute('SELECT body_sha256, response_json FROM main.idempotency_keys WHERE user_id=? AND key=?',
+                              (user.get('id', ''), idem_key)).fetchone()
+            if prev:
+                if prev['body_sha256'] != body_sha:
+                    raise ApiError('idempotency_key_reused', 'This request key was already used with different data',
+                                   key=idem_key)
+                out = json.loads(prev['response_json'])
+                out['replayed'] = True
+                return out
+        result, old = _upsert_perf(db, w, notes)
+        if result.get('skipped'):
+            return result
+        update_cache(db, w['fy'])
+        if atomic_audit:
+            audit_service.log_audit('PERF_REPLACE', 'perf', result['id'],
+                                    f'Correction for {w["cp"]["ref"]} {w["pkey"]}', conn=db,
+                                    old=old, new=result, reason=reason)
+        if idem_key:
+            db.execute('INSERT INTO main.idempotency_keys(user_id,key,body_sha256,response_json,created_at) '
+                       'VALUES(?,?,?,?,?)', (user.get('id', ''), idem_key, body_sha, json.dumps(result),
+                                             datetime.datetime.now().isoformat()))
+    return result
+
+
+def purge_idempotency(db, hours=24):
+    cutoff = (datetime.datetime.now() - datetime.timedelta(hours=hours)).isoformat()
+    db.execute('DELETE FROM idempotency_keys WHERE created_at < ?', (cutoff,))

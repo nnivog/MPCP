@@ -1,36 +1,22 @@
 """
-Sipradi SC-MPCP Control System v3.0
-Flask + SQLite | python app.py | http://localhost:5050
-Patches: cascade_links API, perf/quick entry, FY auto-detect,
-         duplicate guard, SQL analytics, global error handlers
+Sipradi SC-MPCP Control System v3.1
+Flask + SQLite | python app.py | http://localhost:7860
+
+Phase 0 / Phase 1 corrections (see PHASE_0_AND_PHASE_1_IMPLEMENTATION_PLAN.md):
+one configuration source (config.py), versioned migrations (database/),
+a route policy for every endpoint (services/permission_service.py), a verified
+Nepali calendar, an FY lock on every write path and a single race-free
+performance write path (services/submission_service.py).
 """
 
-from flask import Flask, jsonify, request, send_file, session, redirect, render_template_string
-import sqlite3, csv, io, os, json, datetime, random, string, hashlib, secrets
+from flask import Flask, jsonify, request, send_file, session, redirect, render_template_string, g, Response
+import sqlite3, csv, io, os, sys, json, datetime, random, string, hashlib, hmac, secrets, uuid, re, traceback
 
-# ── HF Spaces Persistent Storage Config ──────────────────────────────────────
-import os as _os
-import shutil as _shutil
-
-_DATA_DIR = "/data" if _os.path.exists("/data") else "."
-
-# All DB paths — edit here if you add more databases
-_DB_MAP = {
-    "master.db":  _os.path.join(_DATA_DIR, "master.db"),
-    "scm.db":     _os.path.join(_DATA_DIR, "scm.db"),
-}
-
-# Seed on first boot: copy bundled .db files into /data if not present
-for _src, _dst in _DB_MAP.items():
-    if not _os.path.exists(_dst) and _os.path.exists(_src):
-        _shutil.copy(_src, _dst)
-        print(f"[BOOT] Seeded {_src} → {_dst}")
-
-def _db(name: str) -> str:
-    """Return the correct DB path for local or HF environment."""
-    return _DB_MAP.get(name, _os.path.join(_DATA_DIR, name))
-# ─────────────────────────────────────────────────────────────────────────────
-
+import config as _config
+from database import core as dbcore, runner as migrations, backup as backups
+from services import audit_service, calendar_service as cal, permission_service as perm
+from services import submission_service as subs, assignment_service as asg
+from services.errors import ApiError, problem, from_exc
 
 try:
     import openpyxl
@@ -38,587 +24,497 @@ try:
 except ImportError:
     HAS_OPENPYXL = False
 
-app = Flask(__name__)
-# Use stable key — generate once and save to data/secret.key
-_key_path = os.path.join(os.path.dirname(__file__), 'data', 'secret.key')
-os.makedirs(os.path.dirname(_key_path), exist_ok=True)
-if os.path.exists(_key_path):
-    with open(_key_path,'r') as _f: app.secret_key = _f.read().strip()
-else:
-    app.secret_key = os.environ.get('SECRET_KEY', secrets.token_hex(32))
-    with open(_key_path,'w') as _f: _f.write(app.secret_key)
+# ── CONFIGURATION (single source: config.py) ───────────────────────────────
+try:
+    CFG = _config.load()
+except _config.ConfigError as _e:
+    print(f"[STARTUP] {_e.code}: {_e.message}\n  fix: {_e.fix}", file=sys.stderr)
+    raise SystemExit(1)
+CFG.ensure_dirs()
+DATA_DIR = CFG.DATA_DIR
+MASTER_DB = CFG.MASTER_DB
+dbcore.BUSY_TIMEOUT_MS = CFG.BUSY_TIMEOUT_MS
+PROCESS_STARTED = datetime.datetime.now()
+# The factory password documented by earlier versions. Any account still using
+# it is forced to change it; it is never created again.
+FACTORY_PASSWORD = 'admin123'
 
-# ── DATA DIR & DB PATHS ────────────────────────────────────────────────────
-DATA_DIR   = os.environ.get('MPCP_DATA_DIR', os.path.join(os.path.dirname(__file__), 'data'))
-os.makedirs(DATA_DIR, exist_ok=True)
-MASTER_DB  = os.path.join(DATA_DIR, 'master.db')
-DB         = os.path.join(DATA_DIR, 'scm.db')  # points to data dir
+app = Flask(__name__)
+_secret, SECRET_KEY_SOURCE = CFG.secret_key()
+app.secret_key = _secret
+del _secret
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE=CFG.COOKIE_SAMESITE,
+    SESSION_COOKIE_SECURE=CFG.SECURE_COOKIES,
+    PERMANENT_SESSION_LIFETIME=datetime.timedelta(hours=CFG.SESSION_HOURS),
+    MAX_CONTENT_LENGTH=(CFG.RESTORE_MAX_MB + 5) * 1024 * 1024,
+)
+if CFG.TRUSTED_PROXIES > 0:
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=CFG.TRUSTED_PROXIES, x_proto=CFG.TRUSTED_PROXIES,
+                            x_host=CFG.TRUSTED_PROXIES)
+
+_DEPT_CODE_RE = re.compile(r'^[a-z0-9_]{1,40}$')
+
 
 def get_dept_db_path(dept_code):
-    return os.path.join(DATA_DIR, f'{dept_code}.db')
+    code = str(dept_code or '').strip().lower()
+    if not _DEPT_CODE_RE.match(code):
+        raise ApiError('bad_request', f"Invalid department code '{dept_code}'")
+    return os.path.join(DATA_DIR, f'{code}.db')
+
 
 def get_master_conn():
-    c = sqlite3.connect(MASTER_DB)
-    c.row_factory = sqlite3.Row
+    c = dbcore.connect(MASTER_DB)
+    _track(c)
     return c
 
-# ── PASSWORD UTILS ─────────────────────────────────────────────────────────
 
-def log_audit(action, target_type='', target_id='', detail=''):
+def _track(conn):
     try:
-        import datetime as _dt
-        mdb = get_master_conn()
-        u = session.get('mpcp_user') or {}
-        mdb.execute(
-            "INSERT INTO audit_log(ts,actor_id,actor_name,action,target_type,target_id,detail,ip) VALUES(?,?,?,?,?,?,?,?)",
-            (_dt.datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S'),
-             u.get('id',''), u.get('full_name','system'),
-             action, target_type, str(target_id), detail,
-             request.remote_addr if request else '')
-        )
-        mdb.commit()
-        mdb.close()
-    except Exception:
-        pass
+        g.setdefault('_conns', []).append(conn)
+    except RuntimeError:
+        pass  # outside a request (startup, tools)
+    return conn
 
 
+def log_audit(action, target_type='', target_id='', detail='', **kw):
+    audit_service.log_audit(action, target_type, target_id, detail,
+                            master_conn_factory=lambda: dbcore.connect(MASTER_DB), **kw)
+
+
+# ── PASSWORD UTILS ─────────────────────────────────────────────────────────
 def hash_password(pw):
     salt = secrets.token_hex(16)
     h = hashlib.pbkdf2_hmac('sha256', pw.encode(), salt.encode(), 260000)
     return salt + ':' + h.hex()
 
+
 def verify_password(pw, stored):
     try:
-        salt, h = stored.split(':',1)
+        salt, h = stored.split(':', 1)
         check = hashlib.pbkdf2_hmac('sha256', pw.encode(), salt.encode(), 260000)
-        return check.hex() == h
-    except: return False
+        return hmac.compare_digest(check.hex(), h)
+    except Exception:
+        return False
 
-# ── MASTER DB INIT ─────────────────────────────────────────────────────────
-def seed_masters(db):
-    import random as _r, string as _s
-    def _uid(): return ''.join(_r.choices(_s.ascii_lowercase+_s.digits, k=8))
-    defaults = [
-        ('frequency','Daily','Daily',1),
-        ('frequency','Weekly','Weekly',2),
-        ('frequency','Fortnightly','Fortnightly',3),
-        ('frequency','Monthly','Monthly',4),
-        ('frequency','Quarterly','Quarterly',5),
-        ('unit','%','Percentage',1),
-        ('unit','Days','Days',2),
-        ('unit','Hours','Hours',3),
-        ('unit','Nos','Numbers',4),
-        ('unit','Amt','Amount',5),
-        ('unit','Units','Units',6),
-        ('unit','Visits','Visits',7),
-        ('emp_level','1','Head of Department',1),
-        ('emp_level','2','Team Lead / Manager',2),
-        ('emp_level','3','Operations Staff',3),
-        ('cp_source','','General',1),
-        ('cp_source','System','System',2),
-        ('cp_source','Manual','Manual',3),
-        ('cp_source','Check/System','Check/System',4),
-        ('location_type','Branch','Branch',1),
-        ('location_type','Office','Office',2),
-        ('location_type','Warehouse','Warehouse',3),
-        ('location_type','Workshop','Workshop',4),
-    ]
-    existing = db.execute("SELECT COUNT(*) FROM masters").fetchone()[0]
-    if existing > 0: return
-    for cat,val,lbl,srt in defaults:
-        try:
-            db.execute("INSERT OR IGNORE INTO masters(id,category,value,label,sort_order) VALUES(?,?,?,?,?)",
-                      (_uid(),cat,val,lbl,srt))
-        except: pass
-    db.commit()
 
-def init_master_db():
-    db = get_master_conn()
-    db.executescript("""
-CREATE TABLE IF NOT EXISTS departments(
-  id TEXT PRIMARY KEY,
-  code TEXT UNIQUE NOT NULL,
-  name TEXT NOT NULL,
-  active INTEGER DEFAULT 1,
-  created_at TEXT DEFAULT '');
+def password_problem(pw, username=''):
+    if len(pw or '') < 10:
+        return 'Password must be at least 10 characters.'
+    if username and pw.strip().lower() == str(username).strip().lower():
+        return 'Password must not be the same as the username.'
+    if pw == FACTORY_PASSWORD:
+        return 'That password is not allowed.'
+    return None
 
-CREATE TABLE IF NOT EXISTS users(
-  id TEXT PRIMARY KEY,
-  username TEXT UNIQUE NOT NULL,
-  password_hash TEXT NOT NULL,
-  full_name TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'user',
-  dept_code TEXT DEFAULT NULL,
-  emp_code TEXT DEFAULT '',
-  active INTEGER DEFAULT 1,
-  created_at TEXT DEFAULT '');
-CREATE TABLE IF NOT EXISTS masters(
-  id TEXT PRIMARY KEY,
-  category TEXT NOT NULL,
-  value TEXT NOT NULL,
-  label TEXT DEFAULT '',
-  sort_order INTEGER DEFAULT 0,
-  active INTEGER DEFAULT 1,
-  UNIQUE(category, value)
-);
-CREATE TABLE IF NOT EXISTS audit_log(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts TEXT NOT NULL,
-  actor_id TEXT,
-  actor_name TEXT,
-  action TEXT NOT NULL,
-  target_type TEXT,
-  target_id TEXT,
-  detail TEXT,
-  ip TEXT);
-""")
-    # Create default master admin if no users exist
-    existing = db.execute("SELECT COUNT(*) c FROM users").fetchone()['c']
-    if existing == 0:
-        import datetime as _dt
-        pid = ''.join(random.choices(string.ascii_lowercase+string.digits, k=8))
-        db.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?)",
-            (pid,'admin', hash_password('admin123'),
-             'Master Admin','master_admin',None,'',1,
-             _dt.datetime.now().isoformat()))
-        db.commit()
-        print("  Created default admin user: admin / admin123")
-    db.commit()
-    db.close()
 
-init_master_db()
+# ── NEPALI CALENDAR (services/calendar_service.py) ─────────────────────────
+BS_MONTHS = cal.BS_MONTHS
+BS_Q = cal.QUARTER
 
-# ── AUTH MIDDLEWARE ───────────────────────────────────────────────────────
-PUBLIC_PATHS = {'/login', '/logout', '/static'}
-
-@app.before_request
-def auth_guard():
-    if request.path.startswith('/static'): return
-    if request.path in ('/login','/logout','/change_password'): return
-    if not session.get('mpcp_user'):
-        if request.path.startswith('/api/'):
-            return jsonify({'error':'Not authenticated','redirect':'/login'}),401
-        return redirect('/login')
-
-# ── GLOBAL ERROR HANDLERS
-@app.errorhandler(404)
-def not_found(e):
-    return jsonify({'error': 'Route not found', 'path': request.path}), 404
-
-@app.errorhandler(500)
-def server_error(e):
-    return jsonify({'error': str(e)}), 500
-
-# ── NEPALI CALENDAR ────────────────────────────────────────────────────────
-BS_MONTHS = ["Shrawan","Bhadra","Ashwin","Kartik","Mangsir","Poush",
-             "Magh","Falgun","Chaitra","Baisakh","Jestha","Ashadh"]
-
-BS_Q = {"Shrawan":"Q1","Bhadra":"Q1","Ashwin":"Q1","Kartik":"Q2","Mangsir":"Q2","Poush":"Q2",
-        "Magh":"Q3","Falgun":"Q3","Chaitra":"Q3","Baisakh":"Q4","Jestha":"Q4","Ashadh":"Q4"}
-
-AD_TO_BS = {
-    "Jul":"Shrawan","Aug":"Bhadra","Sep":"Ashwin","Oct":"Kartik","Nov":"Mangsir","Dec":"Poush",
-    "Jan":"Magh","Feb":"Falgun","Mar":"Chaitra","Apr":"Baisakh","May":"Jestha","Jun":"Ashadh",
-    "July":"Shrawan","August":"Bhadra","September":"Ashwin","October":"Kartik",
-    "November":"Mangsir","December":"Poush","January":"Magh","February":"Falgun",
-    "March":"Chaitra","April":"Baisakh","June":"Ashadh"}
-
-# Nepali FY runs Shrawan→Ashadh (~Jul 16 → Jul 15 next year)
-FY_MAP = [
-    (datetime.date(2022, 7, 17), datetime.date(2023, 7, 16), "2079-80"),
-    (datetime.date(2023, 7, 17), datetime.date(2024, 7, 15), "2080-81"),
-    (datetime.date(2024, 7, 16), datetime.date(2025, 7, 15), "2081-82"),
-    (datetime.date(2025, 7, 16), datetime.date(2026, 7, 15), "2082-83"),
-    (datetime.date(2026, 7, 16), datetime.date(2027, 7, 15), "2083-84"),
-]
-
-def ad_date_to_fy_and_month(dt):
-    d = dt.date() if isinstance(dt, datetime.datetime) else dt
-    for start, end, fy in FY_MAP:
-        if start <= d <= end:
-            return fy, AD_TO_BS.get(dt.strftime('%B'), 'Shrawan')
-    return '2081-82', 'Shrawan'
 
 def norm_month(m):
-    m = str(m or '').strip()
-    if m in BS_MONTHS: return m
-    if m in AD_TO_BS: return AD_TO_BS[m]
-    for bs in BS_MONTHS:
-        if m.lower() == bs.lower(): return bs
-    for ad, bs in AD_TO_BS.items():
-        if m.lower() == ad.lower(): return bs
-    return m or "Shrawan"
+    return cal.norm_month(m)
 
-def bs_q(month): return BS_Q.get(month, "Q1")
-def uid(): return ''.join(random.choices(string.ascii_lowercase+string.digits, k=8))
+
+def bs_q(month):
+    return cal.QUARTER.get(month, 'Q1')
+
+
+def ad_date_to_fy_and_month(dt):
+    c = cal.ad_to_bs(dt)
+    return c['fy'], c['bs_month']
+
+
+def uid():
+    return ''.join(random.choices(string.ascii_lowercase + string.digits, k=8))
+
+
+calc_status = subs.calc_status
+
+
+def _upd_cache(db, fy):
+    subs.update_cache(db, fy)
+
+
+def current_user():
+    return session.get('mpcp_user')
+
+
+def is_master_admin(u=None):
+    u = u or current_user() or {}
+    return perm.system_role(u.get('role')) == 'master_admin'
+
 
 def get_db(dept_override=None):
-    user = session.get('mpcp_user')
+    """Department connection for this request. master_admin must have selected a
+    department (or pass ?dept=); other users always get their own department.
+    Staff connections see only their own perf rows (TEMP VIEW, OD6)."""
+    user = current_user()
     if not user:
-        conn = sqlite3.connect(DB); conn.row_factory = sqlite3.Row; return conn
-    role = user.get('role','user')
-    if role == 'master_admin':
+        raise ApiError('not_authenticated', 'Sign in required')
+    if is_master_admin(user):
         dept = dept_override or request.args.get('dept') or user.get('active_dept')
-        path = get_dept_db_path(dept) if dept else DB
     else:
-        path = get_dept_db_path(user['dept_code'])
-    if not os.path.exists(path): _init_dept_db(path)
-    conn = sqlite3.connect(path); conn.row_factory = sqlite3.Row; return conn
+        dept = user.get('dept_code')
+    if not dept:
+        raise ApiError('dept_required', 'Select a department first (POST /api/auth/switch_dept)',
+                       endpoint='/api/auth/switch_dept')
+    path = get_dept_db_path(dept)
+    if not os.path.exists(path):
+        m = dbcore.connect(MASTER_DB)
+        try:
+            known = m.execute('SELECT 1 FROM departments WHERE code=?', (dept,)).fetchone()
+        finally:
+            m.close()
+        if not known:
+            raise ApiError('not_found', f'Department {dept} not found')
+        migrations.migrate_new_department(CFG, path)
+    conn = _track(dbcore.connect(path))
+    g.dept_code, g.dept_path = dept, path
+    if perm.system_role(user.get('role')) == 'staff':
+        eid = str(user.get('employee_id') or '')
+        cond = "emp_id = '" + eid.replace("'", "''") + "'" if eid else '0'
+        conn.execute(f'CREATE TEMP VIEW IF NOT EXISTS perf AS SELECT * FROM main.perf WHERE {cond}')
+    return conn
+
 
 def R(rows): return [dict(r) for r in rows]
 
-def calc_status(actual, target, unit):
-    try: a, t = float(actual), float(target)
-    except: return "C"
-    lb = any(u in str(unit).lower() for u in ["day","hour","hr"])
-    return "C" if (a <= t*1.05 if lb else a >= t*0.95) else "NC"
 
 def validate_required(data, *fields):
     return [f for f in fields if not data.get(f)]
 
-def json_error(msg, code=400):
-    return jsonify({'error': msg}), code
 
-# ── SCHEMA ─────────────────────────────────────────────────────────────────
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS employees(
-  id TEXT PRIMARY KEY, emp_code TEXT UNIQUE,
-  name TEXT NOT NULL, role TEXT DEFAULT '', level INTEGER DEFAULT 3,
-  dept TEXT DEFAULT 'Ops', manager_id TEXT, email TEXT DEFAULT '');
-
-CREATE TABLE IF NOT EXISTS mps(
-  id TEXT PRIMARY KEY, ref TEXT NOT NULL, title TEXT NOT NULL,
-  target TEXT DEFAULT '', freq TEXT DEFAULT 'Monthly',
-  kpi_c INTEGER DEFAULT 0, kpi_nc INTEGER DEFAULT 0, kpi_total INTEGER DEFAULT 0);
-
-CREATE TABLE IF NOT EXISTS mp_owners(mp_id TEXT, emp_id TEXT, PRIMARY KEY(mp_id,emp_id));
-
-CREATE TABLE IF NOT EXISTS cps(
-  id TEXT PRIMARY KEY, ref TEXT NOT NULL, title TEXT NOT NULL,
-  target TEXT DEFAULT '', freq TEXT DEFAULT 'Daily',
-  source TEXT DEFAULT '', mp_id TEXT DEFAULT '');
-
-CREATE TABLE IF NOT EXISTS cp_owners(cp_id TEXT, emp_id TEXT, PRIMARY KEY(cp_id,emp_id));
-
-CREATE TABLE IF NOT EXISTS roles(
-  id TEXT PRIMARY KEY, code TEXT NOT NULL, name TEXT NOT NULL,
-  description TEXT DEFAULT '', color TEXT DEFAULT '#1d4ed8');
-
-CREATE TABLE IF NOT EXISTS role_mps(role_id TEXT, mp_id TEXT, PRIMARY KEY(role_id,mp_id));
-CREATE TABLE IF NOT EXISTS role_cps(role_id TEXT, cp_id TEXT, PRIMARY KEY(role_id,cp_id));
-CREATE TABLE IF NOT EXISTS emp_roles(emp_id TEXT, role_id TEXT, PRIMARY KEY(emp_id,role_id));
-CREATE TABLE IF NOT EXISTS emp_mps(emp_id TEXT, mp_id TEXT, PRIMARY KEY(emp_id,mp_id));
-CREATE TABLE IF NOT EXISTS emp_cps(emp_id TEXT, cp_id TEXT, PRIMARY KEY(emp_id,cp_id));
-
-CREATE TABLE IF NOT EXISTS perf(
-  id TEXT PRIMARY KEY, fy TEXT NOT NULL, bs_month TEXT NOT NULL,
-  quarter TEXT DEFAULT 'Q1', emp_id TEXT DEFAULT '', emp_code TEXT DEFAULT '',
-  mp_ref TEXT DEFAULT '', cp_ref TEXT DEFAULT '', metric TEXT DEFAULT '',
-  total INTEGER DEFAULT 0, compliant INTEGER DEFAULT 0,
-  non_compliant INTEGER DEFAULT 0,
-  pct_compliant REAL DEFAULT 0, pct_nc REAL DEFAULT 0,
-  target_val REAL DEFAULT 0, actual_val REAL DEFAULT 0,
-  unit TEXT DEFAULT '%', status TEXT DEFAULT 'C', notes TEXT DEFAULT '');
+_STATUS_CODES = {400: 'bad_request', 401: 'not_authenticated', 403: 'forbidden_capability',
+                 404: 'not_found', 409: 'duplicate_ref', 503: 'busy'}
 
 
-CREATE TABLE IF NOT EXISTS emp_sectors(
-  emp_id TEXT NOT NULL,
-  sector_id TEXT NOT NULL,
-  is_primary INTEGER DEFAULT 0,
-  PRIMARY KEY(emp_id,sector_id));
+def json_error(msg, code=400, err_code=None):
+    return problem(err_code or _STATUS_CODES.get(code, 'bad_request'), msg, code)
 
-CREATE TABLE IF NOT EXISTS emp_locations(
-  emp_id TEXT NOT NULL,
-  loc_id TEXT NOT NULL,
-  is_primary INTEGER DEFAULT 0,
-  PRIMARY KEY(emp_id,loc_id));
-CREATE TABLE IF NOT EXISTS perf_cache(
-  fy TEXT PRIMARY KEY, label TEXT NOT NULL,
-  record_count INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT, locked INTEGER DEFAULT 0);
 
-CREATE TABLE IF NOT EXISTS cascade_links(
-  id TEXT PRIMARY KEY,
-  superior_emp_id    TEXT NOT NULL,
-  superior_cp_id     TEXT NOT NULL,
-  subordinate_emp_id TEXT NOT NULL,
-  subordinate_mp_id  TEXT DEFAULT '',
-  auto_created       INTEGER DEFAULT 0,
-  created_at         TEXT DEFAULT '');
-"""
+def require_role(*roles):
+    u = current_user()
+    if not u: return problem('not_authenticated', 'Sign in required')
+    if roles and u.get('role') not in roles and perm.system_role(u.get('role')) not in roles:
+        return problem('forbidden_capability', 'Insufficient permissions')
+    return None
 
-def init_db():
-    with get_db() as db:
-        db.executescript(SCHEMA)
-        # migrate: add photo column if missing
-        cols = [r[1] for r in db.execute("PRAGMA table_info(employees)")]
-        if 'photo' not in cols:
-            db.execute("ALTER TABLE employees ADD COLUMN photo TEXT DEFAULT ''")
-            db.commit()
-        if not db.execute("SELECT 1 FROM employees LIMIT 1").fetchone():
-            _seed(db)
 
-        # ── Schema migrations: add columns missing in older DB versions ──────────
-        def _migrate(table, migrations):
-            existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
-            for col, sql in migrations:
-                if col not in existing:
-                    try: db.execute(sql)
-                    except Exception: pass
+def require_confirm(expected):
+    """Typed confirmations are enforced by the server, not only the UI."""
+    got = str(((request.get_json(silent=True) or {}).get('confirm')) or request.form.get('confirm', '')).strip()
+    if got != str(expected):
+        raise ApiError('confirm_mismatch', f"Type '{expected}' exactly to confirm", expected=str(expected))
 
-        _migrate("perf", [
-            ("quarter",       "ALTER TABLE perf ADD COLUMN quarter TEXT DEFAULT 'Q1'"),
-            ("emp_id",        "ALTER TABLE perf ADD COLUMN emp_id TEXT DEFAULT ''"),
-            ("emp_code",      "ALTER TABLE perf ADD COLUMN emp_code TEXT DEFAULT ''"),
-            ("mp_ref",        "ALTER TABLE perf ADD COLUMN mp_ref TEXT DEFAULT ''"),
-            ("metric",        "ALTER TABLE perf ADD COLUMN metric TEXT DEFAULT ''"),
-            ("non_compliant", "ALTER TABLE perf ADD COLUMN non_compliant INTEGER DEFAULT 0"),
-            ("pct_nc",        "ALTER TABLE perf ADD COLUMN pct_nc REAL DEFAULT 0"),
-            ("target_val",    "ALTER TABLE perf ADD COLUMN target_val REAL DEFAULT 0"),
-            ("actual_val",    "ALTER TABLE perf ADD COLUMN actual_val REAL DEFAULT 0"),
-            ("unit",          "ALTER TABLE perf ADD COLUMN unit TEXT DEFAULT '%'"),
-            ("status",        "ALTER TABLE perf ADD COLUMN status TEXT DEFAULT 'C'"),
-            ("notes",         "ALTER TABLE perf ADD COLUMN notes TEXT DEFAULT ''"),
-        ])
-        _migrate("perf_cache", [
-            ("locked", "ALTER TABLE perf_cache ADD COLUMN locked INTEGER DEFAULT 0"),
-        ])
-        _migrate("employees", [
-            ("email", "ALTER TABLE employees ADD COLUMN email TEXT DEFAULT ''"),
-            ("photo", "ALTER TABLE employees ADD COLUMN photo TEXT DEFAULT ''"),
-        ])
-        _migrate("cps", [
-            ("source", "ALTER TABLE cps ADD COLUMN source TEXT DEFAULT ''"),
-            ("mp_id",  "ALTER TABLE cps ADD COLUMN mp_id TEXT DEFAULT ''"),
-            ("status", "ALTER TABLE cps ADD COLUMN status TEXT DEFAULT 'active'"),
-        ])
-        _migrate("mps", [
-            ("status", "ALTER TABLE mps ADD COLUMN status TEXT DEFAULT 'active'"),
-        ])
-        _migrate("roles", [
-            ("status", "ALTER TABLE roles ADD COLUMN status TEXT DEFAULT 'active'"),
-        ])
 
-        # cascade_links: old DB may use parent_/child_ naming instead of superior_/subordinate_
-        cl_cols = {row[1] for row in db.execute("PRAGMA table_info(cascade_links)").fetchall()}
-        if cl_cols and 'superior_emp_id' not in cl_cols:
-            # Old schema — rebuild with new column names preserving data
+def take_backup(kind, note=''):
+    try:
+        return backups.create_backup(CFG, kind, note)['id']
+    except backups.BackupError as e:
+        raise ApiError('backup_failed', 'Backup failed; nothing was deleted.', **e.details)
+
+
+def atomic_with_master(db):
+    """Attach master.db so a destructive change and its audit row share one transaction."""
+    dbcore.attach(db, MASTER_DB, 'master')
+    return dbcore.immediate(db)
+
+
+# ── AUTH, CSRF AND THE ROUTE POLICY ────────────────────────────────────────
+CSRF_EXEMPT = {'login', 'static'}
+PW_CHANGE_ALLOWED = {'change_password_page', 'change_password', 'auth_me', 'logout', 'static',
+                     'errors_doc'}
+
+
+def _wants_json():
+    return request.path.startswith('/api/') or request.path.startswith('/docs/') or \
+        request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+
+
+@app.before_request
+def auth_guard():
+    g.request_id = uuid.uuid4().hex[:12]
+    ep = request.endpoint
+    if ep is None:
+        return  # unknown route: the 404 handler answers
+    pol = perm.required_for(ep, request.method)
+    if pol is None or pol == perm.METHOD_NOT_IN_POLICY:
+        # every route needs a policy entry for every method it accepts (tests/test_phase1.py enforces this)
+        return problem('forbidden_capability', 'Route has no access policy', 403)
+    if pol == perm.PUBLIC:
+        return
+    u = current_user()
+    if u:
+        u = _refresh_session_user(u)
+    if not u:
+        if _wants_json():
+            return problem('not_authenticated', 'Sign in required', redirect='/login')
+        return redirect('/login')
+    if u.get('must_change') and ep not in PW_CHANGE_ALLOWED:
+        if _wants_json():
+            return problem('password_change_required',
+                           'Your password must be changed before you continue (security update)',
+                           redirect='/change_password')
+        return redirect('/change_password')
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and ep not in CSRF_EXEMPT:
+        sent = request.headers.get('X-CSRF-Token') or request.form.get('csrf_token') or ''
+        if not session.get('csrf') or not hmac.compare_digest(str(sent), str(session.get('csrf'))):
+            return problem('csrf_failed', 'Security check failed: reload the page and try again')
+    if pol == perm.LOGIN_ONLY:
+        return
+    if pol == 'photo.self_or_edit':
+        if perm.has('mpcp.edit', u) or (u.get('employee_id') and
+                                        (request.view_args or {}).get('eid') == u.get('employee_id')):
+            return
+        pol = 'mpcp.edit'
+    if not perm.has(pol, u):
+        who = perm.GRANTED_BY.get(pol, 'master_admin')
+        return problem('forbidden_capability',
+                       f'Requires {pol} ({who}); ask your {"department admin" if who != "master_admin" else "system administrator"}',
+                       capability=pol, role=perm.system_role(u.get('role')), granted_by=who)
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and ep not in IMPORT_GUARD_EXEMPT:
+        busy = _import_running_for(u)
+        if busy:
+            e = engine.import_running_error(busy)
+            resp = problem(e.code, e.detail, e.status, **e.details)
+            resp.headers['Retry-After'] = '30'
+            return resp
+
+
+def _refresh_session_user(u):
+    """Re-read the account on every request so deactivation, role changes and
+    forced password changes take effect immediately."""
+    m = dbcore.connect(MASTER_DB)
+    try:
+        row = m.execute('SELECT * FROM users WHERE id=?', (u.get('id'),)).fetchone()
+    finally:
+        m.close()
+    if not row or not row['active']:
+        session.clear()
+        return None
+    fresh = dict(u)
+    fresh.update(role=row['role'], dept_code=row['dept_code'], full_name=row['full_name'],
+                 emp_code=row['emp_code'] or '', employee_id=row['employee_id'],
+                 must_change=bool(row['must_change_password']))
+    if not is_master_admin(fresh):
+        fresh['active_dept'] = row['dept_code']
+    if fresh != u:
+        session['mpcp_user'] = fresh
+    return fresh
+
+
+@app.after_request
+def _after(resp):
+    rid = getattr(g, 'request_id', '')
+    if rid:
+        resp.headers['X-Request-Id'] = rid
+    resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    # keep legacy owner tables and effective-dated assignments equal (1b)
+    if request.method in ('POST', 'PUT', 'DELETE') and resp.status_code < 400 and getattr(g, 'dept_path', None):
+        try:
+            c = dbcore.connect(g.dept_path)
             try:
-                db.execute("""CREATE TABLE IF NOT EXISTS cascade_links_new(
-                  id TEXT PRIMARY KEY,
-                  superior_emp_id    TEXT NOT NULL DEFAULT '',
-                  superior_cp_id     TEXT NOT NULL DEFAULT '',
-                  subordinate_emp_id TEXT NOT NULL DEFAULT '',
-                  subordinate_mp_id  TEXT DEFAULT '',
-                  auto_created       INTEGER DEFAULT 0,
-                  created_at         TEXT DEFAULT '')""")
-                # Map old columns to new — try both naming conventions
-                old_sup  = 'parent_emp_id'  if 'parent_emp_id'  in cl_cols else ('sup_emp_id'  if 'sup_emp_id'  in cl_cols else 'superior_emp_id')
-                old_cp   = 'parent_cp_id'   if 'parent_cp_id'   in cl_cols else ('sup_cp_id'   if 'sup_cp_id'   in cl_cols else 'superior_cp_id')
-                old_sub  = 'child_emp_id'   if 'child_emp_id'   in cl_cols else ('sub_emp_id'  if 'sub_emp_id'  in cl_cols else 'subordinate_emp_id')
-                old_mp   = 'child_mp_id'    if 'child_mp_id'    in cl_cols else ('sub_mp_id'   if 'sub_mp_id'   in cl_cols else 'subordinate_mp_id')
-                old_auto = 'auto_created'   if 'auto_created'   in cl_cols else '0'
-                old_ts   = 'created_at'     if 'created_at'     in cl_cols else "datetime('now')"
-                db.execute(f"""INSERT OR IGNORE INTO cascade_links_new
-                    (id, superior_emp_id, superior_cp_id, subordinate_emp_id,
-                     subordinate_mp_id, auto_created, created_at)
-                    SELECT id, {old_sup}, {old_cp}, {old_sub}, {old_mp}, {old_auto}, {old_ts}
-                    FROM cascade_links""")
-                db.execute("DROP TABLE cascade_links")
-                db.execute("ALTER TABLE cascade_links_new RENAME TO cascade_links")
-            except Exception as e:
-                pass  # If migration fails, table stays as-is; new rows will fail gracefully
-        elif not cl_cols:
-            pass  # Table doesn't exist yet — SCHEMA will create it
+                if asg.reconcile(c):
+                    c.commit()
+            finally:
+                c.close()
+        except Exception as e:  # noqa: BLE001 - reported by /api/health as a mismatch
+            print(f'[assignments] reconcile failed request={rid}: {e}', file=sys.stderr)
+    return resp
+
+
+@app.teardown_request
+def _close_conns(exc):
+    for c in g.pop('_conns', []):
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+# ── GLOBAL ERROR HANDLERS (RFC 9457) ───────────────────────────────────────
+from werkzeug.exceptions import HTTPException
+
+
+@app.errorhandler(ApiError)
+def _api_error(e):
+    return from_exc(e)
+
+
+@app.errorhandler(dbcore.Busy)
+def _busy(e):
+    return problem('busy', 'The system is busy. Your entry was not saved. Retry')
+
+
+@app.errorhandler(Exception)
+def _unhandled(e):
+    if isinstance(e, HTTPException):
+        if e.code == 404 and _wants_json():
+            return problem('not_found', f'Route not found: {request.path}', 404)
+        if e.code == 405 and _wants_json():
+            return problem('bad_request', f'{request.method} is not allowed on {request.path}', 405)
+        return e
+    if dbcore.is_busy_error(e):
+        return problem('busy', 'The system is busy. Your entry was not saved. Retry')
+    rid = getattr(g, 'request_id', '')
+    print(f'[ERROR] request={rid} {request.method} {request.path}\n{traceback.format_exc()}', file=sys.stderr)
+    return problem('server_error', f'Something went wrong (ref: {rid})', 500)
+
+
+# ── STARTUP ────────────────────────────────────────────────────────────────
+STARTUP = {'restore': None, 'persistent': 'unknown', 'sentinel': None, 'migrations': None}
+
+
+def _db_has_data():
+    for p in backups.db_files(DATA_DIR):
+        try:
+            c = sqlite3.connect(p)
+            try:
+                if os.path.basename(p) == 'master.db':
+                    n = c.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+                else:
+                    n = c.execute('SELECT COUNT(*) FROM employees').fetchone()[0]
+            finally:
+                c.close()
+            if n:
+                return True
+        except sqlite3.Error:
+            continue
+    return False
+
+
+def _persistence_check():
+    had_data = _db_has_data()
+    if os.path.exists(CFG.SENTINEL):
+        with open(CFG.SENTINEL) as f:
+            s = json.load(f)
+        STARTUP['persistent'] = True
+    else:
+        s = {'id': secrets.token_hex(8), 'created_at': datetime.datetime.now().isoformat(timespec='seconds')}
+        with open(CFG.SENTINEL, 'w') as f:
+            json.dump(s, f)
+        # created now while DBs already hold data: the directory did not survive
+        STARTUP['persistent'] = False if had_data else 'unknown'
+    STARTUP['sentinel'] = s
+
+
+def _post_migration_fixups():
+    m = dbcore.connect(MASTER_DB)
+    try:
+        # 0.6: any account still on the factory password must change it
+        for u in m.execute('SELECT id, password_hash FROM users WHERE must_change_password=0').fetchall():
+            if verify_password(FACTORY_PASSWORD, u['password_hash']):
+                m.execute('UPDATE users SET must_change_password=1 WHERE id=?', (u['id'],))
+        m.execute("DELETE FROM login_attempts WHERE ts < ?",
+                  ((datetime.datetime.now() - datetime.timedelta(days=2)).isoformat(),))
+        m.commit()
+        # 1.6: link users to employees by id (backfilled from the emp_code match)
+        for u in m.execute("SELECT id, emp_code, dept_code FROM users WHERE employee_id IS NULL "
+                           "AND emp_code IS NOT NULL AND emp_code<>'' AND dept_code IS NOT NULL").fetchall():
+            try:
+                path = get_dept_db_path(u['dept_code'])
+            except ApiError:
+                continue
+            if not os.path.exists(path):
+                continue
+            d = dbcore.connect(path)
+            try:
+                hits = d.execute('SELECT id, person_id FROM employees WHERE emp_code=? AND deleted_at IS NULL',
+                                 (u['emp_code'],)).fetchall()
+            finally:
+                d.close()
+            if len(hits) == 1:
+                m.execute('UPDATE users SET employee_id=? WHERE id=?', (hits[0]['id'], u['id']))
+        m.commit()
+    finally:
+        m.close()
+    today = cal.today()
+    for p in backups.db_files(DATA_DIR):
+        if os.path.basename(p) == 'master.db':
+            continue
+        d = dbcore.connect(p)
+        try:
+            subs.purge_idempotency(d)
+            asg.reconcile(d)
+            now = datetime.datetime.now().isoformat()
+            d.execute('INSERT OR IGNORE INTO perf_cache(fy,label,record_count,created_at,updated_at,locked) '
+                      'VALUES(?,?,?,?,?,?)', (today['fy'], f"FY {today['fy']}", 0, now, now, 0))
+            d.commit()
+        except sqlite3.Error as e:
+            print(f'[STARTUP] fixups skipped for {os.path.basename(p)}: {e}', file=sys.stderr)
+        finally:
+            d.close()
+
+
+def ensure_admin():
+    """0.6/0.13: no factory password. Returns True when at least one active
+    master_admin exists (creating one only from MPCP_ADMIN_INITIAL_PASSWORD)."""
+    m = dbcore.connect(MASTER_DB)
+    try:
+        if m.execute("SELECT COUNT(*) FROM users WHERE role='master_admin' AND active=1").fetchone()[0]:
+            return True
+        if m.execute('SELECT COUNT(*) FROM users').fetchone()[0] == 0 and CFG.ADMIN_INITIAL_PASSWORD:
+            m.execute('INSERT INTO users(id,username,password_hash,full_name,role,dept_code,emp_code,active,'
+                      'created_at,must_change_password) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                      (uid(), 'admin', hash_password(CFG.ADMIN_INITIAL_PASSWORD), 'Master Admin', 'master_admin',
+                       None, '', 1, datetime.datetime.now().isoformat(), 1))
+            m.commit()
+            print('  Created admin from MPCP_ADMIN_INITIAL_PASSWORD (must change at first login)')
+            return True
+        return False
+    finally:
+        m.close()
+
+
+def bootstrap():
+    """Runs before the app serves requests: staged restore, persistence check,
+    migrations, then data fixups. Exits with a coded message on failure."""
+    STARTUP['restore'] = backups.apply_pending_restore(CFG)
+    _persistence_check()
+    paths = migrations.all_db_paths(DATA_DIR)
+    if not CFG.AUTO_MIGRATE:
+        pend = {os.path.basename(p): [m.ID for m in migrations.pending_for(p)] for p in paths}
+        pend = {k: v for k, v in pend.items() if v}
+        if pend:
+            print(f'[STARTUP] migrations_pending: {pend}\n  fix: python tools/migrate.py --apply', file=sys.stderr)
+            raise SystemExit(1)
+    try:
+        STARTUP['migrations'] = migrations.migrate_all(CFG)
+        # first start after upgrading a legacy install: no sentinel existed yet,
+        # which says nothing about persistence
+        if STARTUP['persistent'] is False and 1 in STARTUP['migrations']['applied'].get(MASTER_DB, []):
+            STARTUP['persistent'] = 'unknown'
+    except migrations.MigrationError as e:
+        print(f'[STARTUP] {e.code}: {e.message}', file=sys.stderr)
+        for k, v in e.details.items():
+            print(f'  {k}: {v}', file=sys.stderr)
+        if e.code == 'duplicates_found':
+            print('  fix: resolve the listed rows (OD11), then run python tools/migrate.py --dry-run', file=sys.stderr)
+        elif e.code == 'migrate_lock_held':
+            print('  fix: stop the other process', file=sys.stderr)
         else:
-            # Table exists with correct schema — add any missing columns
-            _migrate("cascade_links", [
-                ("subordinate_mp_id", "ALTER TABLE cascade_links ADD COLUMN subordinate_mp_id TEXT DEFAULT ''"),
-                ("auto_created",      "ALTER TABLE cascade_links ADD COLUMN auto_created INTEGER DEFAULT 0"),
-                ("created_at",        "ALTER TABLE cascade_links ADD COLUMN created_at TEXT DEFAULT ''"),
-            ])
+            print('  fix: restore the pre-migration backup with python tools/restore.py '
+                  f"{e.details.get('backup_id') or '<id>'} --yes, or fix the cause and restart", file=sys.stderr)
+        raise SystemExit(1)
+    _post_migration_fixups()
 
-        db.commit()
 
-        # ── Ensure current FY exists in cache ─────────────────────────────────────
-        import datetime as _dt
-        _today = _dt.date.today()
-        for _start, _end, _fy in FY_MAP:
-            if _start <= _today <= _end:
-                _now = _dt.datetime.now().isoformat()
-                db.execute("INSERT OR IGNORE INTO perf_cache VALUES(?,?,?,?,?,?)",
-                           (_fy, f"FY {_fy}", 0, _now, _now, 0))
-                db.commit()
-                break
-
-def _upd_cache(db, fy):
-    cnt = db.execute("SELECT COUNT(*) FROM perf WHERE fy=?", (fy,)).fetchone()[0]
-    now = datetime.datetime.now().isoformat()
-    db.execute("INSERT OR IGNORE INTO perf_cache VALUES(?,?,?,?,?,?)",
-               (fy, f"FY {fy}", cnt, now, now, 0))
-    db.execute("UPDATE perf_cache SET record_count=?,updated_at=? WHERE fy=?", (cnt, now, fy))
-
-def _seed(db):
-    emps = [
-        ("e1","EMP-001","Govinda Upadhyay","Head of Department",1,"HOD",None,"govinda@sipradi.com"),
-        ("e2","EMP-002","Sandeep Gupta Kanu","Vehicle Import & Logistics",2,"Vehicle","e1","sandeep@sipradi.com"),
-        ("e3","EMP-003","Sagar Koirala","Custom Clearance Support",2,"Vehicle","e1","sagar@sipradi.com"),
-        ("e4","EMP-004","Rajeshwori Maharjan","Registration & WOW Manager",2,"Registration","e1","rajeshwori@sipradi.com"),
-        ("e5","EMP-005","Laxmi","Vehicle Registration Exec.",3,"Registration","e4","laxmi@sipradi.com"),
-        ("e6","EMP-006","Ishwor Shrestha","Registration Process",3,"Registration","e4","ishwor@sipradi.com"),
-        ("e7","EMP-007","Hari Prasad Pandey","Customs Agent Coord.",3,"Vehicle","e2","hari@sipradi.com"),
-        ("e8","EMP-008","Aashish Patel","Physical Stock Verification",3,"Stock","e1","aashish@sipradi.com"),
-        ("e9","EMP-009","Bipin KC","Vehicle Delivery",3,"Vehicle","e2","bipin@sipradi.com"),
-        ("e10","EMP-010","Mahesh Adhikari","Vehicle Movement",3,"Vehicle","e2","mahesh@sipradi.com"),
-        ("e11","EMP-011","Rose Basnet","Goods Receipt & GRN",2,"Warehouse","e1","rose@sipradi.com"),
-        ("e12","EMP-012","Sanjay Rauniyar","Warehouse Receipt",3,"Warehouse","e11","sanjay@sipradi.com"),
-        ("e13","EMP-013","Rabindra","Goods Clearance",3,"Warehouse","e11","rabindra@sipradi.com"),
-        ("e14","EMP-014","Ranjit Chhetri","Goods Dispatch",3,"Warehouse","e11","ranjit@sipradi.com"),
-        ("e15","EMP-015","Purshottam Kr. Patel","Border Clearance",3,"Warehouse","e11","purshottam@sipradi.com"),
-        ("e16","EMP-016","Babim / Manoj","Operations Support",3,"Ops","e1","babim@sipradi.com"),
-    ]
-    db.executemany("INSERT OR IGNORE INTO employees VALUES(?,?,?,?,?,?,?,?)", emps)
-
-    mps = [
-        ("mp1","HODL-1","Fully compliant and timely vehicle import","1 Day","Monthly",3183,116,3299),
-        ("mp2","HODL-2","100% NIAC Claim resolution within 120 Days","120 Days","Fortnightly",0,0,0),
-        ("mp3","HODL-3","Error and Penalty free registration process","15 Days","Fortnightly",1420,219,1639),
-        ("mp4","HODL-4","100% ownership requests timebound","3 Days","Weekly",1531,108,1639),
-        ("mp5","HODL-5","Vehicle readiness and driver arrangements within 24hrs","24 Hours","Fortnightly",3396,70,3466),
-        ("mp6","HODL-6","Vehicle delivery hygiene and cost control","24 Hours","Quarterly",5580,300,5880),
-        ("mp7","HODL-7","100% WOW update within 15 days CV / 10 days PV","10-15 Days","Monthly",0,0,0),
-        ("mp8","HODL-8","Monthly physical verification of new vehicles","Monthly","Monthly",174,0,174),
-        ("mp9","HODL-9","Goods availability within 5 days of border arrival","5 Days","Fortnightly",127,9,136),
-        ("mp10","HODL-10","Performance visibility and cost optimization 20% reduction","20% Reduction","Monthly",1194,445,1639),
-        ("mp11","HODL-11","Employee motivation and process capability","Per Calendar","Quarterly",0,0,0),
-        ("mp12","HODL-12","Strengthen monitoring and review mechanism","Fortnightly","Fortnightly",0,0,0),
-    ]
-    db.executemany("INSERT OR IGNORE INTO mps VALUES(?,?,?,?,?,?,?,?)", mps)
-
-    mpo = [("mp1","e2"),("mp1","e3"),("mp2","e2"),("mp2","e3"),("mp3","e2"),("mp3","e4"),
-           ("mp4","e4"),("mp4","e2"),("mp5","e2"),("mp5","e3"),("mp5","e10"),("mp6","e2"),
-           ("mp6","e3"),("mp6","e10"),("mp7","e4"),("mp8","e4"),("mp8","e8"),("mp9","e2"),
-           ("mp9","e11"),("mp9","e14"),("mp10","e4"),("mp10","e2"),("mp10","e11"),("mp12","e4")]
-    db.executemany("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", mpo)
-
-    cps = [
-        ("cp1","LM-VEH-1","Tracking of New Vehicles till arrival at border","100%","Monthly","Manual","mp1"),
-        ("cp2","LM-VEH-2-B","On time custom clearance within 3 days of CC memo","3 Days","Daily","System","mp1"),
-        ("cp3","LM-VEH-2-S","Custom clearance monitoring","3 Days","Daily","System","mp1"),
-        ("cp4","LM-VEH-3-B","100% vehicles with valid GST before expiry","90 Days","Weekly","System","mp1"),
-        ("cp5","LM-VEH-3-S","GST validity monitoring","90 Days","Weekly","System","mp1"),
-        ("cp6","LM-VEH-4-B","100% POE submission within 90 days of CC","90 Days","Weekly","Manual","mp1"),
-        ("cp7","LM-VEH-4-S","POE submission monitoring","90 Days","Weekly","","mp1"),
-        ("cp8","LM-VEH-5-B","Registration of Vehicles within 15 Days of PP","15 Days","Weekly","System","mp3"),
-        ("cp9","LM-VEH-5-A","Registration tracking","15 Days","Weekly","","mp3"),
-        ("cp10","LM-VEH-6-B","Ownership Transfer within 3 Days","3 Days","Daily","System","mp4"),
-        ("cp11","LM-VEH-6-A","Ownership transfer support","3 Days","Daily","","mp4"),
-        ("cp12","LM-VEH-7-B","Final Delivery of Vehicles within 24 Hours","24 Hours","Daily","System","mp5"),
-        ("cp13","LM-VEH-7-S","Final Delivery coordination","24 Hours","Daily","","mp5"),
-        ("cp14","LM-VEH-7-A","Final Delivery support","24 Hours","Daily","","mp5"),
-        ("cp15","LM-VEH-8-B","Vehicle Dispatch to Locations within 24 hrs","24 Hours","Daily","","mp6"),
-        ("cp16","LM-VEH-8-S","Dispatch coordination","24 Hours","Daily","System","mp6"),
-        ("cp17","LM-VEH-8-A","Dispatch support","24 Hours","Daily","","mp6"),
-        ("cp18","LM-VEH-11","WOW update within 10/15 Days of Delivery PV/CV","10/15 Days","Weekly","System","mp7"),
-        ("cp19","LM-VEH-12","Monthly Physical Verification of new vehicles","Monthly","Monthly","Manual","mp8"),
-        ("cp20","LM-WH-1","Custom Clearance of Goods within 2 working days","2 Days","Daily","Manual","mp9"),
-        ("cp21","LM-WH-2","GRN and Verification of Goods within 2 Days of CC","2 Days","Daily","System","mp9"),
-        ("cp22","LM-WH-3-B","Goods delivered as per SLA","SLA","Daily","System","mp9"),
-        ("cp23","LM-WH-3-A","Goods delivery SLA monitoring","SLA","Daily","System","mp9"),
-        ("cp24","LM-WH-4-B","Handling discrepancies 100% closure","100%","Daily","","mp10"),
-        ("cp25","LM-WH-4-A","Discrepancy closure","100%","Daily","","mp10"),
-        ("cp26","LM-VEH-13","Sahamati Just in Time for tax reduction","20% Reduction","Daily","","mp10"),
-        ("cp27","LM-VH-14","Conduct Periodic Review Meeting","Fortnightly","Fortnightly","","mp12"),
-    ]
-    db.executemany("INSERT OR IGNORE INTO cps VALUES(?,?,?,?,?,?,?)", cps)
-
-    cpo = [("cp1","e2"),("cp2","e2"),("cp3","e3"),("cp4","e2"),("cp5","e3"),("cp6","e2"),("cp7","e3"),
-           ("cp8","e2"),("cp9","e4"),("cp10","e4"),("cp11","e2"),("cp12","e2"),("cp13","e3"),("cp14","e10"),
-           ("cp15","e2"),("cp16","e3"),("cp17","e10"),("cp18","e4"),("cp19","e4"),("cp20","e2"),
-           ("cp21","e2"),("cp22","e2"),("cp23","e11"),("cp24","e2"),("cp25","e11"),("cp26","e4"),("cp27","e4")]
-    db.executemany("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", cpo)
-
-    roles = [
-        ("r1","ROLE-VIM","Vehicle Import Manager","Full vehicle import, GST, NIAC, CC and POE management","#1d4ed8"),
-        ("r2","ROLE-VDM","Vehicle Delivery Manager","Manages final delivery, dispatch and driver coordination","#0891b2"),
-        ("r3","ROLE-REG","Registration Manager","Vehicle registration, ownership transfer and WOW updates","#6d28d9"),
-        ("r4","ROLE-WH","Warehouse & Goods Manager","Goods clearance, GRN, dispatch and discrepancy closure","#047857"),
-        ("r5","ROLE-STCK","Stock Verification Officer","Physical vehicle stock verification and reporting","#b45309"),
-    ]
-    db.executemany("INSERT OR IGNORE INTO roles VALUES(?,?,?,?,?)", roles)
-
-    role_mps = [("r1","mp1"),("r1","mp2"),("r2","mp5"),("r2","mp6"),("r3","mp3"),("r3","mp4"),
-                ("r3","mp7"),("r4","mp9"),("r4","mp10"),("r5","mp8")]
-    db.executemany("INSERT OR IGNORE INTO role_mps VALUES(?,?)", role_mps)
-
-    role_cps = [("r1","cp1"),("r1","cp2"),("r1","cp3"),("r1","cp4"),("r1","cp5"),("r1","cp6"),("r1","cp7"),
-                ("r2","cp12"),("r2","cp13"),("r2","cp14"),("r2","cp15"),("r2","cp16"),("r2","cp17"),
-                ("r3","cp8"),("r3","cp9"),("r3","cp10"),("r3","cp11"),("r3","cp18"),
-                ("r4","cp20"),("r4","cp21"),("r4","cp22"),("r4","cp23"),("r4","cp24"),("r4","cp25"),
-                ("r5","cp19")]
-    db.executemany("INSERT OR IGNORE INTO role_cps VALUES(?,?)", role_cps)
-
-    emp_roles = [("e2","r1"),("e2","r2"),("e3","r1"),("e4","r3"),("e11","r4"),("e8","r5")]
-    db.executemany("INSERT OR IGNORE INTO emp_roles VALUES(?,?)", emp_roles)
-
-    def P(pid,fy,bsm,eid,ec,mpr,cpr,metric,tot,comp,tgt,act,unit,notes=""):
-        nc=tot-comp; pct_c=round(comp/tot*100,2) if tot else 0; pct_nc=round(nc/tot*100,2) if tot else 0
-        st=calc_status(act,tgt,unit)
-        return (pid,fy,bsm,bs_q(bsm),eid,ec,mpr,cpr,metric,tot,comp,nc,pct_c,pct_nc,tgt,act,unit,st,notes)
-
-    perf = [
-        P("p01","2080-81","Shrawan","e2","EMP-002","HODL-1","LM-VEH-1","Vehicle Border Tracking",250,240,100,96,"%","All tracked"),
-        P("p02","2080-81","Shrawan","e2","EMP-002","HODL-1","LM-VEH-2-B","CC within 3 Days",280,265,3,2.8,"Days","On track"),
-        P("p03","2080-81","Shrawan","e3","EMP-003","HODL-1","LM-VEH-2-S","CC Monitoring",180,170,3,3.2,"Days","1 delay"),
-        P("p04","2080-81","Shrawan","e4","EMP-004","HODL-3","LM-VEH-5-A","Registration 15 Days",320,305,15,14,"Days","Within SLA"),
-        P("p05","2080-81","Shrawan","e4","EMP-004","HODL-4","LM-VEH-6-B","Ownership Transfer",180,172,3,2.5,"Days","Good"),
-        P("p06","2080-81","Shrawan","e11","EMP-011","HODL-9","LM-WH-3-A","Goods SLA Delivery",95,95,2,2,"Days","On SLA"),
-        P("p07","2080-81","Bhadra","e2","EMP-002","HODL-1","LM-VEH-1","Vehicle Border Tracking",310,304,100,98,"%",""),
-        P("p08","2080-81","Bhadra","e2","EMP-002","HODL-1","LM-VEH-2-B","CC within 3 Days",310,295,3,2.5,"Days",""),
-        P("p09","2080-81","Bhadra","e4","EMP-004","HODL-3","LM-VEH-5-A","Registration 15 Days",295,279,15,16,"Days","Slight delay"),
-        P("p10","2080-81","Bhadra","e11","EMP-011","HODL-9","LM-WH-3-A","Goods SLA Delivery",88,72,2,2.8,"Days","Delayed"),
-        P("p11","2080-81","Ashwin","e2","EMP-002","HODL-1","LM-VEH-1","Vehicle Border Tracking",420,420,100,100,"%","100%"),
-        P("p12","2080-81","Ashwin","e2","EMP-002","HODL-1","LM-VEH-2-B","CC within 3 Days",420,409,3,2.3,"Days","Best month"),
-        P("p13","2080-81","Kartik","e2","EMP-002","HODL-1","LM-VEH-1","Vehicle Border Tracking",380,357,100,94,"%","4 missed"),
-        P("p14","2080-81","Kartik","e2","EMP-002","HODL-1","LM-VEH-2-B","CC within 3 Days",380,342,3,3.5,"Days","Over SLA"),
-        P("p15","2080-81","Kartik","e4","EMP-004","HODL-3","LM-VEH-5-A","Registration 15 Days",340,329,15,13,"Days","Good"),
-        P("p16","2080-81","Mangsir","e2","EMP-002","HODL-1","LM-VEH-1","Vehicle Border Tracking",350,340,100,97,"%",""),
-        P("p17","2080-81","Mangsir","e4","EMP-004","HODL-4","LM-VEH-6-B","Ownership Transfer",200,195,3,3,"Days","On target"),
-        P("p18","2080-81","Poush","e2","EMP-002","HODL-1","LM-VEH-1","Vehicle Border Tracking",280,258,100,92,"%","Year end"),
-        P("p19","2080-81","Poush","e11","EMP-011","HODL-9","LM-WH-3-A","Goods SLA Delivery",72,58,2,3,"Days","Holiday"),
-        P("p20","2081-82","Shrawan","e2","EMP-002","HODL-1","LM-VEH-1","Vehicle Border Tracking",410,398,100,97,"%",""),
-        P("p21","2081-82","Shrawan","e2","EMP-002","HODL-1","LM-VEH-2-B","CC within 3 Days",410,390,3,2.6,"Days",""),
-        P("p22","2081-82","Shrawan","e3","EMP-003","HODL-1","LM-VEH-2-S","CC Monitoring",260,248,3,2.9,"Days",""),
-        P("p23","2081-82","Shrawan","e4","EMP-004","HODL-3","LM-VEH-5-A","Registration 15 Days",380,370,15,13,"Days","Improved"),
-        P("p24","2081-82","Shrawan","e4","EMP-004","HODL-4","LM-VEH-6-B","Ownership Transfer",210,207,3,2.2,"Days","Best ever"),
-        P("p25","2081-82","Shrawan","e11","EMP-011","HODL-9","LM-WH-3-A","Goods SLA Delivery",105,103,2,1.8,"Days","Better"),
-        P("p26","2081-82","Bhadra","e2","EMP-002","HODL-1","LM-VEH-1","Vehicle Border Tracking",450,446,100,99,"%",""),
-        P("p27","2081-82","Bhadra","e2","EMP-002","HODL-1","LM-VEH-2-B","CC within 3 Days",450,436,3,2.4,"Days",""),
-        P("p28","2081-82","Bhadra","e4","EMP-004","HODL-3","LM-VEH-5-A","Registration 15 Days",400,395,15,12,"Days",""),
-        P("p29","2081-82","Ashwin","e2","EMP-002","HODL-1","LM-VEH-1","Vehicle Border Tracking",480,470,100,98,"%",""),
-        P("p30","2081-82","Ashwin","e2","EMP-002","HODL-1","LM-VEH-2-B","CC within 3 Days",480,458,3,2.7,"Days",""),
-        P("p31","2081-82","Ashwin","e4","EMP-004","HODL-4","LM-VEH-6-B","Ownership Transfer",220,218,3,2,"Days",""),
-        P("p32","2081-82","Kartik","e2","EMP-002","HODL-1","LM-VEH-1","Vehicle Border Tracking",390,374,100,96,"%",""),
-        P("p33","2081-82","Kartik","e11","EMP-011","HODL-9","LM-WH-3-A","Goods SLA Delivery",98,94,2,2.1,"Days","Slight over"),
-    ]
-    # Auto-populate loc from emp_locations before insert
-    enriched = []
-    for row in perf:
-        row = list(row)
-        if len(row) > 19 and not row[19]:
-            emp_code = row[5] if len(row) > 5 else ''
-            loc_name = db.execute(
-                """SELECT l.name FROM employees e
-                   JOIN emp_locations el ON el.emp_id=e.id
-                   JOIN locations l ON l.id=el.loc_id
-                   WHERE e.emp_code=? ORDER BY el.is_primary DESC LIMIT 1""",
-                (emp_code,)
-            ).fetchone()
-            row[19] = loc_name[0] if loc_name else ''
-        enriched.append(tuple(row))
-    perf = enriched
-    log_audit("PERF_IMPORT","perf","",str(len(perf))+" records imported")
-    db.executemany("INSERT OR IGNORE INTO perf VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", perf)
-    for fy in ["2080-81","2081-82"]: _upd_cache(db, fy)
+# When run as the server, take the app lock BEFORE touching any data (staged
+# restore, migrations), so a second process can never act on a live data dir.
+_APP_LOCK = None
+if __name__ == '__main__':
+    _APP_LOCK = dbcore.FileLock(CFG.APP_LOCK)
+    try:
+        _APP_LOCK.acquire(0)
+    except dbcore.LockHeld:
+        print(f'[STARTUP] app_running: another MPCP process holds {CFG.APP_LOCK}\n  fix: stop the other process',
+              file=sys.stderr)
+        raise SystemExit(1)
+bootstrap()
 
 # ── EMPLOYEES ──────────────────────────────────────────────────────────────
 def enrich_emp(e, db):
@@ -642,34 +538,149 @@ def enrich_emp(e, db):
     r.pop('photo', None)  # served via /api/employees/photos to keep list payload small
     return r
 
+def show_deleted():
+    """'Show deleted' toggle: dept_admin and above only."""
+    return request.args.get('include_deleted') in ('1', 'true') and perm.has('history.restore')
+
+
+def active_clause(alias=''):
+    return '' if show_deleted() else f' AND {alias}deleted_at IS NULL'
+
+
+def assert_unique(db, table, col, value, exclude_id=None, code='duplicate_ref'):
+    """Duplicate refs / codes are rejected with 409, naming the existing row."""
+    if not value:
+        return
+    row = db.execute(f"SELECT * FROM {table} WHERE {col}=? AND deleted_at IS NULL AND id IS NOT ?",
+                     (value, exclude_id)).fetchone()
+    if row:
+        label = row['name'] if 'name' in row.keys() else row['title']
+        kind = {'employees': 'Employee code', 'mps': 'MP ref', 'cps': 'CP ref'}[table]
+        raise ApiError(code, f"{kind} {value} already exists ({label}); edit it, or Restore it if deleted",
+                       value=value, existing_id=row['id'])
+    # a soft-deleted row may hold the same code or ref: allowed (partial unique index)
+
+
+_KINDS = {
+    'employee': ('employees', 'emp_code', "SELECT COUNT(*) FROM main.perf WHERE emp_id=?",
+                 [('mp_owners', 'emp_id'), ('cp_owners', 'emp_id'), ('emp_roles', 'emp_id'), ('emp_mps', 'emp_id'),
+                  ('emp_cps', 'emp_id'), ('emp_locations', 'emp_id'), ('location_employees', 'emp_id'),
+                  ('emp_sectors', 'emp_id')]),
+    'mp': ('mps', 'ref', "SELECT COUNT(*) FROM main.perf WHERE mp_id=? OR mp_ref=(SELECT ref FROM main.mps WHERE id=?)",
+           [('mp_owners', 'mp_id'), ('emp_mps', 'mp_id'), ('role_mps', 'mp_id')]),
+    'cp': ('cps', 'ref', "SELECT COUNT(*) FROM main.perf WHERE cp_id=? OR cp_ref=(SELECT ref FROM main.cps WHERE id=?)",
+           [('cp_owners', 'cp_id'), ('emp_cps', 'cp_id'), ('role_cps', 'cp_id')]),
+}
+
+
+def soft_delete(db, kind, ids, hard=False):
+    """Every delete path is a soft delete (1.3). Soft-deleted items disappear from
+    entry and master lists but stay resolvable in reports; owner links are kept
+    so Restore is lossless. Hard delete: master_admin only, only for an item with
+    no performance history, audited. Performance rows are never touched."""
+    table, label_col, hist_sql, junctions = _KINDS[kind]
+    u = current_user() or {}
+    if hard and not perm.has('hard.delete', u):
+        raise ApiError('forbidden_capability', 'Hard delete requires hard.delete (master_admin)',
+                       capability='hard.delete')
+    now = datetime.datetime.now().isoformat(timespec='seconds')
+    done = []
+    with atomic_with_master(db):
+        for item in ids:
+            row = db.execute(f'SELECT * FROM main.{table} WHERE id=?', (item,)).fetchone()
+            if not row:
+                continue
+            if hard:
+                n = db.execute(hist_sql, (item,) * hist_sql.count('?')).fetchone()[0]
+                if n:
+                    raise ApiError('has_history', f'{row[label_col]} has {n} performance rows; it can only be '
+                                   'soft-deleted', rows=n)
+                db.execute(f'DELETE FROM main.{table} WHERE id=?', (item,))
+                for t, c in junctions:
+                    db.execute(f'DELETE FROM main.{t} WHERE {c}=?', (item,))
+                action = f'{kind.upper()}_HARD_DELETE'
+            else:
+                if row['deleted_at']:
+                    continue
+                db.execute(f'UPDATE main.{table} SET deleted_at=?, deleted_by=? WHERE id=?',
+                           (now, u.get('username', ''), item))
+                if kind == 'mp':
+                    db.execute('UPDATE main.cascade_links SET active=0 WHERE subordinate_mp_id=?', (item,))
+                action = f'{kind.upper()}_DELETE'
+            log_audit(action, kind, item, f'{"Hard" if hard else "Soft"}-deleted {row[label_col]}', conn=db,
+                      dept_code=g.get('dept_code'), old=dict(row))
+            done.append(item)
+    return done
+
+
+def restore_item(db, kind, item):
+    table, label_col, _, _ = _KINDS[kind]
+    row = db.execute(f'SELECT * FROM {table} WHERE id=?', (item,)).fetchone()
+    if not row:
+        raise ApiError('not_found', f'{kind} {item} not found')
+    if not row['deleted_at']:
+        return {'ok': True, 'already_active': True}
+    if kind == 'employee' and row['transferred_to']:
+        raise ApiError('bad_request', f"{row['emp_code']} was transferred to {row['transferred_to']}; "
+                       'it cannot be restored here')
+    assert_unique(db, table, label_col, row[label_col], exclude_id=item,
+                  code='duplicate_emp_code' if kind == 'employee' else 'duplicate_ref')
+    with atomic_with_master(db):
+        db.execute(f'UPDATE main.{table} SET deleted_at=NULL, deleted_by=NULL WHERE id=?', (item,))
+        if kind == 'mp':
+            db.execute('UPDATE main.cascade_links SET active=1 WHERE subordinate_mp_id=?', (item,))
+        log_audit(f'{kind.upper()}_RESTORE', kind, item, f'Restored {row[label_col]}', conn=db,
+                  dept_code=g.get('dept_code'), old={'deleted_at': row['deleted_at']}, new={'deleted_at': None})
+    return {'ok': True}
+
+
+@app.route('/api/employees/<eid>/restore', methods=['POST'])
+def employee_restore(eid):
+    return jsonify(restore_item(get_db(), 'employee', eid))
+
+
+@app.route('/api/mps/<mid>/restore', methods=['POST'])
+def mp_restore(mid):
+    return jsonify(restore_item(get_db(), 'mp', mid))
+
+
+@app.route('/api/cps/<cid>/restore', methods=['POST'])
+def cp_restore(cid):
+    return jsonify(restore_item(get_db(), 'cp', cid))
+
+
 @app.route('/api/employees', methods=['GET','POST'])
 def employees_api():
     db = get_db()
     if request.method == 'GET':
-        return jsonify([enrich_emp(e, db) for e in db.execute("SELECT * FROM employees ORDER BY level,name")])
+        return jsonify([enrich_emp(e, db) for e in db.execute(
+            "SELECT * FROM employees WHERE 1=1" + active_clause() + " ORDER BY level,name")])
     d = request.json or {}
     missing = validate_required(d, 'name')
     if missing: return json_error(f"Missing: {', '.join(missing)}")
     eid = d.get('id') or uid()
-    code = d.get('emp_code','').strip()
-    if not code:
-        last = db.execute("SELECT emp_code FROM employees WHERE emp_code LIKE 'EMP-%' ORDER BY emp_code DESC LIMIT 1").fetchone()
-        try: num = int(last['emp_code'].split('-')[1])+1 if last else 1
-        except: num = 1
-        code = f"EMP-{num:03d}"
-    db.execute("INSERT OR REPLACE INTO employees VALUES(?,?,?,?,?,?,?,?,?)",
+    if db.execute('SELECT 1 FROM employees WHERE id=?', (eid,)).fetchone():
+        raise ApiError('duplicate_key', f'Employee id {eid} already exists; use PUT to edit it')
+    code = (d.get('emp_code') or '').strip() or mimp.next_emp_code(db)
+    assert_unique(db, 'employees', 'emp_code', code, code='duplicate_emp_code')
+    db.execute("INSERT INTO employees(id,emp_code,name,role,level,dept,manager_id,email,photo) VALUES(?,?,?,?,?,?,?,?,?)",
                (eid,code,d['name'],d.get('role',''),d.get('level',3),d.get('dept','Ops'),d.get('manager_id') or None,d.get('email',''),d.get('photo','')))
+    log_audit('EMP_CREATE', 'employee', eid, f"Created {d['name']} ({code})", new=d)
     # Save sector assignments
     try:
         db.execute("DELETE FROM emp_sectors WHERE emp_id=?", (eid,))
         for i, sid in enumerate(d.get('sector_ids', [])):
             db.execute("INSERT OR IGNORE INTO emp_sectors(emp_id,sector_id,is_primary) VALUES(?,?,?)", (eid, sid, 1 if i==0 else 0))
     except Exception: pass
-    # Save location assignments
+    # Save location assignments — keep both junction tables in sync
     try:
         db.execute("DELETE FROM emp_locations WHERE emp_id=?", (eid,))
         for i, lid2 in enumerate(d.get('loc_ids', [])):
             db.execute("INSERT OR IGNORE INTO emp_locations(emp_id,loc_id,is_primary) VALUES(?,?,?)", (eid, lid2, 1 if i==0 else 0))
+        # Sync location_employees (location-side table)
+        db.execute("DELETE FROM location_employees WHERE emp_id=?", (eid,))
+        for lid2 in d.get('loc_ids', []):
+            db.execute("INSERT OR IGNORE INTO location_employees(loc_id,emp_id) VALUES(?,?)", (lid2, eid))
     except Exception: pass
     db.commit()
     return jsonify({'id': eid, 'emp_code': code})
@@ -698,28 +709,31 @@ def employee_photo(eid):
 def employee_api(eid):
     db = get_db()
     if request.method == 'DELETE':
-        _emp_name = db.execute('SELECT name,emp_code FROM employees WHERE id=?',(eid,)).fetchone()
-        _emp_label = (_emp_name['name']+' ('+_emp_name['emp_code']+')') if _emp_name else eid
-        for t,c in [('employees','id'),('mp_owners','emp_id'),('cp_owners','emp_id'),
-                    ('emp_roles','emp_id'),('emp_mps','emp_id'),('emp_cps','emp_id')]:
-            db.execute(f"DELETE FROM {t} WHERE {c}=?", (eid,))
-        log_audit('EMP_DELETE','employee',eid,'Deleted: '+_emp_label)
-        db.commit()
-        return jsonify({'ok': True})
+        soft_delete(db, 'employee', [eid], hard=request.args.get('hard') == '1')
+        return jsonify({'ok': True, 'soft_deleted': request.args.get('hard') != '1'})
     d = request.json or {}
     # Read old record for audit diff
     _old_emp = db.execute('SELECT * FROM employees WHERE id=?',(eid,)).fetchone()
-    _old_emp = dict(_old_emp) if _old_emp else {}
+    if not _old_emp:
+        raise ApiError('emp_not_found', f'Employee {eid} not found')
+    _old_emp = dict(_old_emp)
+    if 'name' not in d:
+        return json_error('Missing: name')
+    new_code = (d.get('emp_code') or _old_emp.get('emp_code') or '').strip() or None
+    assert_unique(db, 'employees', 'emp_code', new_code, exclude_id=eid, code='duplicate_emp_code')
     db.execute("UPDATE employees SET emp_code=?,name=?,role=?,level=?,dept=?,manager_id=?,email=?,photo=? WHERE id=?",
-               (d.get('emp_code'),d['name'],d.get('role',''),d.get('level',3),d.get('dept','Ops'),d.get('manager_id') or None,d.get('email',''),d.get('photo',''),eid))
+               (new_code,d['name'],d.get('role',''),d.get('level',3),d.get('dept','Ops'),d.get('manager_id') or None,d.get('email',''),d.get('photo', _old_emp.get('photo') or ''),eid))
     # Update sector assignments
     db.execute("DELETE FROM emp_sectors WHERE emp_id=?", (eid,))
     for i, sid in enumerate(d.get('sector_ids', [])):
         db.execute("INSERT OR IGNORE INTO emp_sectors(emp_id,sector_id,is_primary) VALUES(?,?,?)", (eid, sid, 1 if i==0 else 0))
-    # Update location assignments
+    # Update location assignments — keep both junction tables in sync
     db.execute("DELETE FROM emp_locations WHERE emp_id=?", (eid,))
     for i, lid2 in enumerate(d.get('loc_ids', [])):
         db.execute("INSERT OR IGNORE INTO emp_locations(emp_id,loc_id,is_primary) VALUES(?,?,?)", (eid, lid2, 1 if i==0 else 0))
+    db.execute("DELETE FROM location_employees WHERE emp_id=?", (eid,))
+    for lid2 in d.get('loc_ids', []):
+        db.execute("INSERT OR IGNORE INTO location_employees(loc_id,emp_id) VALUES(?,?)", (lid2, eid))
     db.commit()
     # Build diff for audit
     _diffs=[]
@@ -739,18 +753,39 @@ def emp_links(eid):
             'mp_ids':   [r['mp_id']   for r in db.execute("SELECT mp_id FROM emp_mps WHERE emp_id=?",   (eid,))],
             'cp_ids':   [r['cp_id']   for r in db.execute("SELECT cp_id FROM emp_cps WHERE emp_id=?",   (eid,))]})
     d = request.json or {}
+
+    # Collect OLD ownership so we can clean up mp_owners/cp_owners on removal
+    old_mp_ids = {r['mp_id'] for r in db.execute("SELECT mp_id FROM emp_mps WHERE emp_id=?", (eid,))}
+    old_cp_ids = {r['cp_id'] for r in db.execute("SELECT cp_id FROM emp_cps WHERE emp_id=?", (eid,))}
+
     for t in ['emp_roles','emp_mps','emp_cps']:
         db.execute(f"DELETE FROM {t} WHERE emp_id=?", (eid,))
+
+    new_mp_ids = set()
+    new_cp_ids = set()
+
+    # Save role memberships (just the role link — do NOT auto-expand to MPs/CPs)
+    # The explicit mp_ids/cp_ids from the UI are the source of truth.
+    # This allows users to assign a role but exclude individual MPs or CPs.
     for rid in d.get('role_ids',[]):
-        db.execute("INSERT OR IGNORE INTO emp_roles VALUES(?,?)", (eid, rid))
-        for mid in [r['mp_id'] for r in db.execute("SELECT mp_id FROM role_mps WHERE role_id=?", (rid,))]:
-            db.execute("INSERT OR IGNORE INTO emp_mps VALUES(?,?)", (eid, mid))
-            db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (mid, eid))
-        for cid in [r['cp_id'] for r in db.execute("SELECT cp_id FROM role_cps WHERE role_id=?", (rid,))]:
-            db.execute("INSERT OR IGNORE INTO emp_cps VALUES(?,?)", (eid, cid))
-            db.execute("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", (cid, eid))
-    for mid in d.get('mp_ids',[]): db.execute("INSERT OR IGNORE INTO emp_mps VALUES(?,?)", (eid, mid)); db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (mid, eid))
-    for cid in d.get('cp_ids',[]): db.execute("INSERT OR IGNORE INTO emp_cps VALUES(?,?)", (eid, cid)); db.execute("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", (cid, eid))
+        db.execute("INSERT OR IGNORE INTO emp_roles(emp_id,role_id) VALUES(?,?)", (eid, rid))
+
+    # Explicit MP/CP lists sent by the client are authoritative
+    for mid in d.get('mp_ids',[]):
+        db.execute("INSERT OR IGNORE INTO emp_mps(emp_id,mp_id) VALUES(?,?)", (eid, mid))
+        db.execute("INSERT OR IGNORE INTO mp_owners(mp_id,emp_id) VALUES(?,?)", (mid, eid))
+        new_mp_ids.add(mid)
+    for cid in d.get('cp_ids',[]):
+        db.execute("INSERT OR IGNORE INTO emp_cps(emp_id,cp_id) VALUES(?,?)", (eid, cid))
+        db.execute("INSERT OR IGNORE INTO cp_owners(cp_id,emp_id) VALUES(?,?)", (cid, eid))
+        new_cp_ids.add(cid)
+
+    # Remove from mp_owners/cp_owners for anything no longer in the explicit list
+    for mid in old_mp_ids - new_mp_ids:
+        db.execute("DELETE FROM mp_owners WHERE mp_id=? AND emp_id=?", (mid, eid))
+    for cid in old_cp_ids - new_cp_ids:
+        db.execute("DELETE FROM cp_owners WHERE cp_id=? AND emp_id=?", (cid, eid))
+
     db.commit()
     return jsonify({'ok': True})
 
@@ -780,63 +815,36 @@ def employees_template():
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         headers={'Content-Disposition':'attachment;filename=employee_import_template.xlsx'})
 
+# ── row cap shared by the legacy perf imports (C.10 E23) ─────────────────────
+def _row_cap(n):
+    from services.import_readers import limits
+    cap = limits()['max_rows']
+    if n > cap:
+        raise ApiError('file_too_large', f'The file has {n} rows, over the limit of {cap} (MPCP_IMPORT_MAX_ROWS)',
+                       status=413, limit=cap, actual=n, env_var='MPCP_IMPORT_MAX_ROWS')
+
+
+def _legacy_master_import(kind):
+    """The old one-request master upload routes, now thin wrappers over the import
+    engine (DM-1): same URL and response shape, plus batch history and undo."""
+    f = request.files.get('file')
+    if not f or not f.filename: return json_error('No file')
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in ('.xlsx', '.xlsm', '.csv'):
+        raise ApiError('file_type', f"Unsupported file type '{ext or '(none)'}'; upload .xlsx or .csv")
+    db = get_db()
+    tmp = _save_upload(f, ext)
+    try:
+        return jsonify(mimp.run_legacy(db, _master_conn(), CFG, current_user(), kind, tmp, f.filename, MASTER_DB))
+    finally:
+        _drop_upload(tmp)
+
+
 @app.route('/api/employees/import', methods=['POST'])
 def import_employees():
-    f = request.files.get('file')
-    if not f: return json_error('No file')
-    db = get_db()
-    ext = f.filename.lower().split('.')[-1]
-    imported = 0; errors = []; rows = []
-    if ext in ('xlsx','xls'):
-        if not HAS_OPENPYXL: return json_error('pip install openpyxl')
-        wb = openpyxl.load_workbook(f, data_only=True); ws = wb.active
-        hdrs = [str(c.value or '').strip().lower() for c in next(ws.iter_rows(min_row=1,max_row=1))]
-        def col(n,al=[]): return next((hdrs.index(a) for a in [n]+al if a in hdrs), None)
-        ci=col('emp_code',['code']); cn=col('name',['full name'])
-        cr=col('role',['designation']); cl=col('level')
-        cd=col('department',['dept']); cm=col('manager_code',['manager code'])
-        ce=col('email',['email address'])
-        for i,row in enumerate(ws.iter_rows(min_row=3,values_only=True),3):
-            try:
-                name = str(row[cn] or '').strip() if cn is not None else ''
-                if not name or name.startswith('←'): continue
-                rows.append({'emp_code':str(row[ci] or '').strip() if ci is not None else '',
-                             'name':name,'role':str(row[cr] or '') if cr is not None else '',
-                             'level':int(row[cl] or 3) if cl is not None else 3,
-                             'dept':str(row[cd] or 'Ops') if cd is not None else 'Ops',
-                             'manager_code':str(row[cm] or '').strip() if cm is not None else '',
-                             'email':str(row[ce] or '') if ce is not None else ''})
-            except Exception as e: errors.append(f"Row {i}: {e}")
-    else:
-        text = f.read().decode('utf-8-sig'); reader = csv.DictReader(io.StringIO(text))
-        for row in reader:
-            name = (row.get('Name','') or row.get('name','')).strip()
-            if not name: continue
-            rows.append({'emp_code':(row.get('Emp_Code','') or row.get('emp_code','')).strip(),
-                         'name':name,'role':row.get('Role',''),'level':int(row.get('Level',3) or 3),
-                         'dept':row.get('Department','Ops') or 'Ops',
-                         'manager_code':(row.get('Manager_Code','') or row.get('manager_code','')).strip(),
-                         'email':row.get('Email','') or ''})
-    id_map = {}
-    for r in rows:
-        code = r['emp_code']
-        if not code:
-            last = db.execute("SELECT emp_code FROM employees WHERE emp_code LIKE 'EMP-%' ORDER BY emp_code DESC LIMIT 1").fetchone()
-            try: num = int(last['emp_code'].split('-')[1])+1 if last else 1
-            except: num = 1
-            code = f"EMP-{num:03d}"
-        eid = uid()
-        db.execute("INSERT OR REPLACE INTO employees VALUES(?,?,?,?,?,?,?,?,?)",
-                   (eid,code,r['name'],r['role'],r['level'],r['dept'],None,r['email'],''))
-        id_map[code] = eid; imported += 1
-    for r in rows:
-        mc = r['manager_code']
-        if mc and mc in id_map:
-            code = r['emp_code'] or list(id_map.keys())[-1]
-            eid  = id_map.get(code); mid = id_map.get(mc)
-            if eid and mid: db.execute("UPDATE employees SET manager_id=? WHERE id=?", (mid, eid))
-    db.commit()
-    return jsonify({'imported': imported, 'errors': errors[:10]})
+    """Upsert employees on emp_code (B.2): blank cells keep stored values, #CLEAR clears,
+    unknown manager codes reject the row, the template's example rows are skipped."""
+    return _legacy_master_import('employees')
 
 # ── MPs ────────────────────────────────────────────────────────────────────
 def enrich_mp(m, db):
@@ -845,86 +853,69 @@ def enrich_mp(m, db):
     r['pct'] = round(r['kpi_c']/r['kpi_total']*100,1) if r['kpi_total'] else None
     return r
 
+def _save_owners(db, kind, item_id, owner_ids):
+    db.execute(f"DELETE FROM {kind}_owners WHERE {kind}_id=?", (item_id,))
+    for eid in owner_ids or []:
+        db.execute(f"INSERT OR IGNORE INTO {kind}_owners({kind}_id,emp_id) VALUES(?,?)", (item_id, eid))
+
+
+def _diff(old, new, fields):
+    out = []
+    for k, lbl in fields:
+        ov, nv = str(old.get(k, '') if old else ''), str(new.get(k, ''))
+        if ov != nv:
+            out.append(f'{lbl}: {ov} -> {nv}')
+    return '; '.join(out)
+
+
 @app.route('/api/mps', methods=['GET','POST'])
 def mps_api():
     db = get_db()
     if request.method == 'GET':
-        return jsonify([enrich_mp(m, db) for m in db.execute("SELECT * FROM mps ORDER BY ref")])
+        return jsonify([enrich_mp(m, db) for m in db.execute("SELECT * FROM mps WHERE 1=1" + active_clause() + " ORDER BY ref")])
     d = request.json or {}
     missing = validate_required(d, 'ref', 'title')
     if missing: return json_error(f"Missing: {', '.join(missing)}")
     mid = d.get('id') or uid()
-    log_audit("MP_SAVE","mp",mid,"Saved MP "+str(mid))
-    db.execute("INSERT OR REPLACE INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total) VALUES(?,?,?,?,?,?,?,?)",
-               (mid,d['ref'],d['title'],d.get('target',''),d.get('freq','Monthly'),d.get('kpi_c',0),d.get('kpi_nc',0),d.get('kpi_total',0)))
-    db.execute("DELETE FROM mp_owners WHERE mp_id=?", (mid,))
-    for eid in d.get('owner_ids',[]): db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (mid, eid))
+    if db.execute('SELECT 1 FROM mps WHERE id=?', (mid,)).fetchone():
+        raise ApiError('duplicate_key', f'MP id {mid} already exists; use PUT to edit it')
+    assert_unique(db, 'mps', 'ref', d['ref'].strip())
+    db.execute("INSERT INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total) VALUES(?,?,?,?,?,?,?,?)",
+               (mid,d['ref'].strip(),d['title'],d.get('target',''),d.get('freq','Monthly'),d.get('kpi_c',0),d.get('kpi_nc',0),d.get('kpi_total',0)))
+    _save_owners(db, 'mp', mid, d.get('owner_ids'))
+    asg.snapshot(db, 'mp', mid, (current_user() or {}).get('username', ''), 'created')
     db.commit()
+    log_audit('MP_CREATE', 'mp', mid, f"Created MP {d['ref']}", new=d)
     return jsonify({'id': mid})
 
 @app.route('/api/mps/<mid>', methods=['PUT','DELETE'])
 def mp_api(mid):
     db = get_db()
     if request.method == 'DELETE':
-        _mp = db.execute('SELECT ref,title FROM mps WHERE id=?',(mid,)).fetchone()
-        _mp_label = (_mp['ref']+' — '+_mp['title']) if _mp else mid
-        log_audit('MP_DELETE','mp',mid,'Deleted MP: '+_mp_label)
-        db.execute("DELETE FROM mps WHERE id=?", (mid,))
-        db.execute("DELETE FROM mp_owners WHERE mp_id=?", (mid,))
-        db.commit()
+        soft_delete(db, 'mp', [mid], hard=request.args.get('hard') == '1')
         return jsonify({'ok': True})
     d = request.json or {}
-    _old_mp = db.execute('SELECT * FROM mps WHERE id=?',(mid,)).fetchone()
-    _old_mp = dict(_old_mp) if _old_mp else {}
-    _mp_diffs=[]
-    for _k,_lbl in [('ref','Ref'),('title','Title'),('target','Target'),('freq','Frequency')]:
-        _ov=str(_old_mp.get(_k,'')); _nv=str(d.get(_k,''))
-        if _ov!=_nv: _mp_diffs.append(_lbl+': '+_ov+' → '+_nv)
-    log_audit('MP_UPDATE','mp',mid,'; '.join(_mp_diffs) if _mp_diffs else 'MP updated')
+    old = db.execute('SELECT * FROM mps WHERE id=?', (mid,)).fetchone()
+    if not old:
+        raise ApiError('not_found', f'MP {mid} not found')
+    old = dict(old)
+    missing = validate_required(d, 'ref', 'title')
+    if missing: return json_error(f"Missing: {', '.join(missing)}")
+    assert_unique(db, 'mps', 'ref', d['ref'].strip(), exclude_id=mid)
     db.execute("UPDATE mps SET ref=?,title=?,target=?,freq=?,kpi_c=?,kpi_nc=?,kpi_total=? WHERE id=?",
-               (d['ref'],d['title'],d.get('target',''),d.get('freq','Monthly'),d.get('kpi_c',0),d.get('kpi_nc',0),d.get('kpi_total',0),mid))
-    db.execute("DELETE FROM mp_owners WHERE mp_id=?", (mid,))
-    for eid in d.get('owner_ids',[]): db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (mid, eid))
+               (d['ref'].strip(),d['title'],d.get('target',''),d.get('freq','Monthly'),d.get('kpi_c',0),d.get('kpi_nc',0),d.get('kpi_total',0),mid))
+    if 'owner_ids' in d:
+        _save_owners(db, 'mp', mid, d.get('owner_ids'))
+    asg.snapshot(db, 'mp', mid, (current_user() or {}).get('username', ''), d.get('reason', 'edited'), before=old)
     db.commit()
+    log_audit('MP_UPDATE', 'mp', mid, _diff(old, d, [('ref','Ref'),('title','Title'),('target','Target'),('freq','Frequency')]) or 'MP updated',
+              old=old, new=d, reason=d.get('reason', ''))
     return jsonify({'ok': True})
 
 @app.route('/api/mps/import_excel', methods=['POST'])
 def import_mps_excel():
-    if not HAS_OPENPYXL: return json_error('pip install openpyxl')
-    f = request.files.get('file')
-    if not f: return json_error('No file')
-    db = get_db(); wb = openpyxl.load_workbook(f, data_only=True); ws = wb.active
-    hdrs = [str(c.value or '').strip().lower() for c in next(ws.iter_rows(min_row=1,max_row=1))]
-    def col(n,al=[]): return next((hdrs.index(a) for a in [n]+al if a in hdrs), None)
-    ci=col('ref',['mp ref','mp_ref']); ct=col('title',['managing point'])
-    cta=col('target',['sla']); cf=col('frequency',['freq']); ctot=col('kpi_total',['total'])
-    cc=col('kpi_c',['compliant','c']); cnc=col('kpi_nc',['non_compliant','nc'])
-    co=col('owner_codes',['owners','employee codes'])
-    code_map = {r['emp_code']:r['id'] for r in db.execute("SELECT id,emp_code FROM employees WHERE emp_code IS NOT NULL")}
-    imp = 0; errs = []
-    for i,row in enumerate(ws.iter_rows(min_row=2,values_only=True),2):
-        try:
-            ref = str(row[ci] or '').strip() if ci is not None else ''
-            if not ref: continue
-            title=str(row[ct] or '') if ct is not None else ''
-            tgt=str(row[cta] or '') if cta is not None else ''
-            freq=str(row[cf] or 'Monthly') if cf is not None else 'Monthly'
-            tot=int(row[ctot] or 0) if ctot is not None else 0
-            cv=int(row[cc] or 0) if cc is not None else 0
-            nv=int(row[cnc] or 0) if cnc is not None else 0
-            ex = db.execute("SELECT id FROM mps WHERE ref=?", (ref,)).fetchone()
-            mid = ex['id'] if ex else uid()
-            db.execute("INSERT OR REPLACE INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total) VALUES(?,?,?,?,?,?,?,?)", (mid,ref,title,tgt,freq,cv,nv,tot))
-            if co is not None and row[co]:
-                codes = [x.strip() for x in str(row[co]).split(',') if x.strip()]
-                db.execute("DELETE FROM mp_owners WHERE mp_id=?", (mid,))
-                for code in codes:
-                    eid = code_map.get(code)
-                    if eid: db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (mid, eid))
-            imp += 1
-        except Exception as e: errs.append(f"Row {i}: {e}")
-    db.commit()
-    return jsonify({'imported': imp, 'errors': errs})
+    """Upsert MPs on ref (B.2) through the import engine; Owner_Codes replace owners as before."""
+    return _legacy_master_import('mps')
 
 @app.route('/api/mps/template_excel')
 def mp_excel_template():
@@ -946,73 +937,62 @@ def enrich_cp(c, db):
 def cps_api():
     db = get_db()
     if request.method == 'GET':
-        return jsonify([enrich_cp(c, db) for c in db.execute("SELECT * FROM cps ORDER BY ref")])
+        if request.args.get('deleted_refs') == '1':
+            # refs of soft-deleted CPs, so reports can tag them "Deleted <date>"
+            return jsonify(R(db.execute("SELECT ref, deleted_at FROM cps WHERE deleted_at IS NOT NULL").fetchall()))
+        return jsonify([enrich_cp(c, db) for c in db.execute("SELECT * FROM cps WHERE 1=1" + active_clause() + " ORDER BY ref")])
     d = request.json or {}
     missing = validate_required(d, 'ref', 'title')
     if missing: return json_error(f"Missing: {', '.join(missing)}")
     cid = d.get('id') or uid()
-    log_audit("CP_SAVE","cp",cid,"Saved CP "+str(cid))
-    db.execute("INSERT OR REPLACE INTO cps(id,ref,title,target,freq,source,mp_id) VALUES(?,?,?,?,?,?,?)",
-               (cid,d['ref'],d['title'],d.get('target',''),d.get('freq','Daily'),d.get('source',''),d.get('mp_id','')))
-    db.execute("DELETE FROM cp_owners WHERE cp_id=?", (cid,))
-    for eid in d.get('owner_ids',[]): db.execute("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", (cid, eid))
+    if db.execute('SELECT 1 FROM cps WHERE id=?', (cid,)).fetchone():
+        raise ApiError('duplicate_key', f'CP id {cid} already exists; use PUT to edit it')
+    assert_unique(db, 'cps', 'ref', d['ref'].strip())
+    db.execute("INSERT INTO cps(id,ref,title,target,freq,source,mp_id) VALUES(?,?,?,?,?,?,?)",
+               (cid,d['ref'].strip(),d['title'],d.get('target',''),d.get('freq','Daily'),d.get('source',''),d.get('mp_id','')))
+    _save_owners(db, 'cp', cid, d.get('owner_ids'))
+    asg.snapshot(db, 'cp', cid, (current_user() or {}).get('username', ''), 'created')
     db.commit()
+    log_audit('CP_CREATE', 'cp', cid, f"Created CP {d['ref']}", new=d)
     return jsonify({'id': cid})
 
 @app.route('/api/cps/<cid>', methods=['PUT','DELETE'])
 def cp_api(cid):
     db = get_db()
     if request.method == 'DELETE':
-        log_audit("CP_DELETE","cp",cid,"Deleted CP "+str(cid))
-        db.execute("DELETE FROM cps WHERE id=?", (cid,))
-        db.execute("DELETE FROM cp_owners WHERE cp_id=?", (cid,))
-        db.commit()
+        # D21: deleting a CP never deletes its performance history
+        soft_delete(db, 'cp', [cid], hard=request.args.get('hard') == '1')
         return jsonify({'ok': True})
     d = request.json or {}
+    old = db.execute('SELECT * FROM cps WHERE id=?', (cid,)).fetchone()
+    if not old:
+        raise ApiError('cp_not_found', f'CP {cid} not found')
+    old = dict(old)
+    missing = validate_required(d, 'ref', 'title')
+    if missing: return json_error(f"Missing: {', '.join(missing)}")
+    assert_unique(db, 'cps', 'ref', d['ref'].strip(), exclude_id=cid)
     db.execute("UPDATE cps SET ref=?,title=?,target=?,freq=?,source=?,mp_id=? WHERE id=?",
-               (d['ref'],d['title'],d.get('target',''),d.get('freq','Daily'),d.get('source',''),d.get('mp_id',''),cid))
-    db.execute("DELETE FROM cp_owners WHERE cp_id=?", (cid,))
-    for eid in d.get('owner_ids',[]): db.execute("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", (cid, eid))
+               (d['ref'].strip(),d['title'],d.get('target',''),d.get('freq','Daily'),d.get('source',''),d.get('mp_id',''),cid))
+    if 'owner_ids' in d:
+        _save_owners(db, 'cp', cid, d.get('owner_ids'))
+    asg.snapshot(db, 'cp', cid, (current_user() or {}).get('username', ''), d.get('reason', 'edited'), before=old)
     db.commit()
+    log_audit('CP_UPDATE', 'cp', cid, _diff(old, d, [('ref','Ref'),('title','Title'),('target','Target'),('freq','Frequency'),('mp_id','MP')]) or 'CP updated',
+              old=old, new=d, reason=d.get('reason', ''))
     return jsonify({'ok': True})
+
+
+@app.route('/api/<kind>s/<item_id>/versions')
+def item_versions(kind, item_id):
+    if kind not in ('mp', 'cp'):
+        raise ApiError('not_found', 'Unknown item type')
+    return jsonify(asg.versions(get_db(), kind, item_id))
 
 @app.route('/api/cps/import_excel', methods=['POST'])
 def import_cps_excel():
-    if not HAS_OPENPYXL: return json_error('pip install openpyxl')
-    f = request.files.get('file')
-    if not f: return json_error('No file')
-    db = get_db(); wb = openpyxl.load_workbook(f, data_only=True); ws = wb.active
-    hdrs = [str(c.value or '').strip().lower() for c in next(ws.iter_rows(min_row=1,max_row=1))]
-    def col(n,al=[]): return next((hdrs.index(a) for a in [n]+al if a in hdrs), None)
-    ci=col('ref',['cp ref']); ct=col('title',['checking point'])
-    cta=col('target',['sla']); cf=col('frequency',['freq']); cs=col('source',['report source'])
-    cmpr=col('mp_ref',['mp ref']); co=col('owner_codes',['owners'])
-    code_map = {r['emp_code']:r['id'] for r in db.execute("SELECT id,emp_code FROM employees WHERE emp_code IS NOT NULL")}
-    mp_map   = {r['ref']:r['id'] for r in db.execute("SELECT id,ref FROM mps")}
-    imp = 0; errs = []
-    for i,row in enumerate(ws.iter_rows(min_row=2,values_only=True),2):
-        try:
-            ref = str(row[ci] or '').strip() if ci is not None else ''
-            if not ref: continue
-            title=str(row[ct] or '') if ct is not None else ''
-            tgt=str(row[cta] or '') if cta is not None else ''
-            freq=str(row[cf] or 'Daily') if cf is not None else 'Daily'
-            src=str(row[cs] or '') if cs is not None else ''
-            mpref=str(row[cmpr] or '') if cmpr is not None else ''
-            mp_id=mp_map.get(mpref,'')
-            ex = db.execute("SELECT id FROM cps WHERE ref=?", (ref,)).fetchone()
-            cid = ex['id'] if ex else uid()
-            db.execute("INSERT OR REPLACE INTO cps(id,ref,title,target,freq,source,mp_id) VALUES(?,?,?,?,?,?,?)", (cid,ref,title,tgt,freq,src,mp_id))
-            if co is not None and row[co]:
-                codes = [x.strip() for x in str(row[co]).split(',') if x.strip()]
-                db.execute("DELETE FROM cp_owners WHERE cp_id=?", (cid,))
-                for code in codes:
-                    eid = code_map.get(code)
-                    if eid: db.execute("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", (cid, eid))
-            imp += 1
-        except Exception as e: errs.append(f"Row {i}: {e}")
-    db.commit()
-    return jsonify({'imported': imp, 'errors': errs})
+    """Upsert CPs on ref (B.2) through the import engine: an unknown MP_Ref rejects the row
+    and never detaches the CP; Owner_Codes replace owners as before."""
+    return _legacy_master_import('cps')
 
 @app.route('/api/cps/template_excel')
 def cp_excel_template():
@@ -1044,8 +1024,8 @@ def roles_api():
                (rid,d['code'],d['name'],d.get('description',''),d.get('color','#1d4ed8')))
     db.execute("DELETE FROM role_mps WHERE role_id=?", (rid,))
     db.execute("DELETE FROM role_cps WHERE role_id=?", (rid,))
-    for mid in d.get('mp_ids',[]): db.execute("INSERT OR IGNORE INTO role_mps VALUES(?,?)", (rid, mid))
-    for cid in d.get('cp_ids',[]): db.execute("INSERT OR IGNORE INTO role_cps VALUES(?,?)", (rid, cid))
+    for mid in d.get('mp_ids',[]): db.execute("INSERT OR IGNORE INTO role_mps(role_id,mp_id) VALUES(?,?)", (rid, mid))
+    for cid in d.get('cp_ids',[]): db.execute("INSERT OR IGNORE INTO role_cps(role_id,cp_id) VALUES(?,?)", (rid, cid))
     db.commit()
     return jsonify({'id': rid})
 
@@ -1062,8 +1042,8 @@ def role_api(rid):
                (d['code'],d['name'],d.get('description',''),d.get('color','#1d4ed8'),rid))
     db.execute("DELETE FROM role_mps WHERE role_id=?", (rid,))
     db.execute("DELETE FROM role_cps WHERE role_id=?", (rid,))
-    for mid in d.get('mp_ids',[]): db.execute("INSERT OR IGNORE INTO role_mps VALUES(?,?)", (rid, mid))
-    for cid in d.get('cp_ids',[]): db.execute("INSERT OR IGNORE INTO role_cps VALUES(?,?)", (rid, cid))
+    for mid in d.get('mp_ids',[]): db.execute("INSERT OR IGNORE INTO role_mps(role_id,mp_id) VALUES(?,?)", (rid, mid))
+    for cid in d.get('cp_ids',[]): db.execute("INSERT OR IGNORE INTO role_cps(role_id,cp_id) VALUES(?,?)", (rid, cid))
     db.commit()
     return jsonify({'ok': True})
 
@@ -1114,12 +1094,12 @@ def cascade_links_api():
                 sub_mp_id = uid()
                 db.execute('INSERT INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total) VALUES(?,?,?,?,?,?,?,?)',
                            (sub_mp_id,new_ref,new_title,(cp['target'] or ''),(cp['freq'] or 'Monthly'),0,0,0))
-                db.execute('INSERT OR IGNORE INTO mp_owners VALUES(?,?)',
+                db.execute('INSERT OR IGNORE INTO mp_owners(mp_id,emp_id) VALUES(?,?)',
                            (sub_mp_id, d['subordinate_emp_id']))
             auto_created = 1
 
     link_id = uid()
-    db.execute('INSERT INTO cascade_links VALUES(?,?,?,?,?,?,?)',
+    db.execute('INSERT INTO cascade_links(id,superior_emp_id,superior_cp_id,subordinate_emp_id,subordinate_mp_id,auto_created,created_at) VALUES(?,?,?,?,?,?,?)',
                (link_id, d['superior_emp_id'], d['superior_cp_id'],
                 d['subordinate_emp_id'], sub_mp_id, auto_created,
                 datetime.datetime.now().isoformat()))
@@ -1172,46 +1152,110 @@ def cache_api():
             res.append(item)
         return jsonify(res)
     d  = request.json or {}
-    fy = d.get('fy','').strip()
+    fy = (d.get('fy') or '').strip()
     if not fy: return json_error('FY required')
+    if not cal.valid_fy(fy):
+        raise ApiError('bad_request', f"'{fy}' is not a valid FY (for example 2083-84)")
     now = datetime.datetime.now().isoformat()
-    db.execute("INSERT OR IGNORE INTO perf_cache VALUES(?,?,?,?,?,?)",
+    db.execute("INSERT OR IGNORE INTO perf_cache(fy,label,record_count,created_at,updated_at,locked) VALUES(?,?,?,?,?,?)",
                (fy, d.get('label', f"FY {fy}"), 0, now, now, 0))
     db.commit()
+    log_audit('FY_CREATE', 'fy', fy, f'Created FY {fy}')
     return jsonify({'ok': True})
+
+
+def _refuse_dataset_rows(db, rows):
+    """C.10 E18: a bulk or whole-FY delete that would touch a dataset-fed row is
+    refused as a whole, naming the datasets."""
+    names = set()
+    for r in rows:
+        try:
+            subs.assert_not_dataset_fed(db, row=r)
+        except ApiError as e:
+            names.add(e.details.get('dataset'))
+    if names:
+        raise ApiError('dataset_fed_cp', f"These results are filled from dataset(s) {', '.join(sorted(names))}; "
+                       'nothing was deleted. Deactivate the dataset first, or narrow the selection.',
+                       status=409, datasets=sorted(names))
+
+
+def _whole_fy_delete(fy, drop_cache_row):
+    """1.3 / 1.8 whole-FY rule shared by clear_cache, delete_cache and
+    perf_bulk_delete_fy: fy.delete, an unlocked FY, a typed confirmation, a
+    backup taken in the same request (abort if it fails) and an audit row."""
+    db = get_db()
+    row = db.execute("SELECT * FROM perf_cache WHERE fy=?", (fy,)).fetchone()
+    if not row and drop_cache_row:
+        raise ApiError('fy_not_found', f'FY {fy} not found')
+    subs.assert_writable(db, fy, current_user())
+    _refuse_dataset_rows(db, db.execute("SELECT * FROM main.perf WHERE fy=?", (fy,)).fetchall())
+    require_confirm(fy)
+    n = db.execute("SELECT COUNT(*) FROM perf WHERE fy=?", (fy,)).fetchone()[0]
+    backup_id = take_backup('pre-delete', f'before deleting FY {fy} in {g.dept_code}')
+    with atomic_with_master(db):
+        subs.assert_writable(db, fy, current_user())
+        db.execute("DELETE FROM main.perf WHERE fy=?", (fy,))
+        if drop_cache_row:
+            db.execute("DELETE FROM main.perf_cache WHERE fy=?", (fy,))
+        else:
+            subs.update_cache(db, fy)
+        log_audit('FY_DELETE', 'fy', fy, f'Deleted {n} perf rows for FY {fy}', conn=db, dept_code=g.dept_code,
+                  old={'rows': n}, new={'backup_id': backup_id}, reason=(request.get_json(silent=True) or {}).get('reason', ''))
+    return {'deleted': n, 'fy': fy, 'backup_id': backup_id}
+
 
 @app.route('/api/cache/<fy>/clear', methods=['POST'])
 def clear_cache(fy):
-    db  = get_db()
-    row = db.execute("SELECT locked FROM perf_cache WHERE fy=?", (fy,)).fetchone()
-    if not row: return json_error('FY not found', 404)
-    if row['locked']: return json_error('FY is locked', 400)
-    db.execute("DELETE FROM perf WHERE fy=?", (fy,))
-    _upd_cache(db, fy)
-    db.commit()
-    return jsonify({'cleared': True, 'fy': fy})
+    out = _whole_fy_delete(fy, drop_cache_row=False)
+    out['cleared'] = True
+    return jsonify(out)
 
 @app.route('/api/cache/<fy>/lock', methods=['POST'])
 def toggle_lock(fy):
     db  = get_db()
     row = db.execute("SELECT locked FROM perf_cache WHERE fy=?", (fy,)).fetchone()
-    if not row: return json_error('Not found', 404)
-    nl  = 0 if row['locked'] else 1
-    db.execute("UPDATE perf_cache SET locked=? WHERE fy=?", (nl, fy))
-    db.commit()
-    return jsonify({'locked': bool(nl)})
+    if not row: raise ApiError('fy_not_found', f'FY {fy} not found')
+    d = request.get_json(silent=True) or {}
+    reason = (d.get('reason') or '').strip()
+    if not reason:
+        raise ApiError('bad_request', 'A reason is required to lock or unlock an FY')
+    want = d.get('locked')
+    nl = (1 if want else 0) if want is not None else (0 if row['locked'] else 1)
+    u = current_user() or {}
+    now = datetime.datetime.now().isoformat(timespec='seconds')
+    with atomic_with_master(db):
+        db.execute("UPDATE main.perf_cache SET locked=?, locked_by=?, locked_at=?, lock_reason=? WHERE fy=?",
+                   (nl, u.get('full_name', '') if nl else '', now if nl else '', reason if nl else '', fy))
+        db.execute("INSERT INTO main.fy_lock_history(fy,locked,by_user,at,reason) VALUES(?,?,?,?,?)",
+                   (fy, nl, u.get('full_name', ''), now, reason))
+        log_audit('FY_LOCK' if nl else 'FY_UNLOCK', 'fy', fy, f"FY {fy} {'locked' if nl else 'unlocked'}: {reason}",
+                  conn=db, dept_code=g.dept_code, old={'locked': row['locked']}, new={'locked': nl}, reason=reason)
+    return jsonify({'locked': bool(nl), 'fy': fy})
+
+
+@app.route('/api/cache/<fy>/lock_history')
+def fy_lock_history(fy):
+    db = get_db()
+    return jsonify(R(db.execute("SELECT * FROM fy_lock_history WHERE fy=? ORDER BY id DESC", (fy,)).fetchall()))
 
 @app.route('/api/cache/<fy>', methods=['DELETE'])
 def delete_cache(fy):
-    db  = get_db()
-    row = db.execute("SELECT locked FROM perf_cache WHERE fy=?", (fy,)).fetchone()
-    if row and row['locked']: return json_error('Locked', 400)
-    db.execute("DELETE FROM perf WHERE fy=?", (fy,))
-    db.execute("DELETE FROM perf_cache WHERE fy=?", (fy,))
-    db.commit()
-    return jsonify({'deleted': True})
+    out = _whole_fy_delete(fy, drop_cache_row=True)
+    return jsonify(out)
 
 # ── PERF ───────────────────────────────────────────────────────────────────
+def _num(v, default=0):
+    try:
+        return float(v) if v not in (None, '') else default
+    except (TypeError, ValueError):
+        raise ApiError('bad_request', f"'{v}' is not a number")
+
+
+def _idem(d):
+    key = request.headers.get('Idempotency-Key') or None
+    return key, d
+
+
 @app.route('/api/perf', methods=['GET','POST'])
 def perf_api():
     db = get_db()
@@ -1222,137 +1266,67 @@ def perf_api():
             if request.args.get(p): q += f" AND {c}=?"; args.append(request.args[p])
         return jsonify(R(db.execute(q+' ORDER BY fy DESC,bs_month', args).fetchall()))
 
-    d   = request.json or {}
-    pid = d.get('id') or uid()
-    eid = d.get('emp_id',''); ec = d.get('emp_code','')
-    if not eid and ec:
-        row = db.execute("SELECT id FROM employees WHERE emp_code=?", (ec,)).fetchone()
-        if row: eid = row['id']
-    bsm = norm_month(d.get('bs_month','Shrawan'))
-    fy  = d.get('fy','2081-82')
-    tot = int(d.get('total',0)); comp = int(d.get('compliant',0))
-    nc  = int(d.get('non_compliant', tot-comp))
-    pct_c  = round(comp/tot*100,2) if tot else 0
-    pct_nc = round(nc/tot*100,2)   if tot else 0
-    st  = d.get('status') or calc_status(d.get('actual_val',0), d.get('target_val',0), d.get('unit','%'))
-    db.execute("""INSERT OR REPLACE INTO perf
-               (id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,
-                metric,total,compliant,non_compliant,pct_compliant,pct_nc,
-                target_val,actual_val,unit,status,notes)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-               (pid,fy,bsm,bs_q(bsm),eid,ec,d.get('mp_ref',''),d.get('cp_ref',''),d.get('metric',''),
-                tot,comp,nc,pct_c,pct_nc,d.get('target_val',0),d.get('actual_val',0),d.get('unit','%'),st,d.get('notes','')))
-    _upd_cache(db, fy)
-    db.commit()
-    return jsonify({'id': pid})
+    # 1.9: replace when the posted id exists (needs perf.edit), otherwise add
+    d = request.json or {}
+    existing = db.execute("SELECT * FROM perf WHERE id=?", (d['id'],)).fetchone() if d.get('id') else None
+    mode = 'replace' if existing else 'add'
+    key, body = _idem(d)
+    res = subs.write_result(
+        db, current_user(), emp_id=d.get('emp_id') or (existing['emp_id'] if existing else None),
+        emp_code=d.get('emp_code'), cp_id=d.get('cp_id'), cp_ref=d.get('cp_ref') or (existing['cp_ref'] if existing else None),
+        date=d.get('date') or d.get('entry_date') or None, fy=d.get('fy'), bs_month=d.get('bs_month'),
+        total=d.get('total', 0), compliant=d.get('compliant', 0), actual_val=_num(d.get('actual_val')),
+        unit=d.get('unit'), notes=d.get('notes', ''), status_override=d.get('status') if mode == 'replace' else None,
+        mode=mode, metric=d.get('metric'), reason=d.get('reason', ''), idem_key=key, idem_body=body,
+        master_path=MASTER_DB, source='perf_api')
+    if mode == 'add':
+        log_audit('PERF_ADD', 'perf', res['id'], f"{res['cp_ref']} {res['period_key']} +{d.get('total', 0)}",
+                  dept_code=g.dept_code, new=res)
+    return jsonify({'id': res['id'], **res})
 
-# ── QUICK PERF ENTRY  (NEW) ────────────────────────────────────────────────
+
+@app.route('/api/perf/current')
+def perf_current():
+    """Quick Entry preview: the current monthly total for emp/CP/date."""
+    db = get_db()
+    emp = subs.find_employee(db, request.args.get('emp_id'), request.args.get('emp_code'))
+    cp = subs.find_cp(db, request.args.get('cp_id'), request.args.get('cp_ref'))
+    fy, month, _ = cal.resolve_period(request.args.get('date') or None, request.args.get('fy'), request.args.get('bs_month'))
+    st = subs.lock_state(db, fy) or {}  # lock state is shown before anything is typed
+    row = db.execute("SELECT * FROM perf WHERE emp_id=? AND cp_id=? AND period_key=?",
+                     (emp['id'], cp['id'], cal.period_key(fy, month))).fetchone() if (emp and cp) else None
+    return jsonify({'exists': bool(row), 'total': row['total'] if row else 0, 'compliant': row['compliant'] if row else 0,
+                    'fy': fy, 'bs_month': month, 'period_key': cal.period_key(fy, month),
+                    'locked': bool(st.get('locked')), 'locked_by': st.get('locked_by'), 'lock_reason': st.get('lock_reason')})
+
+
+# ── QUICK PERF ENTRY ───────────────────────────────────────────────────────
 @app.route('/api/perf/quick', methods=['POST'])
 def perf_quick():
     d       = request.json or {}
     missing = validate_required(d, 'date', 'emp_code', 'cp_ref')
     if missing: return json_error(f"Required: {', '.join(missing)}")
-
     db  = get_db()
-    ec  = str(d['emp_code']).strip()
-    emp = db.execute('SELECT * FROM employees WHERE emp_code=?', (ec,)).fetchone()
-    if not emp: return json_error(f'Employee not found: {ec}')
-    eid = emp['id']
-
-    cp = db.execute('SELECT * FROM cps WHERE ref=?', (d['cp_ref'],)).fetchone()
-    if not cp: return json_error(f'CP not found: {d["cp_ref"]}')
-
-    mp_ref = ''
-    if cp['mp_id']:
-        mp = db.execute('SELECT ref FROM mps WHERE id=?', (cp['mp_id'],)).fetchone()
-        if mp: mp_ref = mp['ref']
-
-    try:
-        dt  = datetime.datetime.strptime(d['date'], '%Y-%m-%d')
-        fy, bsm = ad_date_to_fy_and_month(dt)
-    except:
-        return json_error('Invalid date. Use YYYY-MM-DD')
-
-    # Check FY lock
-    lock = db.execute('SELECT locked FROM perf_cache WHERE fy=?', (fy,)).fetchone()
-    if lock and lock['locked']:
-        return json_error(f'FY {fy} is locked. Unlock first.', 403)
-
-    target_val = float(d.get('target_val', 0) or 0)
-    unit       = str(d.get('unit','%') or '%')[:20]
-    total = int(d.get('total', 0) or 0)
-    if total <= 0 and not d.get('status_override'): return json_error('Total must be > 0 (or set Status Override)')
-
-    status_override = d.get('status_override','').strip().upper()
-
-    if status_override == 'NA':
-        compliant = 0; nc = 0; pct_c = 0; pct_nc = 0
-    elif status_override in ('C','NC'):
-        compliant = total if status_override == 'C' else 0
-        nc = 0 if status_override == 'C' else total
-        pct_c = 100.0 if status_override == 'C' else 0.0
-        pct_nc = 0.0 if status_override == 'C' else 100.0
+    total = int(_num(d.get('total'), 0))
+    override = (d.get('status_override') or '').strip().upper()
+    if d.get('mode') == 'percent' and not override:
+        pct = _num(d.get('pct_achieved'), 0)
+        if not (0 <= pct <= 100): return json_error('Percentage must be 0-100')
+        compliant = round(total * pct / 100)
     else:
-        mode = d.get('mode','count')
-        if mode == 'percent':
-            pct_c     = float(d.get('pct_achieved', 0) or 0)
-            if not (0 <= pct_c <= 100): return json_error('Percentage must be 0–100')
-            compliant = round(total * pct_c / 100)
-        else:
-            compliant = int(d.get('compliant', 0) or 0)
-            if compliant > total: return json_error('Compliant count cannot exceed total')
-            pct_c     = round(compliant / total * 100, 2)
-        nc     = total - compliant
-        pct_nc = round(nc / total * 100, 2)
-
-    # Parse target from CP
-    raw_tgt = (cp['target'] or '').strip()
-    tgt_num = ''.join(c for c in raw_tgt if c.isdigit() or c == '.')
-    try: tgt_val = float(tgt_num)
-    except: tgt_val = 0.0
-
-    actual_val = float(d.get('actual_val', 0) or 0)
-    tgt_parts = raw_tgt.split()
-    unit       = d.get('unit', tgt_parts[-1] if tgt_parts else '%')
-    status     = calc_status(actual_val, tgt_val, unit)
-    metric     = d.get('metric', (cp['title'] or '')[:60])
-
-    # DUPLICATE CHECK
-    existing = db.execute(
-        'SELECT * FROM perf WHERE fy=? AND bs_month=? AND emp_id=? AND cp_ref=?',
-        (fy, bsm, eid, d['cp_ref'])
-    ).fetchone()
-
-    if existing:
-        total     = (existing['total'] or 0) + total
-        compliant = (existing['compliant'] or 0) + compliant
-        nc        = total - compliant
-        pct_c     = round(compliant / total * 100, 2) if total else 0
-        pct_nc    = round(nc / total * 100, 2) if total else 0
-        actual_val = max(actual_val, existing['actual_val'] or 0)
-        status    = 'C' if pct_c >= 95 else 'NC'
-
-    pid = existing['id'] if existing else uid()
-    entry_date = d.get('date', '')
-    db.execute("""INSERT OR REPLACE INTO perf
-               (id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,
-                metric,total,compliant,non_compliant,pct_compliant,pct_nc,
-                target_val,actual_val,unit,status,notes,entry_date)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-               (pid, fy, bsm, bs_q(bsm), eid, ec, mp_ref, d['cp_ref'],
-                metric, total, compliant, nc, pct_c, pct_nc,
-                tgt_val, actual_val, unit, status, d.get('notes',''), entry_date))
-    _upd_cache(db, fy)
-    db.commit()
-    return jsonify({
-        'id': pid, 'fy': fy, 'bs_month': bsm, 'quarter': bs_q(bsm),
-        'emp_code': ec, 'emp_id': eid, 'mp_ref': mp_ref, 'cp_ref': d['cp_ref'],
-        'metric': metric, 'total': total, 'compliant': compliant,
-        'non_compliant': nc, 'pct_compliant': pct_c, 'pct_nc': pct_nc,
-        'status': status, 'unit': unit, 'notes': d.get('notes',''),
-        'loc': '',
-        'accumulated': existing is not None and not d.get('overwrite')
-    })
+        compliant = int(_num(d.get('compliant'), 0))
+    mode = 'replace' if d.get('overwrite') else 'add'
+    key, body = _idem(d)
+    res = subs.write_result(
+        db, current_user(), emp_code=str(d['emp_code']).strip(), cp_ref=d['cp_ref'], date=d['date'],
+        fy=d.get('fy') or None, bs_month=d.get('bs_month') or None, total=total, compliant=compliant,
+        actual_val=_num(d.get('actual_val')), unit=d.get('unit'), notes=d.get('notes', ''),
+        status_override=override or None, mode=mode, metric=d.get('metric'), reason=d.get('reason', ''),
+        idem_key=key, idem_body=body, master_path=MASTER_DB, source='quick')
+    if mode == 'add' and not res.get('replayed'):
+        log_audit('PERF_ADD', 'perf', res['id'], f"{res['cp_ref']} {res['period_key']} +{total}",
+                  dept_code=g.dept_code, new=res)
+    return jsonify(res)
 
 
 @app.route('/api/cascade_mpcp', methods=['GET'])
@@ -1403,34 +1377,17 @@ def perf_exceptions():
                     'repeat_failures': {k:v for k,v in repeat.items() if v>1}})
 
 # ── MPCP CREATOR (outline-builder publish) ──────────────────────────────────
-def _ensure_mpcp_status_columns(db):
-    """
-    init_db()/_migrate() exist elsewhere in this file but are never actually
-    invoked (no call site found — confirmed by audit). CREATE TABLE IF NOT
-    EXISTS in SCHEMA only affects brand-new DB files, so existing master.db
-    and per-department .db files never get new columns automatically.
-    This runs the same additive ALTER TABLE pattern directly against
-    whichever DB this request's get_db() resolves to, so it self-heals
-    both master and department databases the first time Publish touches them.
-    """
-    for table in ('mps', 'cps', 'roles'):
-        cols = {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
-        if 'status' not in cols:
-            db.execute(f"ALTER TABLE {table} ADD COLUMN status TEXT DEFAULT 'active'")
-    db.commit()
-
 @app.route('/api/mpcp/publish', methods=['POST'])
 def mpcp_publish():
     """
     Accepts a flattened outline (roles -> mps -> cps) built in the MPCP Creator
     canvas and writes it into the SAME mps/cps/roles/cascade_links tables used
     everywhere else in the app. Reuses the existing ref-keyed upsert pattern
-    (INSERT OR REPLACE keyed by ref) already used by /api/mps/import_excel and
-    /api/cps/import_excel, so re-publishing the same outline is idempotent.
+    (explicit insert, or update by ref) also used by the Excel imports, so
+    re-publishing the same outline is idempotent. Never INSERT OR REPLACE.
     Nothing here is a new data model — it's the same rows, created a different way.
     """
     db = get_db()
-    _ensure_mpcp_status_columns(db)
     d = request.json or {}
     nodes = d.get('nodes', [])
     if not nodes:
@@ -1446,46 +1403,65 @@ def mpcp_publish():
             if n.get('kind') == 'role':
                 rid = n.get('id') or uid()
                 code = (n.get('ref') or n.get('text','ROLE'))[:40]
-                db.execute("INSERT OR REPLACE INTO roles VALUES(?,?,?,?,?,?)",
-                           (rid, code, n.get('text',''), n.get('description',''), n.get('color','#1d4ed8'),
-                            n.get('status','active')))
+                if db.execute("SELECT 1 FROM roles WHERE id=?", (rid,)).fetchone():
+                    db.execute("UPDATE roles SET code=?,name=?,description=?,color=?,status=? WHERE id=?",
+                               (code, n.get('text',''), n.get('description',''), n.get('color','#1d4ed8'),
+                                n.get('status','active'), rid))
+                else:
+                    db.execute("INSERT INTO roles(id,code,name,description,color,status) VALUES(?,?,?,?,?,?)",
+                               (rid, code, n.get('text',''), n.get('description',''), n.get('color','#1d4ed8'),
+                                n.get('status','active')))
                 created['roles'] += 1
             elif n.get('kind') == 'mp':
                 ref = n.get('ref','').strip()
                 if not ref: continue
-                ex = db.execute("SELECT id FROM mps WHERE ref=?", (ref,)).fetchone()
-                mid = ex['id'] if ex else uid()
-                db.execute("INSERT OR REPLACE INTO mps VALUES(?,?,?,?,?,?,?,?,?)",
-                           (mid, ref, n.get('text',''), n.get('target',''), n.get('freq','Monthly'),
-                            n.get('kpi_c',0), n.get('kpi_nc',0), n.get('kpi_total',0), n.get('status','active')))
+                ex = db.execute("SELECT id FROM mps WHERE ref=? AND deleted_at IS NULL", (ref,)).fetchone()
+                if ex:
+                    mid = ex['id']
+                    db.execute("UPDATE mps SET title=?,target=?,freq=?,kpi_c=?,kpi_nc=?,kpi_total=?,status=? WHERE id=?",
+                               (n.get('text',''), n.get('target',''), n.get('freq','Monthly'),
+                                n.get('kpi_c',0), n.get('kpi_nc',0), n.get('kpi_total',0), n.get('status','active'), mid))
+                else:
+                    mid = uid()
+                    db.execute("INSERT INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total,status) VALUES(?,?,?,?,?,?,?,?,?)",
+                               (mid, ref, n.get('text',''), n.get('target',''), n.get('freq','Monthly'),
+                                n.get('kpi_c',0), n.get('kpi_nc',0), n.get('kpi_total',0), n.get('status','active')))
+                asg.snapshot(db, 'mp', mid, (current_user() or {}).get('username', ''), 'MPCP Creator publish')
                 mp_ref_to_id[ref] = mid
                 if n.get('role_id'):
-                    db.execute("INSERT OR IGNORE INTO role_mps VALUES(?,?)", (n['role_id'], mid))
+                    db.execute("INSERT OR IGNORE INTO role_mps(role_id,mp_id) VALUES(?,?)", (n['role_id'], mid))
                 created['mps'] += 1
         except Exception as e:
             errors.append(f"{n.get('kind')} '{n.get('text','')}': {e}")
 
     # Pass 2: CPs (now mp_ref_to_id is fully populated for this batch)
     code_map = {r['emp_code']: r['id'] for r in db.execute(
-        "SELECT id, emp_code FROM employees WHERE emp_code IS NOT NULL")}
+        "SELECT id, emp_code FROM employees WHERE emp_code IS NOT NULL AND deleted_at IS NULL")}
     for n in nodes:
         if n.get('kind') != 'cp': continue
         try:
             ref = n.get('ref','').strip()
             if not ref: continue
             mp_ref = n.get('parent_mp_ref','')
-            mp_id = mp_ref_to_id.get(mp_ref) or (
-                db.execute("SELECT id FROM mps WHERE ref=?", (mp_ref,)).fetchone() or {}).get('id', '')
-            ex = db.execute("SELECT id FROM cps WHERE ref=?", (ref,)).fetchone()
-            cid = ex['id'] if ex else uid()
-            db.execute("INSERT OR REPLACE INTO cps VALUES(?,?,?,?,?,?,?,?)",
-                       (cid, ref, n.get('text',''), n.get('target',''), n.get('freq','Daily'),
-                        n.get('source',''), mp_id, n.get('status','active')))
+            mp_row = db.execute("SELECT id FROM mps WHERE ref=? AND deleted_at IS NULL", (mp_ref,)).fetchone()
+            mp_id = mp_ref_to_id.get(mp_ref) or (mp_row['id'] if mp_row else '')
+            ex = db.execute("SELECT id FROM cps WHERE ref=? AND deleted_at IS NULL", (ref,)).fetchone()
+            if ex:
+                cid = ex['id']
+                db.execute("UPDATE cps SET title=?,target=?,freq=?,source=?,mp_id=?,status=? WHERE id=?",
+                           (n.get('text',''), n.get('target',''), n.get('freq','Daily'),
+                            n.get('source',''), mp_id, n.get('status','active'), cid))
+            else:
+                cid = uid()
+                db.execute("INSERT INTO cps(id,ref,title,target,freq,source,mp_id,status) VALUES(?,?,?,?,?,?,?,?)",
+                           (cid, ref, n.get('text',''), n.get('target',''), n.get('freq','Daily'),
+                            n.get('source',''), mp_id, n.get('status','active')))
+            asg.snapshot(db, 'cp', cid, (current_user() or {}).get('username', ''), 'MPCP Creator publish')
             db.execute("DELETE FROM cp_owners WHERE cp_id=?", (cid,))
             owner_code = n.get('owner_code','')
             owner_eid = code_map.get(owner_code)
             if owner_eid:
-                db.execute("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", (cid, owner_eid))
+                db.execute("INSERT OR IGNORE INTO cp_owners(cp_id,emp_id) VALUES(?,?)", (cid, owner_eid))
             created['cps'] += 1
         except Exception as e:
             errors.append(f"cp '{n.get('text','')}': {e}")
@@ -1500,7 +1476,6 @@ def mpcp_set_status():
     """Close/reopen a Role, MP, or CP. Status only filters entry/dashboard views —
     never touches perf or cascade_links rows, per the 'always editable' requirement."""
     db = get_db()
-    _ensure_mpcp_status_columns(db)
     d = request.json or {}
     kind, rid, status = d.get('kind'), d.get('id'), d.get('status')
     if kind not in ('role', 'mp', 'cp') or not rid or status not in ('active', 'closed'):
@@ -1512,11 +1487,177 @@ def mpcp_set_status():
     return jsonify({'ok': True})
 
 # ── MPCP CREATOR: LOOKUP + EXPORT ─────────────────────────────────────────
+@app.route('/api/hod/cascade_publish', methods=['POST'])
+def hod_cascade_publish():
+    """
+    After HOD publishes an MPCP tree, this endpoint creates cascade_links
+    for each HOD CP that has a 'delegate_to' employee set.
+    It also creates/upserts the subordinate MP (mirroring the HOD CP)
+    and assigns it to the delegate employee.
+
+    Payload: { delegations: [{hod_cp_ref, delegate_emp_id}] }
+    Returns: { created, skipped, errors }
+    """
+    db = get_db()
+    d = request.json or {}
+    delegations = d.get('delegations', [])
+    hod = db.execute(
+        "SELECT * FROM employees WHERE level=1 AND deleted_at IS NULL ORDER BY name LIMIT 1"
+    ).fetchone()
+    if not hod:
+        return json_error('No HOD (level=1 employee) found in the system')
+
+    created = 0
+    skipped = 0
+    errors  = []
+
+    for item in delegations:
+        cp_ref      = (item.get('hod_cp_ref') or '').strip()
+        delegate_id = (item.get('delegate_emp_id') or '').strip()
+        if not cp_ref or not delegate_id:
+            skipped += 1
+            continue
+
+        cp = db.execute("SELECT * FROM cps WHERE ref=? AND deleted_at IS NULL", (cp_ref,)).fetchone()
+        cp = dict(cp) if cp else None
+        if not cp:
+            errors.append(f"CP ref '{cp_ref}' not found — publish HOD tree first")
+            continue
+
+        delegate = db.execute("SELECT * FROM employees WHERE id=?", (delegate_id,)).fetchone()
+        if not delegate:
+            errors.append(f"Employee '{delegate_id}' not found")
+            continue
+
+        # Check if cascade link already exists for this cp→delegate pair
+        existing_link = db.execute(
+            "SELECT id, subordinate_mp_id FROM cascade_links WHERE superior_cp_id=? AND subordinate_emp_id=?",
+            (cp['id'], delegate_id)
+        ).fetchone()
+
+        if existing_link:
+            # Link exists — ensure the subordinate MP is still assigned to them
+            sub_mp_id = existing_link['subordinate_mp_id']
+            if sub_mp_id:
+                db.execute("INSERT OR IGNORE INTO mp_owners(mp_id,emp_id) VALUES(?,?)", (sub_mp_id, delegate_id))
+                db.execute("INSERT OR IGNORE INTO emp_mps(emp_id,mp_id) VALUES(?,?)", (delegate_id, sub_mp_id))
+            skipped += 1
+            continue
+
+        # Create subordinate MP from HOD CP (mirrors the CP as an MP for the delegate)
+        sub_ref   = f"HOD-DEL-{cp['ref']}"
+        sub_title = cp['title'] or cp['ref']
+        ex_mp = db.execute("SELECT id FROM mps WHERE ref=?", (sub_ref,)).fetchone()
+        if ex_mp:
+            sub_mp_id = ex_mp['id']
+        else:
+            sub_mp_id = uid()
+            db.execute(
+                "INSERT INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total,status) VALUES(?,?,?,?,?,?,?,?,?)",
+                (sub_mp_id, sub_ref, sub_title,
+                 cp.get('target',''), cp.get('freq','Monthly'),
+                 0, 0, 0, 'active')
+            )
+
+        # Assign subordinate MP to delegate employee
+        db.execute("INSERT OR IGNORE INTO mp_owners(mp_id,emp_id) VALUES(?,?)", (sub_mp_id, delegate_id))
+        db.execute("INSERT OR IGNORE INTO emp_mps(emp_id,mp_id) VALUES(?,?)", (delegate_id, sub_mp_id))
+
+        # Create the cascade link: HOD CP → delegate employee → subordinate MP
+        link_id = uid()
+        db.execute(
+            "INSERT INTO cascade_links(id,superior_emp_id,superior_cp_id,subordinate_emp_id,subordinate_mp_id,auto_created,created_at) VALUES(?,?,?,?,?,?,?)",
+            (link_id, hod['id'], cp['id'], delegate_id, sub_mp_id, 1,
+             datetime.datetime.now().isoformat())
+        )
+        created += 1
+
+    db.commit()
+    log_audit("HOD_CASCADE_PUBLISH", "cascade_links", "batch",
+              f"HOD cascade: {created} links created, {skipped} skipped")
+    return jsonify({'ok': True, 'created': created, 'skipped': skipped, 'errors': errors})
+
+
+@app.route('/api/hod/rollup')
+def hod_rollup():
+    """
+    Returns HOD-level rollup: for each HOD MP, aggregate compliance
+    from all cascade-linked subordinate MPs/CPs across all employees.
+    Used by the HOD dashboard to show true departmental performance.
+    """
+    db = get_db()
+    fy = request.args.get('fy', '')
+    hod = db.execute("SELECT * FROM employees WHERE level=1 ORDER BY name LIMIT 1").fetchone()
+    if not hod:
+        return jsonify({'hod': None, 'mp_rollups': []})
+
+    # Get all HOD MPs with their direct CPs
+    hod_mp_ids = [r['mp_id'] for r in db.execute(
+        "SELECT mp_id FROM mp_owners WHERE emp_id=?", (hod['id'],)
+    ).fetchall()]
+
+    perf_q = "SELECT * FROM perf WHERE 1=1"
+    perf_args = []
+    if fy:
+        perf_q += " AND fy=?"
+        perf_args.append(fy)
+    all_perf = R(db.execute(perf_q, perf_args).fetchall())
+
+    def perf_sum(rows):
+        tot = sum(r.get('total',0) or 0 for r in rows)
+        comp = sum(r.get('compliant',0) or 0 for r in rows)
+        nc   = sum(r.get('non_compliant',0) or 0 for r in rows)
+        pct  = round(comp/tot*100,1) if tot else None
+        return {'total':tot,'compliant':comp,'non_compliant':nc,'pct_compliant':pct}
+
+    mp_rollups = []
+    for mid in hod_mp_ids:
+        mp = db.execute("SELECT * FROM mps WHERE id=?", (mid,)).fetchone()
+        if not mp: continue
+        mp = dict(mp)
+
+        # Direct CPs under this HOD MP
+        direct_cps = R(db.execute("SELECT * FROM cps WHERE mp_id=?", (mid,)).fetchall())
+        direct_perf = [p for p in all_perf if p.get('mp_ref') == mp['ref']]
+
+        # Cascade-linked subordinate MPs (HOD CP → subordinate emp MP)
+        cascade_rows = db.execute("""
+            SELECT cl.*, e.name as sub_name, e.emp_code as sub_code,
+                   sm.ref as sub_mp_ref, sm.title as sub_mp_title,
+                   cp.ref as hod_cp_ref, cp.title as hod_cp_title
+            FROM cascade_links cl
+            JOIN employees e ON e.id = cl.subordinate_emp_id
+            JOIN mps sm ON sm.id = cl.subordinate_mp_id
+            JOIN cps cp ON cp.id = cl.superior_cp_id
+            WHERE cp.mp_id=?
+        """, (mid,)).fetchall()
+
+        delegations = []
+        for row in cascade_rows:
+            row = dict(row)
+            sub_perf = [p for p in all_perf if p.get('mp_ref') == row['sub_mp_ref']]
+            sub_cps  = R(db.execute("SELECT * FROM cps WHERE mp_id=?", (row['subordinate_mp_id'],)).fetchall())
+            row['perf_summary'] = perf_sum(sub_perf)
+            row['sub_cp_count'] = len(sub_cps)
+            delegations.append(row)
+
+        mp['direct_perf']  = perf_sum(direct_perf)
+        mp['direct_cps']   = direct_cps
+        mp['delegations']  = delegations
+        mp['cascade_count']= len(delegations)
+        mp_rollups.append(mp)
+
+    return jsonify({
+        'hod': dict(hod),
+        'fy':  fy,
+        'mp_rollups': mp_rollups
+    })
+
+
 @app.route('/api/mpcp/lookup')
 def mpcp_lookup():
     """Return existing roles, mps, cps, and employees for Creator dropdowns."""
     db = get_db()
-    _ensure_mpcp_status_columns(db)
     q = (request.args.get('q') or '').strip().lower()
     roles = [dict(r) for r in db.execute(
         "SELECT id, code, name FROM roles ORDER BY name").fetchall()]
@@ -1667,7 +1808,6 @@ def mpcp_export_published():
     if not HAS_OPENPYXL:
         return json_error('openpyxl not installed')
     db = get_db()
-    _ensure_mpcp_status_columns(db)
     # Reconstruct tree from DB
     mps_rows = db.execute("SELECT id, ref, title AS text, target, freq FROM mps ORDER BY ref").fetchall()
     cps_rows  = db.execute("""
@@ -2015,8 +2155,17 @@ def mpcp_upload_excel():
                     existing.setdefault('extra_owners',[]).append(owner)
                     warnings.append(f'Row {r}: CP {cp_ref} duplicate — added owner "{owner}"')
             else:
+                # Auto-default owner from parent MP's owner when not specified in upload
+                effective_owner = owner
+                effective_owner_code = ''
+                if not effective_owner and parent_ref and parent_ref in seen_mps:
+                    parent_mp = seen_mps[parent_ref]
+                    effective_owner = parent_mp.get('owner_name','')
+                    effective_owner_code = parent_mp.get('owner_code','')
+                    if effective_owner:
+                        warnings.append(f'Row {r}: CP {cp_ref} owner defaulted to parent MP owner "{effective_owner}"')
                 cp_node = {'kind':'cp','ref':cp_ref,'text':text,'uom':cp_uom,'targetVal':cp_tgt,
-                           'unit':'','freq':cp_freq,'owner_name':owner,'owner_code':'',
+                           'unit':'','freq':cp_freq,'owner_name':effective_owner,'owner_code':effective_owner_code,
                            'source':source,'parent_mp_ref':parent_ref,'status':'active','children':[]}
                 seen_cps[cp_ref] = cp_node
                 if parent_ref and parent_ref in seen_mps:
@@ -2049,7 +2198,6 @@ def mpcp_upload_excel():
 def perf_simple_template():
     """Generate a rich Excel template pre-filled with real employees & CPs from DB."""
     db   = get_db()
-    _ensure_mpcp_status_columns(db)
     emps = db.execute("SELECT emp_code, name FROM employees ORDER BY emp_code").fetchall()
     cps  = db.execute("SELECT ref, title, target FROM cps WHERE status='active' OR status IS NULL ORDER BY ref").fetchall()
 
@@ -2232,66 +2380,130 @@ def export_perf():
                      as_attachment=True, download_name=f'MPCP_Perf_{fy or "All"}.csv')
 
 
+def _row_outcome(outcomes, n, key, outcome, reason=''):
+    outcomes.append({'row': n, 'key': key, 'outcome': outcome, 'reason': reason})
+
+
+def _import_summary(outcomes, extra=None):
+    c = {k: sum(1 for o in outcomes if o['outcome'] == k) for k in ('added', 'replaced', 'skipped', 'rejected')}
+    out = {'imported': c['added'] + c['replaced'], **c, 'rows': outcomes,
+           'errors': [f"Row {o['row']}: {o['reason']}" for o in outcomes if o['outcome'] == 'rejected'][:20]}
+    out.update(extra or {})
+    return out
+
+
 @app.route('/api/perf/import', methods=['POST'])
 def import_perf():
+    """Keeps today's skip-existing behaviour: a row whose key already exists is
+    skipped ("skipped: exists"), never overwritten. One transaction per file
+    (DM-1a): rejected rows are reported and skipped, the rest commit together with
+    the audit row; an unexpected error writes nothing."""
     f = request.files.get('file')
     if not f: return json_error('No file')
-    text   = f.read().decode('utf-8-sig'); reader = csv.DictReader(io.StringIO(text))
+    text   = f.read().decode('utf-8-sig')
+    rows   = list(csv.DictReader(io.StringIO(text)))
+    _row_cap(len(rows))
     db     = get_db()
-    code_map = {r['emp_code']:r['id'] for r in db.execute("SELECT id,emp_code FROM employees WHERE emp_code IS NOT NULL")}
-    count  = 0; errs = []; fys_seen = set()
-    for i,row in enumerate(reader,2):
-        try:
+    u = current_user()
+    outcomes, fys = [], set()
+    with atomic_with_master(db):
+        for i, row in enumerate(rows, 2):
             fy = str(row.get('FY','') or row.get('fy','')).strip()
             if not fy: continue
-            fys_seen.add(fy)
-            bsm = norm_month(row.get('BS_Month','') or row.get('bs_month',''))
             ec  = str(row.get('Emp_Code','') or row.get('emp_code','')).strip()
-            eid = code_map.get(ec,'')
-            tot = int(float(row.get('Total','0') or 0)); comp = int(float(row.get('Compliant','0') or 0))
-            nc  = tot - comp
-            pct_c  = float(row.get('Pct_Compliant','0') or (round(comp/tot*100,2) if tot else 0))
-            pct_nc = float(row.get('Pct_NC','0') or (round(nc/tot*100,2) if tot else 0))
-            tgt = float(row.get('Target_Val','0') or 0); act = float(row.get('actual_val','0') or 0)
-            unit = str(row.get('Unit','%') or '%')
-            st   = str(row.get('Status','') or calc_status(act,tgt,unit))
-            if st not in ('C','NC'): st = calc_status(act,tgt,unit)
-            db.execute("""INSERT OR IGNORE INTO perf
-                       (id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,
-                        metric,total,compliant,non_compliant,pct_compliant,pct_nc,
-                        target_val,actual_val,unit,status,notes)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                       (uid(),fy,bsm,bs_q(bsm),eid,ec,str(row.get('MP_Ref','') or ''),str(row.get('CP_Ref','') or ''),
-                        str(row.get('Metric','') or ''),tot,comp,nc,pct_c,pct_nc,tgt,act,unit,st,str(row.get('Notes','') or '')))
-            count += 1
-        except Exception as e: errs.append(f"Row {i}: {e}")
-    for fy in fys_seen: _upd_cache(db, fy)
-    db.commit()
-    return jsonify({'imported': count, 'errors': errs[:10]})
+            cpr = str(row.get('CP_Ref','') or row.get('cp_ref','') or '').strip()
+            key = f"{ec}/{cpr}/{fy}/{row.get('BS_Month','') or row.get('bs_month','')}"
+            try:
+                st = str(row.get('Status','') or '').strip().upper()
+                w = subs.check_write(
+                    db, u, emp_code=ec, cp_ref=cpr, fy=fy, bs_month=row.get('BS_Month','') or row.get('bs_month',''),
+                    total=_num(row.get('Total')), compliant=_num(row.get('Compliant')),
+                    actual_val=_num(row.get('Actual_Val') or row.get('actual_val')), unit=row.get('Unit') or None,
+                    metric=row.get('Metric') or None, mode='skip', source='import')
+                res, _ = subs._upsert_perf(db, w, str(row.get('Notes','') or ''))
+                if res.get('skipped'):
+                    _row_outcome(outcomes, i, key, 'skipped', 'exists')
+                else:
+                    fys.add(w['fy'])
+                    _row_outcome(outcomes, i, key, 'added', 'status recomputed' if st in ('C', 'NC', 'NA') else '')
+            except ApiError as e:
+                _row_outcome(outcomes, i, key, 'rejected', e.detail)
+        for fy_ in sorted(fys):
+            subs.update_cache(db, fy_)
+        out = _import_summary(outcomes)
+        log_audit('PERF_IMPORT', 'perf', 'batch', f"import_perf: {out['added']} added, {out['skipped']} skipped, "
+                  f"{out['rejected']} rejected", conn=db, dept_code=g.dept_code)
+    return jsonify(out)
 
-# ── ANALYTICS — SQL-based  (UPGRADED) ─────────────────────────────────────
+# ── PERF RECORD EDIT / DELETE ─────────────────────────────────────────────
 @app.route('/api/perf/<pid>', methods=['PUT','DELETE'])
 def perf_record(pid):
     db = get_db()
+    row = db.execute("SELECT * FROM perf WHERE id=?", (pid,)).fetchone()
+    if not row:
+        raise ApiError('not_found', f'Result {pid} not found')
+    old = dict(row)
+    subs.assert_not_dataset_fed(db, row=row)
     if request.method == 'DELETE':
-        row = db.execute("SELECT fy FROM perf WHERE id=?", (pid,)).fetchone()
-        db.execute("DELETE FROM perf WHERE id=?", (pid,))
-        if row: _upd_cache(db, row['fy'])
-        db.commit()
+        subs.assert_writable(db, old['fy'], current_user())
+        with atomic_with_master(db):
+            subs.assert_writable(db, old['fy'], current_user())
+            db.execute("DELETE FROM main.perf WHERE id=?", (pid,))
+            subs.update_cache(db, old['fy'])
+            log_audit('PERF_DELETE', 'perf', pid, f"Deleted {old['cp_ref']} {old['fy']} {old['bs_month']}",
+                      conn=db, dept_code=g.dept_code, old=old,
+                      reason=(request.get_json(silent=True) or {}).get('reason', ''))
         return jsonify({'ok': True})
-    d      = request.json or {}
-    bsm    = norm_month(d.get('bs_month','Shrawan'))
-    tot    = int(d.get('total',0)); comp = int(d.get('compliant',0))
-    nc     = int(d.get('non_compliant', tot-comp))
-    pct_c  = round(comp/tot*100,2) if tot else 0
-    pct_nc = round(nc/tot*100,2)   if tot else 0
-    db.execute("""UPDATE perf SET fy=?,bs_month=?,quarter=?,emp_id=?,emp_code=?,mp_ref=?,cp_ref=?,
-                  metric=?,total=?,compliant=?,non_compliant=?,pct_compliant=?,pct_nc=?,
-                  target_val=?,actual_val=?,unit=?,status=?,notes=? WHERE id=?""",
-               (d.get('fy'),bsm,bs_q(bsm),d.get('emp_id',''),d.get('emp_code',''),d.get('mp_ref',''),d.get('cp_ref',''),
-                d.get('metric',''),tot,comp,nc,pct_c,pct_nc,d.get('target_val',0),d.get('actual_val',0),
-                d.get('unit','%'),d.get('status','C'),d.get('notes',''),pid))
-    db.commit()
+    # PUT = replace (perf.edit). If fy, month, employee or CP changes, both FYs
+    # are checked and the move plus its audit happen in one transaction.
+    d = request.json or {}
+    new_fy = d.get('fy') or old['fy']
+    month = norm_month(d.get('bs_month') or old['bs_month'])
+    if not month:
+        raise ApiError('bad_request', f"Unknown BS month '{d.get('bs_month')}'")
+    if not cal.valid_fy(new_fy):
+        raise ApiError('bad_request', f"'{new_fy}' is not a valid FY")
+    emp = subs.find_employee(db, d.get('emp_id') or (None if d.get('emp_code') else old['emp_id']), d.get('emp_code'))
+    cp = subs.find_cp(db, d.get('cp_id') or (None if d.get('cp_ref') else old['cp_id']), d.get('cp_ref'))
+    if not emp: raise ApiError('emp_not_found', 'Employee not found')
+    if not cp: raise ApiError('cp_not_found', 'CP not found')
+    subs.assert_not_dataset_fed(db, cp['id'])
+    for fy_ in {old['fy'], new_fy}:
+        subs.assert_writable(db, fy_, current_user())
+    tot = int(_num(d.get('total', old['total']))); comp = int(_num(d.get('compliant', old['compliant'])))
+    if comp > tot: raise ApiError('bad_request', f'Compliant ({comp}) cannot exceed total ({tot})')
+    nc = tot - comp
+    pkey = cal.period_key(new_fy, month)
+    status = (d.get('status') or old['status'] or 'C').upper()
+    if status not in ('C', 'NC', 'NA'):
+        raise ApiError('bad_request', 'Status must be C, NC or NA')
+    with atomic_with_master(db):
+        for fy_ in {old['fy'], new_fy}:
+            subs.assert_writable(db, fy_, current_user())
+        clash = db.execute("SELECT id FROM main.perf WHERE emp_id=? AND cp_id=? AND period_key=? AND id<>?",
+                           (emp['id'], cp['id'], pkey, pid)).fetchone()
+        if clash:
+            raise ApiError('duplicate_key', f"A result already exists for {emp['emp_code']} / {cp['ref']} / {pkey}",
+                           existing_id=clash['id'])
+        db.execute("""UPDATE main.perf SET fy=?,bs_month=?,quarter=?,emp_id=?,emp_code=?,mp_ref=?,cp_ref=?,cp_id=?,
+                      period_key=?,metric=?,total=?,compliant=?,non_compliant=?,pct_compliant=?,pct_nc=?,
+                      target_val=?,actual_val=?,unit=?,status=?,notes=?,source='manual' WHERE id=?""",
+                   (new_fy, month, bs_q(month), emp['id'], emp['emp_code'] or '', d.get('mp_ref', old['mp_ref']),
+                    cp['ref'], cp['id'], pkey, d.get('metric', old['metric']), tot, comp, nc,
+                    round(comp / tot * 100, 2) if tot else 0, round(nc / tot * 100, 2) if tot else 0,
+                    _num(d.get('target_val', old['target_val'])), _num(d.get('actual_val', old['actual_val'])),
+                    d.get('unit', old['unit']), status, d.get('notes', old['notes']), pid))
+        for fy_ in {old['fy'], new_fy}:
+            subs.update_cache(db, fy_)
+        new = dict(db.execute("SELECT * FROM main.perf WHERE id=?", (pid,)).fetchone())
+        if old['fy'] != new_fy or old['period_key'] != pkey:
+            log_audit('PERF_MOVE_OUT', 'perf', pid, f"Moved from {old['period_key']}", conn=db, dept_code=g.dept_code,
+                      old=old, new={'period_key': pkey}, reason=d.get('reason', ''))
+            log_audit('PERF_MOVE_IN', 'perf', pid, f"Moved to {pkey}", conn=db, dept_code=g.dept_code,
+                      old={'period_key': old['period_key']}, new=new, reason=d.get('reason', ''))
+        else:
+            log_audit('PERF_REPLACE', 'perf', pid, f"Edited {cp['ref']} {pkey}", conn=db, dept_code=g.dept_code,
+                      old=old, new=new, reason=d.get('reason', ''))
     return jsonify({'ok': True})
 
 PHDR = ['FY','BS_Month','Emp_Code','MP_Ref','CP_Ref','Metric',
@@ -2359,7 +2571,17 @@ def calendar_api():
 @app.route('/')
 def index():
     with open(os.path.join(os.path.dirname(__file__), 'index.html'), 'r', encoding='utf-8') as f:
-        return f.read()
+        html = f.read()
+    meta = f'<meta name="csrf-token" content="{session.get("csrf", "")}">'
+    return html.replace('<head>', '<head>\n' + meta, 1)
+
+
+@app.route('/docs/errors.md')
+def errors_doc():
+    path = os.path.join(os.path.dirname(__file__), 'docs', 'errors.md')
+    if not os.path.exists(path):
+        raise ApiError('not_found', 'docs/errors.md not found')
+    return send_file(path, mimetype='text/markdown')
 
 # ── SAMPLE FILE DOWNLOADS ──────────────────────────────────────────────────
 @app.route('/api/samples/<fname>')
@@ -2432,11 +2654,11 @@ def cascade_api():
                 sub_mp = uid()
                 db.execute('INSERT INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total) VALUES(?,?,?,?,?,?,?,?)',
                            (sub_mp, new_ref, new_title, (cp['target'] or ''), (cp['freq'] or 'Monthly'), 0, 0, 0))
-                db.execute('INSERT OR IGNORE INTO mp_owners VALUES(?,?)', (sub_mp, sub_emp))
+                db.execute('INSERT OR IGNORE INTO mp_owners(mp_id,emp_id) VALUES(?,?)', (sub_mp, sub_emp))
             auto_created = 1
 
     link_id = uid()
-    db.execute('INSERT INTO cascade_links VALUES(?,?,?,?,?,?,?)',
+    db.execute('INSERT INTO cascade_links(id,superior_emp_id,superior_cp_id,subordinate_emp_id,subordinate_mp_id,auto_created,created_at) VALUES(?,?,?,?,?,?,?)',
                (link_id, sup_emp, sup_cp, sub_emp, sub_mp, auto_created,
                 datetime.datetime.now().isoformat()))
     db.commit()
@@ -2560,11 +2782,11 @@ def cascade_assign():
                 db.execute('INSERT INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total) VALUES(?,?,?,?,?,?,?,?)',
                            (sub_mp, new_ref, new_title,
                             (cp['target'] or ''), (cp['freq'] or 'Monthly'), 0, 0, 0))
-                db.execute('INSERT OR IGNORE INTO mp_owners VALUES(?,?)', (sub_mp, sub_emp))
+                db.execute('INSERT OR IGNORE INTO mp_owners(mp_id,emp_id) VALUES(?,?)', (sub_mp, sub_emp))
             auto_created = 1
 
     lid = uid()
-    db.execute('INSERT INTO cascade_links VALUES(?,?,?,?,?,?,?)',
+    db.execute('INSERT INTO cascade_links(id,superior_emp_id,superior_cp_id,subordinate_emp_id,subordinate_mp_id,auto_created,created_at) VALUES(?,?,?,?,?,?,?)',
                (lid, sup_emp, cp_id, sub_emp, sub_mp, auto_created,
                 datetime.datetime.now().isoformat()))
     db.commit()
@@ -2581,12 +2803,7 @@ def bs_today():
 # ── SECTORS (stub — keeps frontend from 404-ing) ──────────────────────────
 @app.route('/api/sectors', methods=['GET','POST'])
 def sectors_api():
-    db = get_db()
-    # Ensure table exists
-    db.execute('''CREATE TABLE IF NOT EXISTS sectors(
-        id TEXT PRIMARY KEY, code TEXT NOT NULL, name TEXT NOT NULL,
-        description TEXT DEFAULT '', color TEXT DEFAULT '#475569',
-        sort_order INTEGER DEFAULT 0)''')
+    db = get_db()  # table created by migration 0001
     if request.method == 'GET':
         rows = db.execute("SELECT * FROM sectors ORDER BY sort_order,name").fetchall()
         return jsonify(R(rows))
@@ -2618,24 +2835,7 @@ def sector_api(sid):
 @app.route('/api/locations', methods=['GET','POST'])
 def locations_api():
     db = get_db()
-    # Ensure table exists with correct schema
-    db.execute("""CREATE TABLE IF NOT EXISTS locations(
-        id TEXT PRIMARY KEY,
-        code TEXT UNIQUE NOT NULL,
-        name TEXT NOT NULL,
-        address TEXT DEFAULT '',
-        type TEXT DEFAULT 'Branch',
-        dept TEXT DEFAULT 'Ops',
-        active INTEGER DEFAULT 1
-    )""")
-    db.execute("""CREATE TABLE IF NOT EXISTS location_employees(
-        loc_id TEXT, emp_id TEXT, PRIMARY KEY(loc_id, emp_id)
-    )""")
-    # Add missing columns if upgrading from old schema
-    existing = [r[1] for r in db.execute("PRAGMA table_info(locations)").fetchall()]
-    if 'dept'   not in existing: db.execute("ALTER TABLE locations ADD COLUMN dept TEXT DEFAULT 'Ops'")
-    if 'active' not in existing: db.execute("ALTER TABLE locations ADD COLUMN active INTEGER DEFAULT 1")
-    db.commit()
+    # tables created by migration 0001
 
     if request.method == 'GET':
         locs = R(db.execute("SELECT * FROM locations ORDER BY code").fetchall())
@@ -2658,6 +2858,15 @@ def locations_api():
     db.execute("DELETE FROM location_employees WHERE loc_id=?", (lid,))
     for eid in d.get('emp_ids',[]):
         db.execute("INSERT OR IGNORE INTO location_employees(loc_id,emp_id) VALUES(?,?)", (lid, eid))
+    # Keep emp_locations in sync (employee-side junction table)
+    for eid in d.get('emp_ids',[]):
+        db.execute("INSERT OR IGNORE INTO emp_locations(emp_id,loc_id,is_primary) VALUES(?,?,0)", (eid, lid))
+    # Remove emp_locations rows for employees no longer assigned
+    all_emp_ids_for_loc = set(d.get('emp_ids',[]))
+    old_emp_rows = db.execute("SELECT emp_id FROM emp_locations WHERE loc_id=?", (lid,)).fetchall()
+    for row in old_emp_rows:
+        if row['emp_id'] not in all_emp_ids_for_loc:
+            db.execute("DELETE FROM emp_locations WHERE emp_id=? AND loc_id=?", (row['emp_id'], lid))
     db.commit()
     return jsonify({'id': lid})
 
@@ -2668,6 +2877,7 @@ def location_api(lid):
     if request.method == 'DELETE':
         db.execute("DELETE FROM locations WHERE id=?", (lid,))
         db.execute("DELETE FROM location_employees WHERE loc_id=?", (lid,))
+        db.execute("DELETE FROM emp_locations WHERE loc_id=?", (lid,))
         db.commit()
         return jsonify({'ok': True})
     d      = request.json or {}
@@ -2690,76 +2900,69 @@ def location_api(lid):
 @app.route('/api/perf/bulk_delete', methods=['POST'])
 def perf_bulk_delete():
     d   = request.json or {}
-    fy  = d.get('fy','').strip()
+    fy  = (d.get('fy') or '').strip()
     if not fy: return json_error('FY required')
-    lock = get_db().execute('SELECT locked FROM perf_cache WHERE fy=?', (fy,)).fetchone()
-    if lock and lock['locked']: return json_error(f'FY {fy} is locked', 403)
     db   = get_db()
-    q2   = "SELECT id FROM perf WHERE fy=?"; args = [fy]
+    subs.assert_writable(db, fy, current_user())
+    q2   = "SELECT * FROM main.perf WHERE fy=?"; args = [fy]
     if d.get('month'):    q2 += " AND bs_month=?";  args.append(d['month'])
     if d.get('emp_code'): q2 += " AND emp_code=?";  args.append(d['emp_code'])
     if d.get('mp_ref'):   q2 += " AND mp_ref=?";    args.append(d['mp_ref'])
     if d.get('cp_ref'):   q2 += " AND cp_ref=?";    args.append(d['cp_ref'])
     rows = db.execute(q2, args).fetchall()
     if d.get('preview'): return jsonify({'count': len(rows)})
-    db.execute(q2.replace("SELECT id","DELETE"), args)
-    _upd_cache(db, fy); db.commit()
+    _refuse_dataset_rows(db, rows)
+    with atomic_with_master(db):
+        subs.assert_writable(db, fy, current_user())
+        for r in rows:
+            db.execute("DELETE FROM main.perf WHERE id=?", (r['id'],))
+        subs.update_cache(db, fy)
+        log_audit('PERF_BULK_DELETE', 'perf', fy, f'Deleted {len(rows)} rows in FY {fy}', conn=db,
+                  dept_code=g.dept_code, old=[dict(r) for r in rows], reason=d.get('reason', ''))
     return jsonify({'deleted': len(rows)})
 
 @app.route('/api/perf/bulk_delete_fy', methods=['POST'])
 def perf_bulk_delete_fy():
     d  = request.json or {}
-    fy = d.get('fy','').strip()
+    fy = (d.get('fy') or '').strip()
     if not fy: return json_error('FY required')
-    db = get_db()
-    cnt = db.execute("SELECT COUNT(*) FROM perf WHERE fy=?", (fy,)).fetchone()[0]
-    db.execute("DELETE FROM perf WHERE fy=?", (fy,))
-    _upd_cache(db, fy); db.commit()
-    return jsonify({'deleted': cnt})
+    return jsonify(_whole_fy_delete(fy, drop_cache_row=False))
 
 @app.route('/api/employees/bulk_delete', methods=['POST'])
 def employees_bulk_delete():
     ids = (request.json or {}).get('ids', [])
     if not ids: return jsonify({'deleted': 0})
-    db = get_db()
-    for eid in ids:
-        for t,c in [('employees','id'),('mp_owners','emp_id'),('cp_owners','emp_id'),
-                    ('emp_roles','emp_id'),('emp_mps','emp_id'),('emp_cps','emp_id')]:
-            db.execute(f"DELETE FROM {t} WHERE {c}=?", (eid,))
-    db.commit(); return jsonify({'deleted': len(ids)})
+    done = soft_delete(get_db(), 'employee', ids)
+    return jsonify({'deleted': len(done), 'soft_deleted': True})
 
 @app.route('/api/mps/bulk_delete', methods=['POST'])
 def mps_bulk_delete():
     ids = (request.json or {}).get('ids', [])
-    db  = get_db()
-    for mid in ids:
-        db.execute("DELETE FROM mps WHERE id=?", (mid,))
-        db.execute("DELETE FROM mp_owners WHERE mp_id=?", (mid,))
-        db.execute("UPDATE cps SET mp_id='' WHERE mp_id=?", (mid,))
-    db.commit(); return jsonify({'deleted': len(ids)})
+    done = soft_delete(get_db(), 'mp', ids)
+    return jsonify({'deleted': len(done), 'soft_deleted': True})
 
 @app.route('/api/cps/bulk_delete', methods=['POST'])
 def cps_bulk_delete():
     ids = (request.json or {}).get('ids', [])
-    db  = get_db()
-    for cid in ids:
-        db.execute("DELETE FROM cps WHERE id=?", (cid,))
-        db.execute("DELETE FROM cp_owners WHERE cp_id=?", (cid,))
-    db.commit(); return jsonify({'deleted': len(ids)})
+    done = soft_delete(get_db(), 'cp', ids)
+    return jsonify({'deleted': len(done), 'soft_deleted': True})
 
 # ── SIMPLE PERF IMPORT TEMPLATE ────────────────────────────────────────────
 
 @app.route('/api/perf/import_simple', methods=['POST'])
 def import_perf_simple():
+    """Replace per row, as today, for importers holding perf.edit. For others a
+    row whose key exists is rejected and reported; new keys are added. One
+    transaction per file (DM-1a): two rows for the same month still behave as
+    today (last wins for perf.edit holders, second rejected for others), each
+    replace is audited as PERF_REPLACE in the same transaction, and an unexpected
+    error writes nothing."""
     f = request.files.get('file')
     if not f: return json_error('No file')
     ext  = f.filename.lower().split('.')[-1]
     db   = get_db()
-    code_map = {r['emp_code']:r['id'] for r in db.execute(
-        "SELECT id,emp_code FROM employees WHERE emp_code IS NOT NULL")}
-    cp_map   = {r['ref']:dict(r) for r in db.execute("SELECT * FROM cps")}
-    mp_map   = {r['id']:r['ref'] for r in db.execute("SELECT id,ref FROM mps")}
-    count = 0; errs = []; total_rows = 0; fys_seen = set()
+    u = current_user()
+    can_replace = perm.has('perf.edit', u)
     rows = []
     if ext in ('xlsx','xls'):
         if not HAS_OPENPYXL: return json_error('pip install openpyxl')
@@ -2771,60 +2974,44 @@ def import_perf_simple():
         text = f.read().decode('utf-8-sig')
         rows = list(csv.DictReader(io.StringIO(text)))
     total_rows = len(rows)
-    for i, row in enumerate(rows, 2):
-        try:
-            row = {k.lower().strip(): v for k, v in row.items()}  # normalize to lowercase
+    _row_cap(total_rows)
+    outcomes, fys = [], set()
+    with atomic_with_master(db):
+        for i, row in enumerate(rows, 2):
+            row = {str(k).lower().strip(): v for k, v in row.items() if k is not None}
             date_str = (row.get('date') or '').strip()
             ec  = (row.get('emp_code') or '').strip()
             cpr = (row.get('cp_ref')   or '').strip()
             if not date_str or not ec or not cpr: continue
-            # Skip hint/instruction rows
             if date_str.lower().startswith('yyyy') or ec.lower().startswith('employee'): continue
+            key = f'{ec}/{cpr}/{date_str}'
             try:
-                dt  = datetime.datetime.strptime(date_str, '%Y-%m-%d')
-                fy, bsm = ad_date_to_fy_and_month(dt)
-            except:
-                errs.append(f"Row {i}: invalid date '{date_str}'"); continue
-            fys_seen.add(fy)
-            lock = db.execute('SELECT locked FROM perf_cache WHERE fy=?', (fy,)).fetchone()
-            if lock and lock['locked']:
-                errs.append(f"Row {i}: FY {fy} is locked"); continue
-            eid = code_map.get(ec,'')
-            cp  = cp_map.get(cpr)
-            if not cp: errs.append(f"Row {i}: CP '{cpr}' not found"); continue
-            mp_ref = mp_map.get(cp['mp_id'],'') if cp.get('mp_id') else ''
-            raw_tgt = (cp.get('target') or '').strip()
-            tgt_num = ''.join(c for c in raw_tgt if c.isdigit() or c=='.')
-            try: tgt_val = float(tgt_num)
-            except: tgt_val = 0.0
-            unit = raw_tgt.split()[-1] if raw_tgt else '%'
-            total    = int(float(row.get('total','0')    or 0))
-            compliant= int(float(row.get('compliant','0')or 0))
-            if total <= 0: errs.append(f"Row {i}: total must be > 0"); continue
-            if compliant > total: compliant = total
-            nc     = total - compliant
-            pct_c  = round(compliant/total*100,2)
-            pct_nc = round(nc/total*100,2)
-            act_val= float(row.get('Actual_Val','0') or 0)
-            status = calc_status(act_val, tgt_val, unit)
-            metric = (cp['title'] or cp['ref'] or '')[:60]
-            notes  = (row.get('notes') or '').strip()
-            existing = db.execute(
-                'SELECT id FROM perf WHERE fy=? AND bs_month=? AND emp_id=? AND cp_ref=?',
-                (fy, bsm, eid, cpr)).fetchone()
-            pid = existing['id'] if existing else uid()
-            db.execute("""INSERT OR REPLACE INTO perf
-               (id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,
-                metric,total,compliant,non_compliant,pct_compliant,pct_nc,
-                target_val,actual_val,unit,status,notes)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                       (pid,fy,bsm,bs_q(bsm),eid,ec,mp_ref,cpr,metric,
-                        total,compliant,nc,pct_c,pct_nc,tgt_val,act_val,unit,status,notes))
-            count += 1
-        except Exception as e: errs.append(f"Row {i}: {e}")
-    for fy in fys_seen: _upd_cache(db, fy)
-    db.commit()
-    return jsonify({'imported': count, 'total_rows': total_rows, 'errors': errs[:20]})
+                total = int(_num(row.get('total'), 0)); compliant = int(_num(row.get('compliant'), 0))
+                if compliant > total:
+                    raise ApiError('bad_request', f'Compliant ({compliant}) cannot exceed total ({total})')
+                w = subs.check_write(db, u, emp_code=ec, cp_ref=cpr, date=date_str, total=total,
+                                     compliant=compliant, actual_val=_num(row.get('actual_val')),
+                                     mode='replace' if can_replace else 'skip', source='import')
+                res, old = subs._upsert_perf(db, w, (row.get('notes') or '').strip())
+                if can_replace:
+                    fys.add(w['fy'])
+                    log_audit('PERF_REPLACE', 'perf', res['id'], f"Correction for {w['cp']['ref']} {w['pkey']}",
+                              conn=db, old=old, new=res, reason='import_simple')
+                    _row_outcome(outcomes, i, key, 'replaced' if res.get('replaced') else 'added')
+                elif res.get('skipped'):
+                    _row_outcome(outcomes, i, key, 'rejected', 'a result already exists for this month; '
+                                 'only perf.edit holders can replace it')
+                else:
+                    fys.add(w['fy'])
+                    _row_outcome(outcomes, i, key, 'added')
+            except ApiError as e:
+                _row_outcome(outcomes, i, key, 'rejected', e.detail)
+        for fy_ in sorted(fys):
+            subs.update_cache(db, fy_)
+        out = _import_summary(outcomes, {'total_rows': total_rows})
+        log_audit('PERF_IMPORT', 'perf', 'batch', f"import_simple: {out['added']} added, {out['replaced']} replaced, "
+                  f"{out['rejected']} rejected", conn=db, dept_code=g.dept_code)
+    return jsonify(out)
 
 # ── PERF EXCEPTIONS ────────────────────────────────────────────────────────
 
@@ -2883,16 +3070,16 @@ def org_move():
 def org_assign_mp():
     d  = request.json or {}
     db = get_db()
-    db.execute("INSERT OR IGNORE INTO emp_mps VALUES(?,?)", (d.get('emp_id',''), d.get('mp_id','')))
-    db.execute("INSERT OR IGNORE INTO mp_owners VALUES(?,?)", (d.get('mp_id',''), d.get('emp_id','')))
+    db.execute("INSERT OR IGNORE INTO emp_mps(emp_id,mp_id) VALUES(?,?)", (d.get('emp_id',''), d.get('mp_id','')))
+    db.execute("INSERT OR IGNORE INTO mp_owners(mp_id,emp_id) VALUES(?,?)", (d.get('mp_id',''), d.get('emp_id','')))
     db.commit(); return jsonify({'ok': True})
 
 @app.route('/api/org/assign_cp', methods=['POST'])
 def org_assign_cp():
     d  = request.json or {}
     db = get_db()
-    db.execute("INSERT OR IGNORE INTO emp_cps VALUES(?,?)", (d.get('emp_id',''), d.get('cp_id','')))
-    db.execute("INSERT OR IGNORE INTO cp_owners VALUES(?,?)", (d.get('cp_id',''), d.get('emp_id','')))
+    db.execute("INSERT OR IGNORE INTO emp_cps(emp_id,cp_id) VALUES(?,?)", (d.get('emp_id',''), d.get('cp_id','')))
+    db.execute("INSERT OR IGNORE INTO cp_owners(cp_id,emp_id) VALUES(?,?)", (d.get('cp_id',''), d.get('emp_id','')))
     db.commit(); return jsonify({'ok': True})
 
 # ── ANALYTICS WIDGET ───────────────────────────────────────────────────────
@@ -2978,34 +3165,27 @@ def employee_trend(emp_code):
 
 @app.route('/api/analytics/by_location')
 def analytics_by_location():
+    """Results grouped by each employee's location from the Locations master
+    (primary link first). OD-DM16: the old query read p.loc, a column perf does
+    not have, and swallowed the error, so this view was always empty."""
     db = get_db()
     fy = request.args.get('fy','')
     params = []
     sql = """
-        SELECT
-            COALESCE(NULLIF(p.loc,''),
-                (SELECT l.name FROM employees e
-                 JOIN emp_locations el ON el.emp_id = e.id
-                 JOIN locations l ON l.id = el.loc_id
-                 WHERE e.emp_code = p.emp_code
-                 ORDER BY el.is_primary DESC LIMIT 1),
-                'Unassigned') grp,
-            COUNT(*) tot,
-            SUM(CASE WHEN p.status='C' THEN 1 ELSE 0 END) comp
+        SELECT COALESCE((SELECT l.name FROM emp_locations el JOIN locations l ON l.id = el.loc_id
+                         WHERE el.emp_id = p.emp_id
+                         ORDER BY el.is_primary DESC, l.code LIMIT 1), 'Unassigned') grp,
+               COUNT(*) tot,
+               SUM(CASE WHEN p.status='C' THEN 1 ELSE 0 END) comp
         FROM perf p WHERE 1=1
     """
     if fy:
         sql += " AND p.fy=?"; params.append(fy)
     sql += " GROUP BY 1 ORDER BY 1"
-    try:
-        rows = db.execute(sql, params).fetchall()
-    except Exception:
-        rows = []
     result = {}
-    for r in rows:
+    for r in db.execute(sql, params).fetchall():
         tot = r[1] or 0; comp = r[2] or 0
-        loc = r[0] or 'Unassigned'
-        result[loc] = {
+        result[r[0]] = {
             'total': tot, 'compliant': comp,
             'non_compliant': tot - comp,
             'pct': round(comp/tot*100, 1) if tot else 0
@@ -3015,74 +3195,70 @@ def analytics_by_location():
 # ── DASHBOARD LAYOUTS ──────────────────────────────────────────────────────
 @app.route('/api/analytics/by_sector')
 def analytics_by_sector():
+    """Results grouped by each employee's sector from the Sectors master (primary
+    link first). OD-DM16: the old query grouped by the free-text employees.dept."""
     db = get_db()
     fy = request.args.get('fy','')
     params = []
-    sql = ('SELECT COALESCE(NULLIF(e.dept,\'\'),\'Unassigned\') grp,'
-           ' COUNT(DISTINCT p.emp_code) emp_count,'
-           ' COUNT(*) tot,'
-           ' SUM(CASE WHEN p.status=\'C\' THEN 1 ELSE 0 END) comp'
-           ' FROM perf p'
-           ' LEFT JOIN employees e ON e.emp_code=p.emp_code'
-           ' WHERE 1=1')
+    sql = """
+        SELECT COALESCE(s.name, 'Unassigned') grp, COALESCE(s.color, '#475569') color,
+               COUNT(DISTINCT p.emp_id) emp_count, COUNT(*) tot,
+               SUM(CASE WHEN p.status='C' THEN 1 ELSE 0 END) comp
+        FROM perf p
+        LEFT JOIN sectors s ON s.id = (SELECT es.sector_id FROM emp_sectors es JOIN sectors s2 ON s2.id = es.sector_id
+                                       WHERE es.emp_id = p.emp_id
+                                       ORDER BY es.is_primary DESC, s2.sort_order, s2.code LIMIT 1)
+        WHERE 1=1
+    """
     if fy:
         sql += ' AND p.fy=?'; params.append(fy)
-    sql += ' GROUP BY 1 ORDER BY 1'
-    rows = db.execute(sql, params).fetchall()
+    sql += ' GROUP BY 1, 2 ORDER BY 1'
     result = {}
-    for r in rows:
-        tot = r[2] or 0; comp = r[3] or 0
-        grp = r[0] or 'Unassigned'
+    for r in db.execute(sql, params).fetchall():
+        tot = r[3] or 0; comp = r[4] or 0
+        grp = r[0]
         result[grp] = {
-            'name': grp, 'emp_count': r[1] or 0,
+            'name': grp, 'emp_count': r[2] or 0,
             'total': tot, 'compliant': comp,
             'nc': tot - comp,
             'pct': round(comp/tot*100,1) if tot else 0,
-            'color': '#475569'
+            'color': r[1]
         }
     return jsonify(result)
 
 
 @app.route('/api/dashboard_layouts', methods=['GET','POST'])
 def dashboard_layouts():
+    """Layouts are keyed by the signed-in user (1.6), never by a client-sent name."""
     db = get_db()
-    # Create table if missing — use layout_json to match existing DB schema
-    db.execute('''CREATE TABLE IF NOT EXISTS dashboard_layouts(
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, user TEXT DEFAULT 'default',
-        layout_json TEXT DEFAULT '[]', created_at TEXT, updated_at TEXT)''')
-    # Detect which column name exists: layout_json or layout
-    cols = {r[1] for r in db.execute("PRAGMA table_info(dashboard_layouts)").fetchall()}
-    layout_col = 'layout_json' if 'layout_json' in cols else 'layout'
-    # Add layout_json column if only layout exists
-    if layout_col == 'layout' and 'layout_json' not in cols:
-        try: db.execute("ALTER TABLE dashboard_layouts ADD COLUMN layout_json TEXT DEFAULT '[]'")
-        except Exception: pass
-        layout_col = 'layout'
+    me = (current_user() or {}).get('username', '')
     if request.method == 'GET':
-        user = request.args.get('user','default')
-        rows = R(db.execute("SELECT * FROM dashboard_layouts WHERE user=? ORDER BY created_at", (user,)).fetchall())
+        rows = R(db.execute("SELECT * FROM dashboard_layouts WHERE user=? ORDER BY created_at", (me,)).fetchall())
         for r in rows:
-            raw = r.get('layout_json') or r.get('layout') or '[]'
-            try: r['layout'] = json.loads(raw)
-            except: r['layout'] = []
+            try: r['layout'] = json.loads(r.get('layout_json') or '[]')
+            except ValueError: r['layout'] = []
         return jsonify(rows)
     d   = request.json or {}
     lid = d.get('id') or uid()
     now = datetime.datetime.now().isoformat()
+    owner = db.execute("SELECT user FROM dashboard_layouts WHERE id=?", (lid,)).fetchone()
+    if owner and owner['user'] != me:
+        raise ApiError('forbidden_capability', 'This layout belongs to another user')
     layout_data = json.dumps(d.get('layout', []))
-    try:
-        db.execute(f"INSERT OR REPLACE INTO dashboard_layouts(id,name,user,{layout_col},created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                   (lid, d.get('name','Layout'), d.get('user','default'), layout_data, now, now))
-    except Exception:
-        db.execute("INSERT OR REPLACE INTO dashboard_layouts VALUES(?,?,?,?,?,?)",
-                   (lid, d.get('name','Layout'), d.get('user','default'), layout_data, now, now))
+    if owner:
+        db.execute("UPDATE dashboard_layouts SET name=?, layout_json=?, updated_at=? WHERE id=?",
+                   (d.get('name','Layout'), layout_data, now, lid))
+    else:
+        db.execute("INSERT INTO dashboard_layouts(id,name,user,layout_json,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                   (lid, d.get('name','Layout'), me, layout_data, now, now))
     db.commit()
     return jsonify({'id': lid})
 
 @app.route('/api/dashboard_layouts/<lid>', methods=['DELETE'])
 def delete_dashboard_layout(lid):
     db = get_db()
-    db.execute("DELETE FROM dashboard_layouts WHERE id=?", (lid,)); db.commit()
+    db.execute("DELETE FROM dashboard_layouts WHERE id=? AND user=?", (lid, (current_user() or {}).get('username', '')))
+    db.commit()
     return jsonify({'ok': True})
 
 
@@ -3451,85 +3627,100 @@ CHANGE_PW_HTML = """<!DOCTYPE html><html><head><meta charset="UTF-8">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:'Montserrat',sans-serif;background:#F4F4F4;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center}
-.wrapper{width:400px;max-width:95vw}
-.brand{text-align:center;margin-bottom:24px}
+.wrapper{width:420px;max-width:95vw}
+.brand{text-align:center;margin-bottom:20px}
 .brand h1{font-size:16px;font-weight:800;color:#1A1A1A;margin-bottom:4px}
-.brand p{font-size:11px;color:#999}
+.brand p{font-size:11px;color:#666}
+.notice{background:#FFFBEB;border-left:4px solid #D97706;color:#78350F;padding:10px 14px;border-radius:3px;font-size:12px;margin-bottom:16px;line-height:1.5}
 .card{background:#fff;border-radius:4px;border:1px solid #DDDDDD;padding:28px;box-shadow:0 2px 8px rgba(0,0,0,.08)}
 .fg{margin-bottom:16px}
-.fg label{display:block;font-size:10px;font-weight:700;color:#666;margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px}
+.fg label{display:block;font-size:10px;font-weight:700;color:#555;margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px}
 .fg input{width:100%;padding:10px 12px;border:1.5px solid #DDDDDD;border-radius:3px;font-size:13px;font-family:'Montserrat',sans-serif}
 .fg input:focus{border-color:#ED1C24;outline:none}
+.fg input[aria-invalid=true]{border-color:#C1121F}
+.ferr{color:#C1121F;font-size:11px;margin-top:5px;font-weight:600}
+.rules{font-size:11px;color:#555;margin:-6px 0 16px;line-height:1.6}
 .btn{width:100%;padding:12px;background:#ED1C24;color:#fff;border:none;border-radius:3px;font-family:'Montserrat',sans-serif;font-size:12px;font-weight:700;cursor:pointer;text-transform:uppercase;letter-spacing:.5px;margin-top:4px}
 .btn:hover{background:#C1121F}
-.err{background:#FFF0F0;border-left:4px solid #ED1C24;color:#C1121F;padding:10px 14px;border-radius:3px;font-size:12px;margin-bottom:16px}
-.ok{background:#F0FDF4;border-left:4px solid #16A34A;color:#166534;padding:10px 14px;border-radius:3px;font-size:12px;margin-bottom:16px}
-.foot{text-align:center;margin-top:20px;font-size:10px;color:#999}
+.foot{text-align:center;margin-top:20px;font-size:10px;color:#888}
 .back{display:block;text-align:center;margin-top:14px;font-size:11px;color:#ED1C24;text-decoration:none;font-weight:600}
 </style></head><body>
 <div class="wrapper">
   <div class="brand">
     <h1>&#128274; Change Password</h1>
-    <p>MPCP Management System</p>
+    <p>Signed in as {{ username }}</p>
   </div>
+  {% if forced %}<div class="notice" role="status">Your password must be changed before you continue (security update).</div>{% endif %}
   <div class="card">
-    {% if error %}<div class="err">&#9888;&nbsp; {{ error }}</div>{% endif %}
-    {% if success %}<div class="ok">&#10003;&nbsp; {{ success }}</div>{% endif %}
-    {% if not success %}
-    <form method="POST" action="/change_password">
+    <form method="POST" action="/change_password" novalidate>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <div class="fg">
-        <label>Username</label>
-        <input type="text" name="username" placeholder="Your username" required>
+        <label for="cur">Current password</label>
+        <input id="cur" type="password" name="current_password" autocomplete="current-password" required
+               {% if errors.current %}aria-invalid="true" aria-describedby="e-cur"{% endif %}>
+        {% if errors.current %}<div class="ferr" id="e-cur" role="alert">{{ errors.current }}</div>{% endif %}
       </div>
       <div class="fg">
-        <label>Current Password</label>
-        <input type="password" name="current_password" placeholder="Current password" required>
+        <label for="new">New password</label>
+        <input id="new" type="password" name="new_password" autocomplete="new-password" required
+               {% if errors.new %}aria-invalid="true" aria-describedby="e-new"{% endif %}>
+        {% if errors.new %}<div class="ferr" id="e-new" role="alert">{{ errors.new }}</div>{% endif %}
       </div>
+      <div class="rules">At least 10 characters, and not the same as your username.</div>
       <div class="fg">
-        <label>New Password</label>
-        <input type="password" name="new_password" placeholder="Min 6 characters" required>
+        <label for="conf">Confirm new password</label>
+        <input id="conf" type="password" name="confirm_password" autocomplete="new-password" required
+               {% if errors.confirm %}aria-invalid="true" aria-describedby="e-conf"{% endif %}>
+        {% if errors.confirm %}<div class="ferr" id="e-conf" role="alert">{{ errors.confirm }}</div>{% endif %}
       </div>
-      <div class="fg">
-        <label>Confirm New Password</label>
-        <input type="password" name="confirm_password" placeholder="Repeat new password" required>
-      </div>
-      <button class="btn" type="submit">Change Password &rarr;</button>
+      <button class="btn" type="submit">Change password &rarr;</button>
     </form>
-    {% endif %}
   </div>
-  <a href="/login" class="back">&#8592; Back to Login</a>
-  <div class="foot">&copy; Govinda Upadhyay &mdash; MPCP Management V 3.0</div>
+  {% if not forced %}<a href="/" class="back">&#8592; Back to the app</a>{% endif %}
+  <form method="POST" action="/logout"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="back" style="background:none;border:0;cursor:pointer;font:inherit">Sign out</button></form>
+  <div class="foot">&copy; Govinda Upadhyay &mdash; MPCP Management V 3.1</div>
 </div>
 </body></html>"""
 
+
+def _set_password(user_id, new_pw):
+    m = get_master_conn()
+    m.execute("UPDATE users SET password_hash=?, must_change_password=0, failed_logins=0, locked_until='' WHERE id=?",
+              (hash_password(new_pw), user_id))
+    m.commit()
+
+
 @app.route('/change_password', methods=['GET','POST'])
 def change_password_page():
-    error = None
-    success = None
+    u = current_user()
+    errors = {}
     if request.method == 'POST':
-        username = request.form.get('username','').strip().lower()
         cur_pw   = request.form.get('current_password','')
         new_pw   = request.form.get('new_password','')
         conf_pw  = request.form.get('confirm_password','')
-        if not username or not cur_pw or not new_pw or not conf_pw:
-            error = 'All fields are required.'
-        elif len(new_pw) < 6:
-            error = 'New password must be at least 6 characters.'
-        elif new_pw != conf_pw:
-            error = 'New passwords do not match.'
-        else:
-            db = get_master_conn()
-            user = db.execute("SELECT * FROM users WHERE username=? AND active=1",(username,)).fetchone()
-            if not user or not verify_password(cur_pw, user['password_hash']):
-                error = 'Invalid username or current password.'
-            else:
-                db.execute("UPDATE users SET password_hash=? WHERE id=?",
-                           (hash_password(new_pw), user['id']))
-                db.commit()
-                log_audit('PASSWORD_CHANGE','user',user['id'],'Self-service password change')
-                success = 'Password changed successfully! You can now login with your new password.'
-            db.close()
-    return render_template_string(CHANGE_PW_HTML, error=error, success=success)
+        m = get_master_conn()
+        row = m.execute("SELECT * FROM users WHERE id=? AND active=1", (u['id'],)).fetchone()
+        if not row or not verify_password(cur_pw, row['password_hash']):
+            errors['current'] = 'Current password is incorrect.'
+        rule = password_problem(new_pw, u.get('username'))
+        if rule:
+            errors['new'] = rule
+        elif row and verify_password(new_pw, row['password_hash']):
+            errors['new'] = 'The new password must be different from the current one.'
+        if new_pw != conf_pw:
+            errors['confirm'] = 'The two new passwords do not match.'
+        if not errors:
+            was_forced = bool(row['must_change_password'])
+            _set_password(u['id'], new_pw)
+            log_audit('PASSWORD_CHANGE', 'user', u['id'], 'Self-service password change')
+            fresh = dict(u); fresh['must_change'] = False
+            session['mpcp_user'] = fresh
+            if was_forced:
+                session['show_release_note'] = True
+            return redirect('/')
+    return render_template_string(CHANGE_PW_HTML, errors=errors, username=u.get('username', ''),
+                                  forced=bool(u.get('must_change'))), (400 if errors else 200)
 
 
 LOGIN_HTML = """<!DOCTYPE html><html><head><meta charset="UTF-8">
@@ -3575,7 +3766,7 @@ input:focus{border-color:#ED1C24;box-shadow:0 0 0 3px rgba(215,25,32,.08)}
     <p>Manpower Compliance & Performance Control</p>
   </div>
   <div class="card">
-    {% if error %}<div class="err">&#9888;&nbsp; {{ error }}</div>{% endif %}
+    {% if error %}<div class="err" role="alert">&#9888;&nbsp; {{ error }}</div>{% endif %}
     <form method="POST" action="/login">
       <div class="fg">
         <label>Username</label>
@@ -3587,231 +3778,333 @@ input:focus{border-color:#ED1C24;box-shadow:0 0 0 3px rgba(215,25,32,.08)}
       </div>
       <button class="btn" type="submit">Sign In &rarr;</button>
     </form>
-    <div style="text-align:center;margin-top:12px">
-      <a href="/change_password" style="font-size:11px;color:#ED1C24;text-decoration:none;font-family:'Montserrat',sans-serif;font-weight:600">🔒 Change Password</a>
-    </div>
+    <div style="text-align:center;margin-top:12px;font-size:11px;color:#666">Forgot your password? Ask your administrator to reset it.</div>
   </div>
   <div class="foot">&copy; Govinda Upadhyay &mdash; MPCP Management V 3.0</div>
 </div>
 </body></html>"""
+LOGIN_FAIL_MSG = 'Invalid username or password'
+
+
+def _locked_msg(minutes):
+    return f'Too many attempts. Try again in {max(1, int(minutes))} minutes, or ask an administrator.'
+
+
+def _now():
+    return datetime.datetime.now()
+
+
+def _login_attempt(ip, username):
+    """Return (user_row or None, error message or None). Limits: 5 failures per
+    username lock it for 15 minutes; a much higher per-IP limit (office NAT);
+    unknown usernames behave the same as known ones."""
+    m = get_master_conn()
+    since = (_now() - datetime.timedelta(minutes=CFG.LOGIN_LOCK_MINUTES)).isoformat()
+    ip_fails = m.execute("SELECT COUNT(*) FROM login_attempts WHERE ip=? AND ok=0 AND ts>?", (ip, since)).fetchone()[0]
+    if ip_fails >= CFG.LOGIN_IP_MAX_ATTEMPTS:
+        return None, _locked_msg(CFG.LOGIN_LOCK_MINUTES)
+    user = m.execute("SELECT u.*, d.name dept_name FROM users u LEFT JOIN departments d ON d.code=u.dept_code "
+                     "WHERE u.username=? AND u.active=1", (username,)).fetchone()
+    if user and user['locked_until'] and user['locked_until'] > _now().isoformat():
+        left = (datetime.datetime.fromisoformat(user['locked_until']) - _now()).total_seconds() / 60
+        return None, _locked_msg(left + 0.99)
+    if not user:
+        n = m.execute("SELECT COUNT(*) FROM login_attempts WHERE username=? AND ok=0 AND ts>?",
+                      (username, since)).fetchone()[0]
+        if n >= CFG.LOGIN_MAX_ATTEMPTS:
+            return None, _locked_msg(CFG.LOGIN_LOCK_MINUTES)
+    return user, None
+
+
+def _record_attempt(ip, username, ok, user=None):
+    m = get_master_conn()
+    m.execute("INSERT INTO login_attempts(ip,username,ts,ok) VALUES(?,?,?,?)", (ip, username, _now().isoformat(), 1 if ok else 0))
+    if user is not None:
+        if ok:
+            m.execute("UPDATE users SET failed_logins=0, locked_until='' WHERE id=?", (user['id'],))
+        else:
+            fails = (user['failed_logins'] or 0) + 1
+            if fails >= CFG.LOGIN_MAX_ATTEMPTS:
+                until = (_now() + datetime.timedelta(minutes=CFG.LOGIN_LOCK_MINUTES)).isoformat(timespec='seconds')
+                m.execute("UPDATE users SET failed_logins=0, locked_until=?, lock_count=lock_count+1 WHERE id=?",
+                          (until, user['id']))
+            else:
+                m.execute("UPDATE users SET failed_logins=? WHERE id=?", (fails, user['id']))
+    m.commit()
+
+
+LOGIN_DELAY_S = float(os.environ.get('MPCP_LOGIN_DELAY_S', '1'))
+
+
 @app.route('/login', methods=['GET','POST'])
 def login():
     error = None
+    status = 200
     if request.method == 'POST':
         username = request.form.get('username','').strip().lower()
         password = request.form.get('password','')
-        db = get_master_conn()
-        user = db.execute(
-            "SELECT u.*,d.name dept_name FROM users u "
-            "LEFT JOIN departments d ON d.code=u.dept_code "
-            "WHERE u.username=? AND u.active=1", (username,)
-        ).fetchone()
-        db.close()
-        if user and verify_password(password, user['password_hash']):
-            session.permanent = True
-            session['mpcp_user'] = {
-                'id':        user['id'],
-                'username':  user['username'],
-                'full_name': user['full_name'],
-                'role':      user['role'],
-                'dept_code': user['dept_code'],
-                'dept_name': dict(user).get('dept_name') or 'All Departments',
-                'emp_code':  user['emp_code'] or '',
-                'active_dept': user['dept_code']
-            }
-            log_audit('LOGIN','user',user['id'],'Login: '+user['username']+' role='+user['role'])
-            return redirect('/')
-        error = 'Invalid username or password. Please try again.'
-    import datetime as _dt
-    return render_template_string(LOGIN_HTML,
-        error=error,
-        prefill_username='',
-        year=_dt.datetime.now().year)
+        ip = request.remote_addr or ''
+        user, error = _login_attempt(ip, username)
+        if not error:
+            if user and verify_password(password, user['password_hash']):
+                _record_attempt(ip, username, True, user)
+                session.clear()
+                session.permanent = True
+                session['csrf'] = secrets.token_urlsafe(32)
+                session['mpcp_user'] = {
+                    'id': user['id'], 'username': user['username'], 'full_name': user['full_name'],
+                    'role': user['role'], 'dept_code': user['dept_code'],
+                    'dept_name': user['dept_name'] or 'All Departments', 'emp_code': user['emp_code'] or '',
+                    'employee_id': user['employee_id'], 'active_dept': user['dept_code'],
+                    'must_change': bool(user['must_change_password']),
+                }
+                log_audit('LOGIN', 'user', user['id'], 'Login: ' + user['username'] + ' role=' + user['role'])
+                return redirect('/change_password' if user['must_change_password'] else '/')
+            _record_attempt(ip, username, False, user)
+            log_audit('LOGIN_FAIL', 'user', user['id'] if user else '', f'Failed login for {username!r} from {ip}')
+            if user and (user['lock_count'] or 0) > 0 and LOGIN_DELAY_S:
+                import time
+                time.sleep(min(user['lock_count'], 3) * LOGIN_DELAY_S)  # progressive delay
+            user2, lock_err = _login_attempt(ip, username)
+            error = lock_err or LOGIN_FAIL_MSG
+        status = 401
+    return render_template_string(LOGIN_HTML, error=error, prefill_username='',
+                                  year=datetime.datetime.now().year), status
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
-    log_audit("LOGOUT","user","","User logged out")
+    u = current_user()
+    if u:
+        log_audit("LOGOUT", "user", u.get('id', ''), "User logged out")
     session.clear()
     return redirect('/login')
 
 @app.route('/api/auth/me')
 def auth_me():
-    u = current_user()
-    if not u: return jsonify({'error':'Not authenticated'}),401
-    return jsonify({k:v for k,v in u.items() if k!='password_hash'})
+    u = dict(current_user())
+    u['system_role'] = perm.system_role(u.get('role'))
+    u['capabilities'] = sorted(perm.caps_for(u.get('role')))
+    u['csrf'] = session.get('csrf', '')
+    u['release_note'] = bool(session.get('show_release_note'))
+    u['provisional_scores'] = True  # 1.12: until the scoring policy ships (Phase 2)
+    return jsonify(u)
+
+
+@app.route('/api/auth/release_note_seen', methods=['POST'])
+def release_note_seen():
+    session.pop('show_release_note', None)
+    return jsonify({'ok': True})
 
 @app.route('/api/auth/switch_dept', methods=['POST'])
 def switch_dept():
-    err = require_role('master_admin')
-    if err: return err
-    dept = (request.json or {}).get('dept_code','')
+    dept = ((request.json or {}).get('dept_code') or '').strip().lower()
+    name = None
     if dept:
         db = get_master_conn()
-        exists = db.execute("SELECT id FROM departments WHERE code=?", (dept,)).fetchone()
-        db.close()
-        if not exists: return json_error('Department not found')
+        row = db.execute("SELECT name, active FROM departments WHERE code=?", (dept,)).fetchone()
+        if not row: raise ApiError('not_found', f'Department {dept} not found')
+        if not row['active']: raise ApiError('department_inactive', f'Department {dept} is not active')
+        name = row['name']
     u = session['mpcp_user'].copy()
     u['active_dept'] = dept or None
+    u['active_dept_name'] = name
     session['mpcp_user'] = u
-    return jsonify({'ok':True,'active_dept':dept})
+    return jsonify({'ok':True,'active_dept':dept, 'active_dept_name': name})
 
 # ── DEPARTMENT MANAGEMENT (master_admin only) ──────────────────────────────
-def current_user():
-    return session.get('mpcp_user')
-
-def require_role(*roles):
-    u = current_user()
-    if not u: return jsonify({'error':'Not authenticated'}),401
-    if roles and u.get('role') not in roles:
-        return jsonify({'error':'Insufficient permissions'}),403
-    return None
-
-def perf_emp_filter(query, params):
-    u = current_user()
-    if u and u.get('role') == 'user' and u.get('emp_code'):
-        query += ' AND emp_code=?'
-        params.append(u['emp_code'])
-    return query, params
-
-def get_dept_db_path(dept_code):
-    return os.path.join(DATA_DIR, f'{dept_code}.db')
-
-def get_master_conn():
-    conn = sqlite3.connect(MASTER_DB)
-    conn.row_factory = sqlite3.Row
-    return conn
-
 def _init_dept_db(path):
-    conn = sqlite3.connect(path)
-    conn.executescript(SCHEMA)
-    conn.row_factory = sqlite3.Row
-    _ensure_mpcp_status_columns(conn)
-    conn.commit(); conn.close()
+    migrations.migrate_new_department(CFG, path)
 
 
 @app.route('/api/departments', methods=['GET','POST'])
 def departments_api():
-    err = require_role('master_admin')
-    if err: return err
     db = get_master_conn()
     if request.method == 'GET':
         rows = R(db.execute("SELECT * FROM departments ORDER BY name").fetchall())
-        # Attach user count per dept
         for r in rows:
             r['user_count'] = db.execute(
-                "SELECT COUNT(*) c FROM users WHERE dept_code=? AND active=1",
-                (r['code'],)).fetchone()['c']
-        db.close(); return jsonify(rows)
+                "SELECT COUNT(*) c FROM users WHERE dept_code=? AND active=1", (r['code'],)).fetchone()['c']
+        return jsonify(rows)
     d = request.json or {}
     if not d.get('code') or not d.get('name'):
         return json_error('code and name required')
+    code = d['code'].strip().lower().replace(' ', '_')
+    path = get_dept_db_path(code)  # validates the code
+    if code == 'master':
+        raise ApiError('bad_request', "'master' is reserved")
+    if db.execute("SELECT 1 FROM departments WHERE code=?", (code,)).fetchone():
+        raise ApiError('duplicate_ref', f'Department code {code} already exists', value=code)
     did = uid()
-    log_audit("DEPT_CREATE","department","","Created department")
-    db.execute("INSERT INTO departments VALUES(?,?,?,?,?)",
-        (did, d['code'].lower().replace(' ','_'), d['name'], 1,
-         datetime.datetime.now().isoformat()))
-    # Auto-create the dept DB
-    _init_dept_db(get_dept_db_path(d['code'].lower().replace(' ','_')))
-    db.commit(); db.close()
-    return jsonify({'id':did})
+    db.execute("INSERT INTO departments(id,code,name,active,created_at) VALUES(?,?,?,?,?)",
+               (did, code, d['name'], 1, datetime.datetime.now().isoformat()))
+    db.commit()
+    _init_dept_db(path)
+    log_audit("DEPT_CREATE", "department", did, f"Created department {code}", dept_code=code)
+    return jsonify({'id': did, 'code': code})
 
 @app.route('/api/departments/<did>', methods=['PUT','DELETE'])
 def department_api(did):
-    err = require_role('master_admin')
-    if err: return err
     db = get_master_conn()
+    row = db.execute("SELECT * FROM departments WHERE id=?", (did,)).fetchone()
+    if not row:
+        raise ApiError('not_found', 'Department not found')
+    code = row['code']
     if request.method == 'DELETE':
-        row = db.execute("SELECT code FROM departments WHERE id=?", (did,)).fetchone()
-        if not row:
-            db.close(); return jsonify({"ok":False, "error":"Not found"}), 404
-        code = row["code"]
-        db.execute("DELETE FROM departments WHERE id=?", (did,))
-        db.execute("DELETE FROM users WHERE dept_code=?", (code,))
-        db.commit(); db.close()
-        # Remove the dept DB file
-        dept_db = os.path.join(DATA_DIR, code + '.db')
-        if os.path.exists(dept_db):
-            os.remove(dept_db)
-        log_audit("DEPT_DELETE", "department", did, f"Deleted department {code}")
-        return jsonify({"ok":True})
+        # 1.3: deactivate (department and its users); the DB file and history stay.
+        if request.args.get('remove') == '1':
+            path = get_dept_db_path(code)
+            n = 0
+            if os.path.exists(path):
+                c = dbcore.connect(path)
+                try: n = c.execute("SELECT COUNT(*) FROM perf").fetchone()[0]
+                finally: c.close()
+            if n:
+                raise ApiError('has_history', f'Department {code} has {n} performance rows; it can only be deactivated',
+                               rows=n)
+            require_confirm(code)
+            backup_id = take_backup('pre-delete', f'before removing department {code}')
+            db.execute("DELETE FROM departments WHERE id=?", (did,))
+            db.execute("UPDATE users SET active=0 WHERE dept_code=?", (code,))
+            db.commit()
+            if os.path.exists(path):
+                os.replace(path, os.path.join(CFG.BACKUP_DIR, f'{code}.removed-{datetime.datetime.now():%Y%m%d-%H%M%S}.db'))
+            log_audit("DEPT_REMOVE", "department", did, f"Removed empty department {code} (backup {backup_id})",
+                      dept_code=code, old=dict(row))
+            return jsonify({'ok': True, 'removed': True, 'backup_id': backup_id})
+        now = datetime.datetime.now().isoformat(timespec='seconds')
+        db.execute("UPDATE departments SET active=0, deactivated_at=? WHERE id=?", (now, did))
+        db.execute("UPDATE users SET active=0 WHERE dept_code=?", (code,))
+        db.commit()
+        log_audit("DEPT_DEACTIVATE", "department", did, f"Deactivated department {code} and its users",
+                  dept_code=code, old=dict(row))
+        return jsonify({"ok": True, "deactivated": True})
     d = request.json or {}
-    log_audit("DEPT_UPDATE","department",did,"Updated department")
-    db.execute("UPDATE departments SET name=?,active=? WHERE id=?",
-        (d.get('name'), 1 if d.get('active',True) else 0, did))
-    db.commit(); db.close(); return jsonify({'ok':True})
+    active = 1 if d.get('active', True) else 0
+    db.execute("UPDATE departments SET name=?, active=?, deactivated_at=? WHERE id=?",
+               (d.get('name') or row['name'], active, None if active else datetime.datetime.now().isoformat(timespec='seconds'), did))
+    db.commit()
+    log_audit("DEPT_UPDATE", "department", did, "Updated department", dept_code=code, old=dict(row), new=d)
+    return jsonify({'ok':True})
 
 # ── USER MANAGEMENT (master_admin + dept_admin) ────────────────────────────
+USER_COLS = ("u.id,u.username,u.full_name,u.role,u.dept_code,u.emp_code,u.employee_id,u.active,u.created_at,"
+             "u.locked_until,u.must_change_password,d.name dept_name")
+
+
+def _check_manage(actor, target_dept, target_role):
+    if not perm.can_manage_user(actor, target_dept, target_role):
+        raise ApiError('forbidden_capability',
+                       'Only a master_admin can manage master_admins or users of other departments',
+                       capability='users.manage_all', granted_by='master_admin')
+
+
+def create_user(actor, d):
+    role = d.get('role') or 'user'
+    if role not in perm.ASSIGNABLE_ROLES:
+        raise ApiError('bad_request', f'Invalid role {role}')
+    dept_code = (d.get('dept_code') or '').strip() or None
+    if not is_master_admin(actor):
+        dept_code = actor.get('dept_code')
+    _check_manage(actor, dept_code, role)
+    username = (d.get('username') or '').strip().lower()
+    if not username or not d.get('full_name'):
+        raise ApiError('bad_request', 'Username and full name are required')
+    rule = password_problem(d.get('password', ''), username)
+    if rule:
+        raise ApiError('bad_request', rule)
+    m = get_master_conn()
+    if m.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+        raise ApiError('duplicate_ref', f'Username {username} already exists', value=username)
+    new_id = uid()
+    m.execute("INSERT INTO users(id,username,password_hash,full_name,role,dept_code,emp_code,active,created_at,"
+              "must_change_password) VALUES(?,?,?,?,?,?,?,?,?,?)",
+              (new_id, username, hash_password(d['password']), d['full_name'], role, dept_code,
+               (d.get('emp_code') or '').strip(), 1, datetime.datetime.now().isoformat(), 1))
+    m.commit()
+    log_audit('USER_CREATE', 'user', new_id, f'Created {username} role={role} dept={dept_code}',
+              new={'username': username, 'role': role, 'dept_code': dept_code})
+    _post_migration_fixups_link_one(new_id)
+    return new_id
+
+
+def _post_migration_fixups_link_one(user_id):
+    """Link a user to its employee by id (emp_code match among active employees)."""
+    m = get_master_conn()
+    u = m.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if not u or not u['emp_code'] or not u['dept_code']:
+        if u and not u['emp_code']:
+            m.execute("UPDATE users SET employee_id=NULL WHERE id=?", (user_id,)); m.commit()
+        return
+    path = get_dept_db_path(u['dept_code'])
+    if not os.path.exists(path):
+        return
+    d = dbcore.connect(path)
+    try:
+        hits = d.execute("SELECT id FROM employees WHERE emp_code=? AND deleted_at IS NULL", (u['emp_code'],)).fetchall()
+    finally:
+        d.close()
+    m.execute("UPDATE users SET employee_id=? WHERE id=?", (hits[0]['id'] if len(hits) == 1 else None, user_id))
+    m.commit()
+
+
+def update_user(actor, uid2, d):
+    m = get_master_conn()
+    target = m.execute("SELECT * FROM users WHERE id=?", (uid2,)).fetchone()
+    if not target: raise ApiError('not_found', 'User not found')
+    _check_manage(actor, target['dept_code'], target['role'])
+    role = d.get('role', target['role'])
+    if role not in perm.ASSIGNABLE_ROLES:
+        raise ApiError('bad_request', f'Invalid role {role}')
+    dept = d.get('dept_code', target['dept_code']) if is_master_admin(actor) else target['dept_code']
+    _check_manage(actor, dept, role)
+    pw_hash, must = target['password_hash'], target['must_change_password']
+    if d.get('password'):
+        rule = password_problem(d['password'], target['username'])
+        if rule: raise ApiError('bad_request', rule)
+        pw_hash, must = hash_password(d['password']), 1
+    username = (d.get('username') or target['username']).strip().lower()
+    if username != target['username'] and m.execute("SELECT 1 FROM users WHERE username=? AND id<>?", (username, uid2)).fetchone():
+        raise ApiError('duplicate_ref', f'Username {username} already exists')
+    m.execute("UPDATE users SET username=?,full_name=?,role=?,dept_code=?,emp_code=?,active=?,password_hash=?,"
+              "must_change_password=? WHERE id=?",
+              (username, d.get('full_name', target['full_name']), role, dept or None,
+               d.get('emp_code', target['emp_code']), 1 if d.get('active', bool(target['active'])) else 0,
+               pw_hash, must, uid2))
+    m.commit()
+    log_audit('USER_EDIT', 'user', uid2, f'Edited {username}', old={k: target[k] for k in ('role', 'dept_code', 'emp_code', 'active')},
+              new={'role': role, 'dept_code': dept, 'emp_code': d.get('emp_code', target['emp_code'])})
+    _post_migration_fixups_link_one(uid2)
+
+
 @app.route('/api/users', methods=['GET','POST'])
 def users_api():
-    err = require_role('master_admin','dept_admin')
-    if err: return err
     u = current_user()
     db = get_master_conn()
     if request.method == 'GET':
-        if u['role'] == 'master_admin':
-            rows = R(db.execute(
-                "SELECT u.id,u.username,u.full_name,u.role,u.dept_code,"
-                "u.emp_code,u.active,u.created_at,d.name dept_name "
-                "FROM users u LEFT JOIN departments d ON d.code=u.dept_code "
-                "ORDER BY u.dept_code,u.full_name").fetchall())
+        if is_master_admin(u):
+            rows = R(db.execute(f"SELECT {USER_COLS} FROM users u LEFT JOIN departments d ON d.code=u.dept_code "
+                                "ORDER BY u.dept_code,u.full_name").fetchall())
         else:
-            rows = R(db.execute(
-                "SELECT u.id,u.username,u.full_name,u.role,u.dept_code,"
-                "u.emp_code,u.active,u.created_at,d.name dept_name "
-                "FROM users u LEFT JOIN departments d ON d.code=u.dept_code "
-                "WHERE u.dept_code=? ORDER BY u.full_name",
-                (u['dept_code'],)).fetchall())
-        db.close(); return jsonify(rows)
-
-    d = request.json or {}
-    missing = validate_required(d,'username','password','full_name','role')
-    if missing: return json_error(f"Missing: {', '.join(missing)}")
-    # dept_admin can only create users in own dept
-    dept_code = d.get('dept_code') or u.get('dept_code')
-    if u['role']=='dept_admin': dept_code = u['dept_code']
-    if d['role'] not in ('master_admin','dept_admin','moderator','user'):
-        return json_error('Invalid role')
-    new_id = uid()
-    try:
-        db.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?)",
-            (new_id, d['username'].strip().lower(),
-             hash_password(d['password']),
-             d['full_name'], d['role'],
-             dept_code, d.get('emp_code',''), 1,
-             datetime.datetime.now().isoformat()))
-        log_audit('USER_CREATE','user',new_id,'API created: '+d['username'])
-        db.commit()
-    except sqlite3.IntegrityError:
-        return json_error('Username already exists', 409)
-    finally: db.close()
-    return jsonify({'id':new_id})
+            rows = R(db.execute(f"SELECT {USER_COLS} FROM users u LEFT JOIN departments d ON d.code=u.dept_code "
+                                "WHERE u.dept_code=? ORDER BY u.full_name", (u['dept_code'],)).fetchall())
+        return jsonify(rows)
+    return jsonify({'id': create_user(u, request.json or {})})
 
 @app.route('/api/users/<uid2>', methods=['PUT','DELETE'])
 def user_api(uid2):
-    err = require_role('master_admin','dept_admin')
-    if err: return err
     u = current_user()
     db = get_master_conn()
     target = db.execute("SELECT * FROM users WHERE id=?", (uid2,)).fetchone()
-    if not target: db.close(); return json_error('User not found',404)
-    # dept_admin can only manage own dept users
-    if u['role']=='dept_admin' and dict(target).get('dept_code')!=u['dept_code']:
-        db.close(); return json_error('Access denied',403)
+    if not target: raise ApiError('not_found', 'User not found')
+    _check_manage(u, target['dept_code'], target['role'])
     if request.method == 'DELETE':
+        if uid2 == u['id']:
+            raise ApiError('bad_request', 'You cannot deactivate your own account')
         db.execute("UPDATE users SET active=0 WHERE id=?", (uid2,))
-        db.commit(); db.close(); return jsonify({'ok':True})
-    d = request.json or {}
-    pw_hash = dict(target)['password_hash']
-    if d.get('password'): pw_hash = hash_password(d['password'])
-    db.execute(
-        "UPDATE users SET full_name=?,role=?,dept_code=?,emp_code=?,active=?,password_hash=? WHERE id=?",
-        (d.get('full_name', target['full_name']),
-         d.get('role', target['role']),
-         d.get('dept_code', target['dept_code']),
-         d.get('emp_code', target['emp_code']),
-         1 if d.get('active',True) else 0,
-         pw_hash, uid2))
-    db.commit(); db.close()
+        db.commit()
+        log_audit('USER_DISABLE', 'user', uid2, f"Deactivated {target['username']}")
+        return jsonify({'ok':True})
+    update_user(u, uid2, request.json or {})
     return jsonify({'ok':True})
 
 @app.route('/api/master/summary')
@@ -4016,7 +4309,8 @@ tbody tr:last-child td{border-bottom:none}
   <div class="topbar-actions">
     {% if current_user_role == 'master_admin' %}<span class="badge b-master_admin">Master Admin</span>{% elif current_user_role == 'dept_admin' %}<span class="badge b-dept_admin">Dept Admin &mdash; {{ current_dept_name }}</span>{% endif %}
     <a href="/" class="tbtn">&#8592; Back to App</a>
-    <a href="/logout" class="tbtn">Sign Out &#128682;</a>
+    <form method="POST" action="/logout" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="tbtn" style="font:inherit;cursor:pointer">Sign Out &#128682;</button></form>
   </div>
 </div>
 <div class="container">
@@ -4025,6 +4319,7 @@ tbody tr:last-child td{border-bottom:none}
     <button class="tab-btn active" onclick="switchAdminTab('users',this)">&#128100; Users</button>
     <button class="tab-btn" onclick="switchAdminTab('masters',this)">&#9881; Masters</button>
     <button class="tab-btn" onclick="switchAdminTab('audit',this)">&#128203; Audit Log</button>
+    <button class="tab-btn" onclick="switchAdminTab('tabperms',this)">&#128274; Tab Permissions</button>
   </div>
 
   <!-- USERS -->
@@ -4037,7 +4332,7 @@ tbody tr:last-child td{border-bottom:none}
     </div>
     <div class="card">
       <div class="card-head"><h2>&#43; Create New User</h2></div>
-      <form method="POST" action="/admin/users/create">
+      <form method="POST" action="/admin/users/create"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <div class="form-row">
           <div class="fg"><label>Full Name *</label><input name="full_name" placeholder="Full name" required autocomplete="off"></div>
           <div class="fg"><label>Username *</label><input name="username" placeholder="username" required autocomplete="off"></div>
@@ -4082,7 +4377,7 @@ tbody tr:last-child td{border-bottom:none}
       </div>
       <div style="overflow-x:auto"><table id="users-table">
         <thead><tr>
-          <th>Name / Username</th><th>Department</th><th>Role</th><th>Emp Code</th><th>Status</th><th>Reset Password</th><th style="text-align:center">Actions</th>
+          <th>Name / Username</th><th>Department</th><th>Role</th><th>Emp Code</th><th>Status</th><th>Locked until</th><th>Reset Password</th><th style="text-align:center">Actions</th>
         </tr></thead>
         <tbody>{% for u in users %}
         <tr data-role="{{ u.role }}" data-name="{{ u.full_name|lower }} {{ u.username|lower }}" data-dept="{{ (u.dept_name or '')|lower }}">
@@ -4096,8 +4391,11 @@ tbody tr:last-child td{border-bottom:none}
           <td><span class="badge b-{{ u.role }}">{{ u.role.replace('_',' ') }}</span></td>
           <td style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--muted)">{{ u.emp_code or '&#8212;' }}</td>
           <td><span class="status-{{ 'active' if u.active else 'inactive' }}" style="display:flex;align-items:center;font-size:11px;font-weight:600;color:{{ '#10DF8A' if u.active else '#6B7A9F' }}"><span class="status-dot"></span>{{ 'Active' if u.active else 'Inactive' }}</span></td>
+          <td style="font-size:11px">{% if u.locked_until and u.locked_until > now_iso %}<span style="color:var(--red);font-weight:600">{{ u.locked_until.replace('T',' ') }}</span>
+            <form method="POST" action="/admin/users/{{ u.id }}/clear_lock" style="display:inline" onsubmit="return confirm('Clear the login lock for @{{ u.username }}?')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn btn-ghost btn-sm" type="submit">Clear lock</button></form>
+            {% else %}<span style="color:var(--muted)">&#8212;</span>{% endif %}</td>
           <td>
-            <form method="POST" action="/admin/users/{{ u.id }}/reset" style="display:flex;gap:6px;align-items:center">
+            <form method="POST" action="/admin/users/{{ u.id }}/reset" style="display:flex;gap:6px;align-items:center"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <div class="pw-input-wrap"><input name="new_password" type="password" placeholder="New password" style="padding:6px 32px 6px 10px;border:1.5px solid var(--border);border-radius:6px;font-size:11px;width:130px;background:var(--bg-3);color:var(--text);outline:none;transition:.2s" onfocus="this.style.borderColor='var(--border-glow)'" onblur="this.style.borderColor='var(--border)'"><button type="button" class="pw-toggle" onclick="togglePwEl(this.previousElementSibling,this)">&#128065;</button></div>
               <button class="btn btn-warn btn-sm" type="submit">Reset</button>
             </form>
@@ -4105,7 +4403,7 @@ tbody tr:last-child td{border-bottom:none}
           <td>
             <div style="display:flex;gap:5px;justify-content:center;flex-wrap:wrap">
               <button class="btn btn-ghost btn-sm" onclick="openEdit('{{ u.id }}','{{ u.username }}','{{ u.full_name }}','{{ u.role }}','{{ u.dept_code or '' }}','{{ u.emp_code or '' }}')">&#9998; Edit</button>
-              <form method="POST" action="/admin/users/{{ u.id }}/toggle" style="display:inline"><button class="btn btn-sm {{ 'btn-danger' if u.active else 'btn-success' }}" type="submit">{{ 'Disable' if u.active else 'Enable' }}</button></form>
+              <form method="POST" action="/admin/users/{{ u.id }}/toggle" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn btn-sm {{ 'btn-danger' if u.active else 'btn-success' }}" type="submit">{{ 'Disable' if u.active else 'Enable' }}</button></form>
               {% if current_user_role == 'master_admin' and u.username != 'admin' %}<button class="btn btn-danger btn-sm" onclick="confirmDelete('{{ u.id }}','{{ u.username }}')">&#128465;</button>{% endif %}
             </div>
           </td>
@@ -4147,13 +4445,32 @@ tbody tr:last-child td{border-bottom:none}
       </table></div>
     </div>
   </div>
+
+  <!-- TAB PERMISSIONS -->
+  <div id="admin-tab-tabperms" class="tab-panel">
+    <div style="max-width:960px;margin:0 auto;padding:24px 0">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:18px">
+        <div>
+          <h2 style="font-size:18px;font-weight:800;margin:0">&#128274; Tab Permissions</h2>
+          <p style="font-size:12px;color:#888;margin:4px 0 0">Control which tabs each role can see, write to, or delete from. Changes apply on next page load.</p>
+        </div>
+        <button onclick="saveTabPerms()" style="padding:9px 22px;border-radius:8px;background:#ED1C24;color:#fff;border:none;cursor:pointer;font-weight:700;font-size:13px">&#128190; Save Changes</button>
+      </div>
+      <div id="tab-perms-container" style="background:#fff;border-radius:12px;box-shadow:0 1px 8px rgba(0,0,0,.10);overflow:auto">
+        <div style="padding:24px;color:#aaa;font-style:italic">Loading permission matrix…</div>
+      </div>
+      <p style="font-size:11px;color:#aaa;margin-top:10px">&#9432; master_admin always has full access and cannot be restricted.</p>
+    </div>
+  </div>
+  <!-- end tabperms -->
+
 </div>
 
 <!-- EDIT MODAL -->
 <div class="modal-overlay" id="edit-modal">
   <div class="modal">
     <div class="modal-head"><h3>&#9998; Edit User</h3><button class="xbtn" onclick="closeEdit()">&#10005;</button></div>
-    <form method="POST" id="edit-form">
+    <form method="POST" id="edit-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <div class="modal-body">
         <div class="grid2">
           <div class="mfg"><label>Full Name *</label><input name="name" id="e-name" required autocomplete="off"></div>
@@ -4193,11 +4510,14 @@ tbody tr:last-child td{border-bottom:none}
       <p style="font-size:13px;color:var(--text-2);margin-bottom:8px">Delete user <strong id="del-username" style="color:var(--red)"></strong>?</p>
       <p style="font-size:11px;color:var(--muted)">This cannot be undone. All assignments linked to this user will be removed.</p>
     </div>
-    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeDelModal()">Cancel</button><form method="POST" id="del-form" style="display:inline"><button class="btn" type="submit" style="background:var(--red);color:#fff;font-weight:700">Delete</button></form></div>
+    <div class="modal-foot"><button class="btn btn-ghost" onclick="closeDelModal()">Cancel</button><form method="POST" id="del-form" style="display:inline"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn" type="submit" style="background:var(--red);color:#fff;font-weight:700">Delete</button></form></div>
   </div>
 </div>
 
 <script>
+const CSRF_TOKEN='{{ csrf_token }}';
+function apiFetch(url,opts){opts=opts||{};opts.credentials='same-origin';opts.headers=Object.assign({},opts.headers||{},{'X-CSRF-Token':CSRF_TOKEN,'X-Requested-With':'XMLHttpRequest'});return fetch(url,opts)}
+
 function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 function togglePw(id,btn){var el=document.getElementById(id);el.type=el.type==='password'?'text':'password';btn.textContent=el.type==='password'?'👁':'🙈'}
 function togglePwEl(el,btn){el.type=el.type==='password'?'text':'password';btn.textContent=el.type==='password'?'👁':'🙈'}
@@ -4212,6 +4532,139 @@ function switchAdminTab(name,btn){
   document.getElementById('admin-tab-'+name).classList.add('active');btn.classList.add('active');
   if(name==='audit')loadAudit();
   if(name==='masters')loadMasters(_mastersCat,document.querySelector('.cat-btn.active'));
+  if(name==='tabperms')loadTabPerms();
+}
+
+// ── TAB PERMISSIONS MATRIX ────────────────────────────────────────────────
+var _tabPermsData = []
+var TAB_META = [
+  {id:'dashboard', label:'Dashboard',        icon:'&#128202;'},
+  {id:'team',      label:'Team',             icon:'&#128101;'},
+  {id:'master',    label:'Master Setup',     icon:'&#128295;'},
+  {id:'data',      label:'Data Manager',     icon:'&#128193;'},
+  {id:'entry',     label:'Quick Entry',      icon:'&#9889;'},
+  {id:'reports',   label:'Reports',          icon:'&#128200;'},
+  {id:'mpcp',      label:'MPCP Management',  icon:'&#127919;'},
+  {id:'org',       label:'Org Tree',         icon:'&#127970;'},
+]
+var ROLE_META = [
+  {id:'master_admin', label:'Master Admin', color:'#7c3aed', locked:true},
+  {id:'dept_admin',   label:'Dept Admin',   color:'#1d4ed8', locked:false},
+  {id:'moderator',    label:'Moderator',    color:'#0369a1', locked:false},
+  {id:'user',         label:'User',         color:'#374151', locked:false},
+]
+
+function loadTabPerms(){
+  var container = document.getElementById('tab-perms-container')
+  if(!container) return
+  container.innerHTML = '<div style="padding:24px;color:#aaa;font-style:italic">Loading…</div>'
+  apiFetch('/api/tab_permissions')
+    .then(function(r){ return r.json() })
+    .then(function(rows){
+      if(!Array.isArray(rows)){
+        container.innerHTML = '<div style="padding:24px;color:red">Error loading permissions: '+(rows.error||'unexpected response')+'</div>'
+        return
+      }
+      _tabPermsData = rows
+      // If empty (first boot race), seed with defaults and retry once
+      if(!rows.length){
+        container.innerHTML = '<div style="padding:24px;color:#aaa;font-style:italic">Seeding defaults…</div>'
+        setTimeout(function(){ loadTabPerms() }, 1200)
+        return
+      }
+      renderTabPermsMatrix(rows)
+    })
+    .catch(function(e){ container.innerHTML = '<div style="padding:24px;color:red">Network error: '+e.message+'</div>' })
+}
+
+function renderTabPermsMatrix(rows){
+  var container = document.getElementById('tab-perms-container')
+  if(!container) return
+  // Build lookup: role+tab -> {visible,can_write,can_delete}
+  var lookup = {}
+  rows.forEach(function(r){ lookup[r.role+':'+r.tab] = r })
+
+  var html = '<table style="width:100%;border-collapse:collapse;font-size:12px">'
+  // Header row: role columns
+  html += '<thead><tr>'
+  html += '<th style="padding:12px 16px;text-align:left;background:#f8f8f8;border-bottom:2px solid #eee;width:140px;font-size:11px;color:#555;font-weight:700;text-transform:uppercase;letter-spacing:.5px">TAB</th>'
+  ROLE_META.forEach(function(role){
+    html += '<th style="padding:12px 8px;text-align:center;background:#f8f8f8;border-bottom:2px solid #eee;min-width:160px">'
+    html += '<span style="display:inline-block;padding:3px 10px;border-radius:20px;background:'+role.color+';color:#fff;font-size:10px;font-weight:700">'+role.label+'</span>'
+    if(role.locked) html += '<div style="font-size:9px;color:#aaa;margin-top:3px">always full access</div>'
+    html += '</th>'
+  })
+  html += '</tr></thead><tbody>'
+
+  // One row per tab
+  TAB_META.forEach(function(tab, ti){
+    var bg = ti%2===0 ? '#fff' : '#fafafa'
+    html += '<tr style="background:'+bg+'">'
+    html += '<td style="padding:10px 16px;border-bottom:1px solid #f0f0f0;font-weight:700;font-size:12px">'
+    html += tab.icon+' '+tab.label+'</td>'
+
+    ROLE_META.forEach(function(role){
+      var key = role.id+':'+tab.id
+      var p = lookup[key] || {visible:1,can_write:1,can_delete:0}
+      html += '<td style="padding:10px 8px;border-bottom:1px solid #f0f0f0;text-align:center">'
+      if(role.locked){
+        html += '<span style="color:#aaa;font-size:11px">&#128274; locked</span>'
+      } else {
+        html += '<div style="display:flex;flex-direction:column;gap:5px;align-items:center">'
+        // Visible toggle
+        html += '<label style="display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer">'
+        html += '<input type="checkbox" data-role="'+role.id+'" data-tab="'+tab.id+'" data-field="visible" '+(p.visible?'checked':'')+' onchange="onPermChange(this)">'
+        html += '<span style="color:#374151">Visible</span></label>'
+        // Write toggle
+        html += '<label style="display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer" id="wlabel-'+role.id+'-'+tab.id+'">'
+        html += '<input type="checkbox" data-role="'+role.id+'" data-tab="'+tab.id+'" data-field="can_write" '+(p.can_write&&p.visible?'checked':'')+' '+(p.visible?'':'disabled')+' onchange="onPermChange(this)">'
+        html += '<span style="color:#374151">Write</span></label>'
+        // Delete toggle
+        html += '<label style="display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer" id="dlabel-'+role.id+'-'+tab.id+'">'
+        html += '<input type="checkbox" data-role="'+role.id+'" data-tab="'+tab.id+'" data-field="can_delete" '+(p.can_delete&&p.visible?'checked':'')+' '+(p.visible?'':'disabled')+' onchange="onPermChange(this)">'
+        html += '<span style="color:#374151">Delete</span></label>'
+        html += '</div>'
+      }
+      html += '</td>'
+    })
+    html += '</tr>'
+  })
+
+  html += '</tbody></table>'
+  container.innerHTML = html
+}
+
+function onPermChange(el){
+  var role=el.dataset.role, tab=el.dataset.tab, field=el.dataset.field
+  // If Visible is unchecked, disable and uncheck Write + Delete
+  if(field==='visible'){
+    var on=el.checked
+    ;['can_write','can_delete'].forEach(function(f){
+      var cb = document.querySelector('[data-role="'+role+'"][data-tab="'+tab+'"][data-field="'+f+'"]')
+      if(cb){ cb.disabled=!on; if(!on) cb.checked=false }
+    })
+  }
+}
+
+function saveTabPerms(){
+  var payload = []
+  TAB_META.forEach(function(tab){
+    ROLE_META.forEach(function(role){
+      if(role.locked) return
+      var get = function(field){
+        var cb = document.querySelector('[data-role="'+role.id+'"][data-tab="'+tab.id+'"][data-field="'+field+'"]')
+        return cb ? (cb.checked?1:0) : 1
+      }
+      payload.push({role:role.id, tab:tab.id, visible:get('visible'), can_write:get('can_write'), can_delete:get('can_delete')})
+    })
+  })
+  apiFetch('/api/tab_permissions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+    .then(function(r){return r.json()})
+    .then(function(res){
+      if(res.ok) alert('Tab permissions saved. Changes apply on next login.')
+      else alert('Save failed: '+(res.error||'unknown error'))
+    })
+    .catch(function(){ alert('Network error saving permissions') })
 }
 function filterUsers(q){
   var rf=document.getElementById('role-filter')?.value||'';q=(q||'').toLowerCase();
@@ -4243,7 +4696,7 @@ function loadMasters(cat,btn){
   document.getElementById('master-cat').value=cat;
   var el=document.getElementById('masters-content');
   el.innerHTML='<div style="text-align:center;padding:32px;color:var(--muted);font-size:12px">Loading...</div>';
-  fetch('/api/masters/'+cat,{credentials:'include'}).then(function(r){return r.json()}).then(function(rows){
+  apiFetch('/api/masters/'+cat,{credentials:'include'}).then(function(r){return r.json()}).then(function(rows){
     var html='<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">'
       +'<div style="font-size:12px;font-weight:600;color:var(--text-2)">'+(catIcons[cat]||'')+' '+catLabels[cat]
       +'<span style="color:var(--muted);font-weight:400;margin-left:8px">('+rows.length+' items)</span></div>'
@@ -4293,14 +4746,14 @@ function saveMaster(){
   if(!val){alert('Value is required');return}
   var url=mid?'/api/masters/'+mid:'/api/masters';var method=mid?'PUT':'POST';
   var body=mid?{value:val,label:lbl,sort_order:srt}:{category:cat,value:val,label:lbl,sort_order:srt};
-  fetch(url,{method:method,credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+  apiFetch(url,{method:method,credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
     .then(function(r){return r.json()}).then(function(d){
       if(d.ok||d.id){closeMasterModal();loadMasters(_mastersCat,null)}else alert(d.error||'Error saving');
     }).catch(function(e){alert('Error: '+e.message)});
 }
 function deleteMaster(id,val){
   if(!confirm('Delete "'+val+'"? This cannot be undone.'))return;
-  fetch('/api/masters/'+id,{method:'DELETE',credentials:'include'}).then(function(r){return r.json()}).then(function(d){
+  apiFetch('/api/masters/'+id,{method:'DELETE',credentials:'include'}).then(function(r){return r.json()}).then(function(d){
     if(d.ok)loadMasters(_mastersCat,null);else alert(d.error||'Error');
   });
 }
@@ -4310,7 +4763,7 @@ function filterAudit(q){
 function loadAudit(){
   var tb=document.getElementById('audit-tbody');
   tb.innerHTML="<tr><td colspan='4' style='text-align:center;padding:28px;color:var(--muted)'>Loading...</td></tr>";
-  fetch('/api/audit_log').then(function(r){return r.json()}).then(function(rows){
+  apiFetch('/api/audit_log').then(function(r){return r.json()}).then(function(rows){
     if(!rows.length){tb.innerHTML="<tr><td colspan='4' style='text-align:center;padding:28px;color:var(--muted)'>No audit records yet.</td></tr>";return}
     var icons={LOGIN:'🔑',LOGOUT:'🚪',USER_CREATE:'👤',USER_EDIT:'✏️',USER_ENABLE:'✅',USER_DISABLE:'🚫',PASSWORD_RESET:'🗝️',PASSWORD_CHANGE:'🔒',EMP_CREATE:'👷',EMP_UPDATE:'✏️',EMP_DELETE:'🗑️',MP_SAVE:'📋',MP_DELETE:'🗑️',CP_SAVE:'📌',CP_DELETE:'🗑️',PERF_IMPORT:'📊',DEPT_CREATE:'🏢',LOC_SAVE:'📍',MPCP_PUBLISH:'🚀',MPCP_STATUS:'🔄',MASTER_CREATE:'⚙️',MASTER_UPDATE:'✏️'};
     var bgMap={LOGIN:'rgba(45,158,255,.04)',USER_CREATE:'rgba(16,223,138,.04)',USER_DISABLE:'rgba(255,45,58,.04)',USER_ENABLE:'rgba(16,223,138,.04)',PASSWORD_RESET:'rgba(255,176,32,.04)',EMP_DELETE:'rgba(255,45,58,.04)',MPCP_PUBLISH:'rgba(139,92,246,.04)'};
@@ -4341,6 +4794,8 @@ function loadAudit(){
   var el=document.getElementById(id);if(el)el.addEventListener('click',function(e){if(e.target===this)this.classList.remove('open')});
 });
 document.addEventListener('keydown',function(e){if(e.key==='Escape'){closeEdit();closeMasterModal();closeDelModal()}});
+// Pre-load tab permissions so matrix is ready when user clicks the tab
+loadTabPerms();
 </script></body></html>"""
 
 def admin_users_data(db, current_role, current_dept):
@@ -4360,174 +4815,852 @@ def admin_users_data(db, current_role, current_dept):
 @app.route('/api/change_password', methods=['POST'])
 def change_password():
     u = current_user()
-    if not u: return json_error('Not authenticated', 401)
     d = request.json or {}
     cur = d.get('current','')
     new_pw = d.get('new_password','')
     if not cur or not new_pw:
         return json_error('All fields required')
-    if len(new_pw) < 6:
-        return json_error('Password must be at least 6 characters')
+    rule = password_problem(new_pw, u.get('username'))
+    if rule: raise ApiError('bad_request', rule)
     db = get_master_conn()
     user = db.execute("SELECT * FROM users WHERE id=?", (u['id'],)).fetchone()
     if not user or not verify_password(cur, user['password_hash']):
-        db.close()
-        return json_error('Current password is incorrect', 403)
-    db.execute("UPDATE users SET password_hash=? WHERE id=?",
-               (hash_password(new_pw), u['id']))
-    db.commit()
+        raise ApiError('forbidden_capability', 'Current password is incorrect', 403)
+    _set_password(u['id'], new_pw)
     log_audit('PASSWORD_CHANGE', 'user', u['id'], 'Self-service password change')
-    db.close()
+    fresh = dict(u); fresh['must_change'] = False; session['mpcp_user'] = fresh
     return jsonify({'ok': True})
 
 @app.route('/api/audit_log')
 def get_audit_log():
-    err = require_role('master_admin')
-    if err: return err
     db = get_master_conn()
-    rows = db.execute(
-        "SELECT * FROM audit_log ORDER BY ts DESC LIMIT 200"
-    ).fetchall()
-    db.close()
+    limit = min(int(request.args.get('limit', 200) or 200), 1000)
+    rows = db.execute("SELECT * FROM audit_log ORDER BY ts DESC, id DESC LIMIT ?", (limit,)).fetchall()
     return jsonify([dict(r) for r in rows])
 
 
-@app.route('/admin')
-@app.route('/admin/users')
-def admin_panel():
-    err = require_role('master_admin','dept_admin')
-    if err: return err
+@app.context_processor
+def _template_ctx():
+    return {'csrf_token': session.get('csrf', ''), 'now_iso': datetime.datetime.now().isoformat(timespec='seconds')}
+
+
+def _render_admin(msg=None, msg_type=None):
     u = current_user()
     db = get_master_conn()
     users, depts = admin_users_data(db, u['role'], u.get('dept_code'))
-    db.close()
-    return render_template_string(ADMIN_HTML, users=users, departments=depts,
-        current_user_role=u['role'],
-        current_dept_code=u.get('dept_code',''),
-        current_dept_name=next((d['name'] for d in depts if d['code']==u.get('dept_code')), 'All Departments'),
-        msg=None, msg_type=None)
-
-@app.route('/admin/users/create', methods=['POST'])
-def admin_create_user():
-    err = require_role('master_admin','dept_admin')
-    if err: return err
-    u = current_user()
-    d = request.form
-    pw = d.get('password','')
-    if not d.get('full_name') or not d.get('username') or not pw:
-        return _admin_msg('Full name, username and password required', 'err')
-    if len(pw) < 6:
-        return _admin_msg('Password must be at least 6 characters', 'err')
-    role = d.get('role','user')
-    if u['role'] == 'dept_admin':
-        role = role if role in ('user','moderator','dept_admin') else 'user'
-        dept_code = u['dept_code']  # dept_admin locked to own dept
-    else:
-        # master_admin can assign any dept (including None for master-level users)
-        dept_code = d.get('dept_code','').strip() or None
-    db = get_master_conn()
-    try:
-        new_id = uid()
-        db.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?)",
-            (new_id, d['username'].strip().lower(), hash_password(pw),
-             d['full_name'], role, dept_code, d.get('emp_code',''), 1,
-             datetime.datetime.now().isoformat()))
-        db.commit()
-        log_audit('USER_CREATE','user',new_id,'Admin created: '+d['username'])
-        return _admin_msg(f"User @{d['username']} created successfully", 'ok')
-    except sqlite3.IntegrityError:
-        return _admin_msg(f"Username @{d['username']} already exists", 'err')
-    finally: db.close()
-
-@app.route('/admin/users/<uid2>/delete', methods=['POST'])
-def admin_delete_user(uid2):
-    err = require_role('master_admin')
-    if err: return jsonify({'ok': False, 'error': 'Access denied'}), 403
-    u = current_user()
-    if u['id'] == uid2:
-        return jsonify({'ok': False, 'error': 'Cannot delete your own account'})
-    db = get_master_conn()
-    try:
-        user = db.execute('SELECT username FROM users WHERE id=?', (uid2,)).fetchone()
-        if not user:
-            return jsonify({'ok': False, 'error': 'User not found'})
-        if user['username'] == 'admin':
-            return jsonify({'ok': False, 'error': 'Cannot delete master admin account'})
-        db.execute('DELETE FROM users WHERE id=?', (uid2,))
-        log_audit('USER_DELETE', 'user', uid2, f'Admin deleted user {user["username"]}')
-        db.commit()
-        return jsonify({'ok': True, 'msg': f'User {user["username"]} deleted'})
-    except Exception as ex:
-        return jsonify({'ok': False, 'error': str(ex)})
-    finally:
-        db.close()
-
-@app.route('/admin/users/<uid2>/reset', methods=['POST'])
-def admin_reset_pw(uid2):
-    err = require_role('master_admin','dept_admin')
-    if err: return err
-    pw = request.form.get('new_password','')
-    if len(pw) < 6:
-        return _admin_msg('Password must be at least 6 characters', 'err')
-    db = get_master_conn()
-    db.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(pw), uid2))
-    log_audit('PASSWORD_RESET', 'user', uid2, 'Admin password reset')
-    db.commit(); db.close()
-    return _admin_msg('Password reset successfully', 'ok')
-
-
-@app.route('/admin/users/<uid2>/edit', methods=['POST'])
-def admin_edit_user(uid2):
-    err = require_role('master_admin','dept_admin')
-    if err: return err
-    name     = request.form.get('name','').strip()
-    username = request.form.get('username','').strip()
-    role     = request.form.get('role','').strip()
-    dept     = request.form.get('dept','').strip()
-    emp      = request.form.get('emp_code','').strip()
-    if not name or not username or not role:
-        return _admin_msg('Name, username and role are required', 'err')
-    db = get_master_conn()
-    try:
-        existing = db.execute('SELECT id FROM users WHERE username=? AND id!=?', (username, uid2)).fetchone()
-        if existing:
-            return _admin_msg(f'Username @{username} already exists', 'err')
-        db.execute('UPDATE users SET full_name=?, username=?, role=?, dept_code=?, emp_code=? WHERE id=?',
-                   (name, username, role, dept, emp, uid2))
-        log_audit('USER_EDIT', 'user', uid2, f'Admin edited user {username}')
-        db.commit()
-        return _admin_msg('User updated successfully', 'ok')
-    except Exception as ex:
-        return _admin_msg(str(ex), 'err')
-    finally:
-        db.close()
-@app.route('/admin/users/<uid2>/toggle', methods=['POST'])
-def admin_toggle_user(uid2):
-    err = require_role('master_admin','dept_admin')
-    if err: return err
-    u = current_user()
-    db = get_master_conn()
-    target = db.execute("SELECT * FROM users WHERE id=?", (uid2,)).fetchone()
-    if not target: db.close(); return _admin_msg('User not found', 'err')
-    if u['role']=='dept_admin' and dict(target).get('dept_code')!=u['dept_code']:
-        db.close(); return _admin_msg('Access denied', 'err')
-    new_active = 0 if dict(target)['active'] else 1
-    db.execute("UPDATE users SET active=? WHERE id=?", (new_active, uid2))
-    log_audit('USER_'+(' ENABLE' if new_active else 'DISABLE').strip(), 'user', uid2, f'active={new_active}')
-    db.commit(); db.close()
-    status = 'enabled' if new_active else 'disabled'
-    return _admin_msg(f"User {status} successfully", 'ok')
-
-def _admin_msg(msg, msg_type):
-    u = current_user()
-    db = get_master_conn()
-    users, depts = admin_users_data(db, u['role'], u.get('dept_code'))
-    db.close()
     return render_template_string(ADMIN_HTML, users=users, departments=depts,
         current_user_role=u['role'],
         current_dept_code=u.get('dept_code',''),
         current_dept_name=next((d['name'] for d in depts if d['code']==u.get('dept_code')), 'All Departments'),
         msg=msg, msg_type=msg_type)
 
+
+@app.route('/admin')
+@app.route('/admin/users')
+def admin_panel():
+    return _render_admin()
+
+@app.route('/admin/users/create', methods=['POST'])
+def admin_create_user():
+    f = request.form
+    try:
+        create_user(current_user(), {'username': f.get('username'), 'full_name': f.get('full_name'),
+                                     'password': f.get('password', ''), 'role': f.get('role', 'user'),
+                                     'dept_code': f.get('dept_code', ''), 'emp_code': f.get('emp_code', '')})
+    except ApiError as e:
+        return _admin_msg(e.detail, 'err')
+    return _admin_msg(f"User @{f.get('username','').strip().lower()} created; they must change the password at first sign-in", 'ok')
+
+@app.route('/admin/users/<uid2>/delete', methods=['POST'])
+def admin_delete_user(uid2):
+    u = current_user()
+    if u['id'] == uid2:
+        return jsonify({'ok': False, 'error': 'Cannot delete your own account'})
+    db = get_master_conn()
+    user = db.execute('SELECT * FROM users WHERE id=?', (uid2,)).fetchone()
+    if not user:
+        return jsonify({'ok': False, 'error': 'User not found'})
+    if user['role'] == 'master_admin' and db.execute(
+            "SELECT COUNT(*) FROM users WHERE role='master_admin' AND active=1 AND id<>?", (uid2,)).fetchone()[0] == 0:
+        return jsonify({'ok': False, 'error': 'Cannot delete the last active master admin'})
+    db.execute('DELETE FROM users WHERE id=?', (uid2,))
+    db.commit()
+    log_audit('USER_DELETE', 'user', uid2, f'Admin deleted user {user["username"]}', old=dict(user) | {'password_hash': '***'})
+    return jsonify({'ok': True, 'msg': f'User {user["username"]} deleted'})
+
+@app.route('/admin/users/<uid2>/reset', methods=['POST'])
+def admin_reset_pw(uid2):
+    pw = request.form.get('new_password','')
+    try:
+        update_user(current_user(), uid2, {'password': pw})
+    except ApiError as e:
+        return _admin_msg(e.detail, 'err')
+    log_audit('PASSWORD_RESET', 'user', uid2, 'Admin password reset')
+    return _admin_msg('Password reset; the user must change it at next sign-in', 'ok')
+
+@app.route('/admin/users/<uid2>/edit', methods=['POST'])
+def admin_edit_user(uid2):
+    f = request.form
+    if not f.get('name','').strip() or not f.get('username','').strip() or not f.get('role','').strip():
+        return _admin_msg('Name, username and role are required', 'err')
+    try:
+        update_user(current_user(), uid2, {'full_name': f.get('name').strip(), 'username': f.get('username').strip(),
+                                           'role': f.get('role').strip(), 'dept_code': f.get('dept', '').strip(),
+                                           'emp_code': f.get('emp_code', '').strip()})
+    except ApiError as e:
+        return _admin_msg(e.detail, 'err')
+    return _admin_msg('User updated successfully', 'ok')
+
+@app.route('/admin/users/<uid2>/toggle', methods=['POST'])
+def admin_toggle_user(uid2):
+    u = current_user()
+    db = get_master_conn()
+    target = db.execute("SELECT * FROM users WHERE id=?", (uid2,)).fetchone()
+    if not target: return _admin_msg('User not found', 'err')
+    if not perm.can_manage_user(u, target['dept_code'], target['role']):
+        return _admin_msg('Access denied', 'err')
+    if uid2 == u['id']:
+        return _admin_msg('You cannot disable your own account', 'err')
+    new_active = 0 if target['active'] else 1
+    db.execute("UPDATE users SET active=? WHERE id=?", (new_active, uid2))
+    db.commit()
+    log_audit('USER_ENABLE' if new_active else 'USER_DISABLE', 'user', uid2, f'active={new_active}')
+    return _admin_msg(f"User {'enabled' if new_active else 'disabled'} successfully", 'ok')
+
+@app.route('/admin/users/<uid2>/clear_lock', methods=['POST'])
+def admin_clear_lock(uid2):
+    u = current_user()
+    db = get_master_conn()
+    target = db.execute("SELECT * FROM users WHERE id=?", (uid2,)).fetchone()
+    if not target: return _admin_msg('User not found', 'err')
+    if not perm.can_manage_user(u, target['dept_code'], target['role']):
+        return _admin_msg('Access denied', 'err')
+    db.execute("UPDATE users SET locked_until='', failed_logins=0 WHERE id=?", (uid2,))
+    db.execute("DELETE FROM login_attempts WHERE username=?", (target['username'],))
+    db.commit()
+    log_audit('USER_UNLOCK', 'user', uid2, f"Cleared login lock for {target['username']}")
+    return _admin_msg(f"Login lock cleared for @{target['username']}", 'ok')
+
+# ── TAB PERMISSIONS API ──────────────────────────────────────────────────────
+@app.route('/api/tab_permissions', methods=['GET'])
+def get_tab_permissions():
+    db = get_master_conn()
+    rows = [dict(r) for r in db.execute(
+        "SELECT * FROM tab_permissions ORDER BY role, tab").fetchall()]
+    db.close()
+    return jsonify(rows)
+
+@app.route('/api/tab_permissions', methods=['POST'])
+def save_tab_permissions():
+    data = request.get_json() or []
+    db = get_master_conn()
+    for row in data:
+        role = row.get('role','').strip()
+        tab  = row.get('tab','').strip()
+        if not role or not tab: continue
+        db.execute(
+            "INSERT INTO tab_permissions(role,tab,visible,can_write,can_delete) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(role,tab) DO UPDATE SET visible=excluded.visible,"
+            "can_write=excluded.can_write,can_delete=excluded.can_delete",
+            (role, tab, int(row.get('visible',1)),
+             int(row.get('can_write',1)), int(row.get('can_delete',0))))
+    log_audit('TAB_PERMS_SAVE','tab_permissions','','Saved tab permission matrix')
+    db.commit(); db.close()
+    return jsonify({'ok': True})
+
+def _admin_msg(msg, msg_type):
+    return _render_admin(msg, msg_type)
+
+# ── SYSTEM ADMINISTRATION (master_admin) ───────────────────────────────────
+def _age_seconds(iso):
+    try:
+        return int((datetime.datetime.now() - datetime.datetime.fromisoformat(iso)).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+@app.route('/api/health')
+def health():
+    dbs = {}
+    for p in backups.db_files(DATA_DIR):
+        name = os.path.basename(p)
+        c = sqlite3.connect(p)
+        try:
+            counts = {t_: c.execute(f'SELECT COUNT(*) FROM "{t_}"').fetchone()[0] for t_ in dbcore.tables(c)}
+            mism = asg.mismatches(c) if name != 'master.db' else {}
+        finally:
+            c.close()
+        dbs[name] = {'migration_version': migrations.version_of(p), 'rows': counts,
+                     'schema_diff': migrations.schema_diff(p), 'assignment_mismatch': mism}
+    bl = backups.list_backups(CFG)
+    s = STARTUP.get('sentinel') or {}
+    return jsonify({
+        'status': 'ok', 'data_dir': DATA_DIR, 'persistent': STARTUP.get('persistent'),
+        'sentinel': {'id': s.get('id'), 'age_seconds': _age_seconds(s.get('created_at'))},
+        'process_started': PROCESS_STARTED.isoformat(timespec='seconds'),
+        'secret_key_source': SECRET_KEY_SOURCE,
+        'cookies': {'samesite': CFG.COOKIE_SAMESITE, 'secure': CFG.SECURE_COOKIES, 'session_hours': CFG.SESSION_HOURS},
+        'trusted_proxies': CFG.TRUSTED_PROXIES, 'remote_addr': request.remote_addr,
+        'x_forwarded_for': request.headers.get('X-Forwarded-For', ''),
+        'databases': dbs,
+        'last_backup': {'id': bl[0]['id'], 'age_seconds': _age_seconds(bl[0]['created_at'])} if bl else None,
+        'backups_kept': len(bl),
+        'restore': STARTUP.get('restore'), 'restore_failed': backups.last_restore_failure(CFG),
+        'restore_pending': os.path.isdir(CFG.RESTORE_PENDING),
+        'calendar_range': cal.supported_range(),
+    })
+
+
+@app.route('/api/admin/backup', methods=['GET', 'POST'])
+def admin_backup():
+    if request.method == 'GET':
+        return jsonify([{k: b[k] for k in ('id', 'kind', 'created_at', 'pinned', 'note')} | {'files': sorted(b['files'])}
+                        for b in backups.list_backups(CFG)])
+    bid = take_backup('manual', (request.get_json(silent=True) or {}).get('note', ''))
+    log_audit('BACKUP_CREATE', 'backup', bid, 'Manual backup')
+    return jsonify({'id': bid})
+
+
+@app.route('/api/admin/backup/<bid>/download')
+def admin_backup_download(bid):
+    """The one sanctioned download (owner-only, audited): used to take a
+    production backup for the checkpoint 1a dry run. Not offered in the UI."""
+    import zipfile
+    bdir = backups.find_backup(CFG, bid)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        for fn in sorted(os.listdir(bdir)):
+            z.write(os.path.join(bdir, fn), fn)
+    buf.seek(0)
+    log_audit('BACKUP_DOWNLOAD', 'backup', bid, f'Backup {bid} downloaded from {request.remote_addr}')
+    return send_file(buf, mimetype='application/zip', as_attachment=True, download_name=f'mpcp-backup-{bid}.zip')
+
+
+@app.route('/api/admin/restore-stage', methods=['POST'])
+def admin_restore_stage():
+    uploads = {}
+    for f in request.files.getlist('files'):
+        uploads[os.path.basename(f.filename or '')] = f.read()
+    try:
+        out = backups.stage_restore(CFG, uploads)
+    except backups.BackupError as e:
+        raise ApiError(e.code, e.message, **e.details)
+    log_audit('RESTORE_STAGE', 'backup', 'staged', f"Staged restore of {', '.join(out['staged'])}")
+    return jsonify({**out, 'message': 'Restore pending; applies on next restart'})
+
+
+@app.route('/api/admin/migrate-dry-run', methods=['POST'])
+def admin_migrate_dry_run():
+    copy_dir = os.path.join(CFG.REPORTS_DIR, f'dry-run-{datetime.datetime.now():%Y%m%d-%H%M%S}')
+    report = migrations.dry_run(CFG, copy_dir)
+    for f in os.listdir(copy_dir):
+        if f.endswith('.db'):
+            os.remove(os.path.join(copy_dir, f))
+    log_audit('MIGRATE_DRY_RUN', 'system', '', f'Dry run report in {copy_dir}')
+    return jsonify({'report_dir': copy_dir, 'databases': report})
+
+
+# ── ASSIGNMENTS AND TRANSFERS (checkpoint 1b) ──────────────────────────────
+@app.route('/api/assignments')
+def assignments_api():
+    db = get_db()
+    kind = request.args.get('kind', 'cp')
+    if kind not in ('cp', 'mp'):
+        raise ApiError('bad_request', 'kind must be cp or mp')
+    q = f"SELECT a.*, e.name emp_name, e.emp_code FROM {kind}_assignments a LEFT JOIN employees e ON e.id=a.emp_id WHERE 1=1"
+    args = []
+    for k in (f'{kind}_id', 'emp_id'):
+        if request.args.get(k):
+            q += f' AND a.{k}=?'; args.append(request.args[k])
+    if request.args.get('open') == '1':
+        q += ' AND a.valid_to IS NULL'
+    return jsonify(R(db.execute(q + ' ORDER BY a.valid_from DESC', args).fetchall()))
+
+
+@app.route('/api/employees/<eid>/transfer', methods=['GET', 'POST'])
+def employee_transfer(eid):
+    db = get_db()
+    if request.method == 'GET':
+        return jsonify(asg.transfer_preview(db, eid))
+    d = request.json or {}
+    target = (d.get('target_dept') or '').strip().lower()
+    src = g.dept_code
+    tgt_path = get_dept_db_path(target)
+    if not os.path.exists(tgt_path):
+        m = get_master_conn()
+        if not m.execute('SELECT 1 FROM departments WHERE code=?', (target,)).fetchone():
+            raise ApiError('not_found', f'Department {target} not found')
+        _init_dept_db(tgt_path)
+    db.close()
+    res = asg.transfer(g.dept_path, MASTER_DB, tgt_path, src, target, eid, d.get('effective_date'), current_user())
+    return jsonify({'ok': True, **res})
+
+
+# ── DM-3: performance datasets and the import engine (MPCP_DATA_MANAGEMENT_PLAN.md) ──
+from services import import_engine as engine, dataset_service as dsvc  # noqa: E402
+
+UPLOAD_TYPES = ('.xlsx', '.xlsm', '.csv')
+from services import master_import as mimp  # noqa: E402
+
+
+def _master_conn():
+    return _track(dbcore.connect(MASTER_DB))
+
+
+def _save_upload(f, ext):
+    tmp_dir = os.path.join(CFG.DATA_DIR, 'imports', '_upload')
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp = os.path.join(tmp_dir, uuid.uuid4().hex + ext)
+    f.save(tmp)
+    return tmp
+
+
+def _drop_upload(tmp):
+    try:
+        os.remove(tmp)  # OD-DM12: only the mapped columns are kept, never the original file
+    except OSError:
+        pass
+
+
+def _kind_cap(kind):
+    """C.10 E25: who may read, preview and commit a batch of this kind."""
+    if kind.startswith('dataset/'):
+        return 'perf.import'
+    return mimp.capability_for(kind)
+
+
+def _require_cap(cap):
+    u = current_user()
+    if not perm.has(cap, u):
+        who = perm.GRANTED_BY.get(cap, 'master_admin')
+        raise ApiError('forbidden_capability', f'Requires {cap} ({who})', status=403, capability=cap, granted_by=who)
+
+
+def _batch_db(bid):
+    """The connection that holds this batch: the department DB, or master.db for
+    departments / lookups batches (masters.manage)."""
+    db = get_db()
+    r = db.execute('SELECT kind FROM import_batches WHERE id=?', (bid,)).fetchone()
+    if r:
+        _require_cap(_kind_cap(r['kind']))
+        return db, r['kind']
+    if perm.has('masters.manage', current_user()):
+        m = _master_conn()
+        r = m.execute('SELECT kind FROM import_batches WHERE id=?', (bid,)).fetchone()
+        if r:
+            return m, r['kind']
+    raise ApiError('not_found', f'Import batch {bid} not found', status=404)
+
+
+def _uname():
+    return (current_user() or {}).get('username', '')
+
+
+def _dataset_id_for_code(db, code):
+    row = db.execute('SELECT id FROM perf_datasets WHERE code=? AND is_current=1', (code.upper(),)).fetchone()
+    if not row:
+        raise ApiError('not_found', f'Dataset {code} not found', status=404)
+    return row['id']
+
+
+def _csv_response(text, name):
+    from flask import Response
+    return Response('﻿' + text, mimetype='text/csv',
+                    headers={'Content-Disposition': f'attachment; filename="{name}"'})
+
+
+@app.route('/api/datasets', methods=['GET', 'POST'])
+def datasets_api():
+    db = get_db()
+    if request.method == 'GET':
+        return jsonify(dsvc.list_definitions(db))
+    body = request.json or {}
+    with atomic_with_master(db):
+        d = dsvc.create_definition(db, body, _uname())
+        log_audit('DATASET_CREATE', 'dataset', d['id'], f"Created dataset {d['code']}", conn=db, new=body)
+    return jsonify(d)
+
+
+@app.route('/api/datasets/<did>', methods=['GET', 'PUT'])
+def dataset_api(did):
+    db = get_db()
+    if request.method == 'GET':
+        return jsonify(dsvc.get_definition(db, did))
+    body = request.json or {}
+    old = dsvc.get_definition(db, did)
+    with atomic_with_master(db):
+        d = dsvc.update_definition(db, did, body, _uname())
+        log_audit('DATASET_UPDATE', 'dataset', did, f"Dataset {d['code']} version {d['version']}", conn=db,
+                  old=old, new=body, reason=body.get('reason', ''))
+    return jsonify(d)
+
+
+@app.route('/api/datasets/<did>/deactivate', methods=['POST'])
+def dataset_deactivate(did):
+    db = get_db()
+    reason = (request.json or {}).get('reason', '').strip()
+    if not reason:
+        raise ApiError('reason_required', 'A reason is required to deactivate a dataset')
+    with atomic_with_master(db):
+        dsvc.deactivate_definition(db, did)
+        log_audit('DATASET_DEACTIVATE', 'dataset', did, 'Dataset deactivated; its CPs are released', conn=db,
+                  reason=reason)
+    return jsonify(dsvc.get_definition(db, did))
+
+
+@app.route('/api/datasets/<did>/expected_columns.csv')
+def dataset_expected_columns(did):
+    db = get_db()
+    defn = dsvc.runtime_definition(db, did)
+    return _csv_response(engine.expected_columns_csv(defn), f"{defn['code']}_expected_columns.csv")
+
+
+@app.route('/api/datasets/<did>/missing')
+def dataset_missing(did):
+    db = get_db()
+    dsvc.get_definition(db, did)
+    page = max(1, int(request.args.get('page', 1) or 1))
+    per = max(1, min(int(request.args.get('per_page', 100) or 100), engine.PAGE_MAX))
+    total = db.execute('SELECT COUNT(*) FROM ds_records WHERE dataset_id=? AND missing_since IS NOT NULL '
+                       'AND deactivated_at IS NULL', (did,)).fetchone()[0]
+    rows = R(db.execute('SELECT record_key, event_date, period_key, status, raw_status, missing_since, last_batch '
+                        'FROM ds_records WHERE dataset_id=? AND missing_since IS NOT NULL AND deactivated_at IS NULL '
+                        'ORDER BY event_date, record_key LIMIT ? OFFSET ?', (did, per, (page - 1) * per)).fetchall())
+    return jsonify({'rows': rows, 'page': {'page': page, 'per_page': per, 'total': total}})
+
+
+@app.route('/api/datasets/<did>/records/deactivate', methods=['POST'])
+def dataset_records_deactivate(did):
+    db = get_db()
+    d = request.json or {}
+    keys = d.get('record_keys') or []
+    reason = (d.get('reason') or '').strip()
+    dsvc.get_definition(db, did)
+    running = engine.running(db)
+    if running:
+        raise engine.import_running_error(running)
+    with atomic_with_master(db):
+        n = dsvc.deactivate_records(db, did, keys, reason, _uname())
+        log_audit('DATASET_RECORDS_DEACTIVATE', 'dataset', did, f'{n} records deactivated', conn=db, reason=reason,
+                  new={'record_keys': keys[:200]})
+    return jsonify({'deactivated': n})
+
+
+@app.route('/api/imports/preview', methods=['POST'])
+def imports_preview():
+    kind = (request.form.get('kind') or '').strip()
+    if mimp.is_master_kind(kind):
+        _require_cap(mimp.capability_for(kind))
+        f = request.files.get('file')
+        if not f or not f.filename:
+            raise ApiError('bad_request', 'Choose a file to upload')
+        ext = os.path.splitext(f.filename)[1].lower()
+        if ext not in UPLOAD_TYPES:
+            raise ApiError('file_type', f"Unsupported file type '{ext or '(none)'}'; upload .xlsx or .csv")
+        db = get_db()
+        tmp = _save_upload(f, ext)
+        try:
+            return jsonify(mimp.preview(db, _master_conn(), CFG, current_user(), kind, tmp, f.filename,
+                                        owners_mode=request.form.get('owners', 'add')))
+        finally:
+            _drop_upload(tmp)
+    if not kind.startswith('dataset/'):
+        raise ApiError('bad_request', f"kind must be 'dataset/<code>' or one of {', '.join(mimp.MASTER_KINDS)}")
+    f = request.files.get('file')
+    if not f or not f.filename:
+        raise ApiError('bad_request', 'Choose a file to upload')
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in UPLOAD_TYPES:
+        raise ApiError('file_type', f"Unsupported file type '{ext or '(none)'}'; upload .xlsx or .csv")
+    db = get_db()
+    engine.expire(db, CFG)
+    did = _dataset_id_for_code(db, kind.split('/', 1)[1])
+    if request.form.get('mode') == 'full_replace' and not perm.has('perf.delete', current_user()):
+        raise ApiError('forbidden_capability', 'FULL REPLACEMENT requires perf.delete (dept_admin)', status=403,
+                       capability='perf.delete', granted_by='dept_admin')
+    tmp_dir = os.path.join(CFG.DATA_DIR, 'imports', '_upload')
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp = os.path.join(tmp_dir, uuid.uuid4().hex + ext)
+    f.save(tmp)
+    try:
+        res = engine.preview(db, CFG, current_user(), did, tmp, f.filename,
+                             mode=request.form.get('mode', 'upsert'), sheet=request.form.get('sheet') or None,
+                             table=request.form.get('table') or None,
+                             manual_window=(request.form.get('window_from') or None,
+                                            request.form.get('window_to') or None))
+    finally:
+        try:
+            os.remove(tmp)  # OD-DM12: only the mapped columns are kept, never the original file
+        except OSError:
+            pass
+    return jsonify(res)
+
+
+@app.route('/api/imports')
+def imports_list():
+    db = get_db()
+    engine.expire(db, CFG)
+    u = current_user()
+    out = [b for b in engine.list_batches(db, '') if perm.has(_kind_cap(b['kind']), u)]
+    if perm.has('masters.manage', u):
+        m = _master_conn()
+        engine.expire(m, CFG)
+        out += engine.list_batches(m, '')
+    return jsonify(sorted(out, key=lambda b: b['created_at'] or '', reverse=True))
+
+
+@app.route('/api/imports/<kind>/template')
+def imports_template(kind):
+    if not mimp.is_master_kind(kind):
+        raise ApiError('not_found', f'No template for {kind}', status=404)
+    from flask import Response
+    return Response(mimp.template(kind, _master_conn()),
+                    mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    headers={'Content-Disposition': f'attachment; filename="{kind}_template.xlsx"'})
+
+
+@app.route('/api/imports/pending_review_count')
+def imports_pending_review_count():
+    return jsonify({'count': engine.pending_review_count(get_db())})
+
+
+@app.route('/api/imports/<bid>')
+def import_detail(bid):
+    db, _ = _batch_db(bid)
+    a = request.args
+    return jsonify(engine.get_batch(db, bid, page=a.get('page', 1), per_page=a.get('per_page', 100),
+                                    outcome=a.get('outcome') or None, q=a.get('q') or None))
+
+
+@app.route('/api/imports/<bid>/rejected.csv')
+def import_rejected_csv(bid):
+    db, _ = _batch_db(bid)
+    return _csv_response(engine.rejected_csv(db, bid), f'rejected_rows_{bid}.csv')
+
+
+@app.route('/api/imports/<bid>/commit', methods=['POST'])
+def import_commit(bid):
+    bdb, kind = _batch_db(bid)
+    if mimp.is_master_kind(kind):
+        return jsonify(mimp.commit(get_db(), _master_conn(), CFG, current_user(), bid, master_path=MASTER_DB))
+    db = bdb
+    b = db.execute('SELECT mode, kind, coverage_from, coverage_to, status FROM import_batches WHERE id=?',
+                   (bid,)).fetchone()
+    backup_id = reason = None
+    if b and b['mode'] == 'full_replace' and b['status'] in engine.COMMITTABLE:
+        # C.4: FULL REPLACEMENT needs perf.delete, a typed confirmation, a reason and a pinned backup
+        u = current_user()
+        if not perm.has('perf.delete', u):
+            raise ApiError('forbidden_capability', 'FULL REPLACEMENT requires perf.delete (dept_admin)', status=403,
+                           capability='perf.delete', granted_by='dept_admin')
+        d = request.json or {}
+        expected = f"{b['kind'].split('/', 1)[1]} {b['coverage_from']}..{b['coverage_to']}"
+        if (d.get('confirm') or '').strip() != expected:
+            raise ApiError('confirm_mismatch', f'Type {expected} to confirm the replacement', expected=expected)
+        reason = (d.get('reason') or '').strip()
+        if not reason:
+            raise ApiError('reason_required', 'A reason is required for FULL REPLACEMENT')
+        backup_id = take_backup('pre-delete', f'before FULL REPLACEMENT {expected} in {g.dept_code}')
+    return jsonify(engine.commit(db, CFG, current_user(), bid, master_path=MASTER_DB, backup_id=backup_id,
+                                 replace_reason=reason))
+
+
+@app.route('/api/imports/<bid>/repreview', methods=['POST'])
+def import_repreview(bid):
+    db, kind = _batch_db(bid)
+    if mimp.is_master_kind(kind):
+        raise ApiError('repreview_not_supported', 'Re-preview is for dataset imports only; upload the file again',
+                       status=409, kind=kind)
+    return jsonify(engine.repreview(db, CFG, current_user(), bid, (request.json or {}).get('mode')))
+
+
+@app.route('/api/imports/<bid>/decisions', methods=['PUT'])
+def import_decisions(bid):
+    db, _ = _batch_db(bid)
+    u = current_user()
+    engine.set_decisions(db, bid, (request.json or {}).get('decisions') or [], u, perm.has('datasets.manage', u))
+    return jsonify(engine.get_batch(db, bid))
+
+
+@app.route('/api/imports/<bid>/submit_review', methods=['POST'])
+def import_submit_review(bid):
+    db, _ = _batch_db(bid)
+    engine.submit_review(db, bid)
+    return jsonify(engine.get_batch(db, bid))
+
+
+@app.route('/api/imports/<bid>/undo', methods=['POST'])
+def import_undo(bid):
+    bdb, kind = _batch_db(bid)
+    reason = ((request.json or {}).get('reason') or '').strip()
+    if mimp.is_master_kind(kind):
+        _require_cap(mimp.capability_for(kind))
+        return jsonify(mimp.undo(get_db(), _master_conn(), current_user(), bid, reason, master_path=MASTER_DB))
+    _require_cap('datasets.manage')
+    return jsonify(engine.undo(bdb, current_user(), bid, reason, master_path=MASTER_DB))
+
+
+# ── DM-4: derived results, conflicts, held months, drill-through (MPCP_DATA_MANAGEMENT_PLAN.md C.1, C.7, F.7) ──
+from services import derivation as dv  # noqa: E402
+
+
+def _records_for(db, pid):
+    """F.5 / F.7.16: every active record behind a derived result, with a counted flag.
+    The connection's perf view limits staff to their own rows (OD6)."""
+    row = db.execute('SELECT * FROM perf WHERE id=?', (pid,)).fetchone()
+    u = current_user()
+    if not row:
+        if perm.system_role(u.get('role')) == 'staff':
+            raise ApiError('forbidden_capability', 'You can only view records behind your own results', status=403)
+        raise ApiError('not_found', f'Result {pid} not found', status=404)
+    key = (row['emp_id'], row['cp_id'], row['period_key'])
+    link = dv.linked(db).get(row['cp_id'])
+    src = row['source'] or ''
+    ds_code = src.split(':', 1)[1] if src.startswith('dataset:') else (link[1] if link else None)
+    ds = db.execute('SELECT id FROM perf_datasets WHERE code=? AND is_current=1', (ds_code,)).fetchone() if ds_code else None
+    if not ds:
+        return row, key, None, []
+    recs = R(db.execute("SELECT record_key, event_date, location_code, sector_code, raw_status, status, emp_id, "
+                        "missing_since, data_json FROM ds_records WHERE dataset_id=? AND emp_id=? AND cp_id=? "
+                        "AND period_key=? AND deactivated_at IS NULL "
+                        "ORDER BY CASE status WHEN 'NC' THEN 0 WHEN 'C' THEN 1 ELSE 2 END, event_date, record_key",
+                        (ds['id'], *key)).fetchall())
+    for r in recs:
+        r['counted'] = r['status'] in ('C', 'NC')
+        r['emp_code'] = json.loads(r.pop('data_json')).get('Emp_Code', '')
+    return row, key, ds['id'], recs
+
+
+@app.route('/api/datasets/records')
+def dataset_records():
+    db = get_db()
+    row, key, ds_id, recs = _records_for(db, request.args.get('perf_id', ''))
+    held = None
+    if ds_id:
+        h = db.execute('SELECT reason, since_batch FROM ds_held WHERE emp_id=? AND cp_id=? AND period_key=?',
+                       key).fetchone()
+        held = dict(h) if h else None
+    counted = sum(1 for r in recs if r['counted'])
+    page = max(1, int(request.args.get('page', 1) or 1))
+    per = max(1, min(int(request.args.get('per_page', 100) or 100), engine.PAGE_MAX))
+    return jsonify({'perf': dict(row), 'records': recs[(page - 1) * per: page * per], 'counted': counted,
+                    'total': row['total'], 'held': held, 'matches': held is not None or counted == row['total'],
+                    'page': {'page': page, 'per_page': per, 'total': len(recs)}})
+
+
+@app.route('/api/datasets/records.csv')
+def dataset_records_csv():
+    db = get_db()
+    row, key, ds_id, recs = _records_for(db, request.args.get('perf_id', ''))
+    import io as _io
+    buf = _io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(['record_key', 'event_date', 'branch', 'sector', 'raw_status', 'status', 'counted', 'emp_code'])
+    for r in recs:
+        w.writerow([engine.csv_safe(str(x)) for x in (r['record_key'], r['event_date'], r['location_code'],
+                                                       r['sector_code'], r['raw_status'], r['status'],
+                                                       'yes' if r['counted'] else 'no', r['emp_code'])])
+    return _csv_response(buf.getvalue(), f"records_{row['cp_ref']}_{row['period_key'].replace('/', '_')}.csv")
+
+
+@app.route('/api/datasets/conflicts')
+def dataset_conflicts():
+    db = get_db()
+    return jsonify(R(db.execute("""SELECT c.*, e.emp_code, cp.ref AS cp_ref, p.total AS manual_total,
+                                   p.compliant AS manual_compliant, p.status AS manual_status, p.source AS manual_source
+                                   FROM ds_conflicts c LEFT JOIN employees e ON e.id=c.emp_id
+                                   LEFT JOIN cps cp ON cp.id=c.cp_id
+                                   LEFT JOIN perf p ON p.emp_id=c.emp_id AND p.cp_id=c.cp_id AND p.period_key=c.period_key
+                                   WHERE c.state IN ('open','keep_manual') ORDER BY c.period_key, cp.ref""").fetchall()))
+
+
+def _resolve(db, cid, action, reason):
+    out = dv.resolve_conflict(db, cid, action, _uname(), reason)
+    log_audit('DATASET_CONFLICT_' + action.upper(), 'ds_conflict', cid, f'Conflict {action}', conn=db,
+              old=out['before'], reason=reason)
+    return out
+
+
+@app.route('/api/datasets/conflicts/<cid>/resolve', methods=['POST'])
+def dataset_conflict_resolve(cid):
+    db = get_db()
+    d = request.json or {}
+    with atomic_with_master(db):
+        out = _resolve(db, cid, d.get('action', ''), (d.get('reason') or '').strip())
+    return jsonify({'state': out['state']})
+
+
+@app.route('/api/datasets/conflicts/resolve_bulk', methods=['POST'])
+def dataset_conflicts_resolve_bulk():
+    """C.10 E29: one decision for every open conflict of a batch (first import onto CPs with history)."""
+    db = get_db()
+    d = request.json or {}
+    reason = (d.get('reason') or '').strip()
+    batch_id = str(d.get('batch_id') or '').strip()
+    if not batch_id:
+        raise ApiError('bad_request', 'batch_id is required: a bulk decision applies to one batch',
+                       field='batch_id')
+    ids = [r[0] for r in db.execute("SELECT id FROM ds_conflicts WHERE state='open' AND created_batch=?",
+                                    (batch_id,))]
+    with atomic_with_master(db):
+        for cid in ids:
+            _resolve(db, cid, d.get('action', ''), reason)
+    return jsonify({'resolved': len(ids)})
+
+
+@app.route('/api/datasets/conflicts/<cid>/release', methods=['POST'])
+def dataset_conflict_release(cid):
+    """Undo a Keep manual: the key is offered again on the next derivation."""
+    db = get_db()
+    reason = ((request.json or {}).get('reason') or '').strip()
+    if not reason:
+        raise ApiError('reason_required', 'A reason is required')
+    with atomic_with_master(db):
+        cur = db.execute("UPDATE ds_conflicts SET state='open', resolved_by=?, resolved_at=?, reason=? "
+                         "WHERE id=? AND state='keep_manual'", (_uname(), datetime.datetime.now().isoformat(), reason, cid))
+        if not cur.rowcount:
+            raise ApiError('not_found', 'No Keep-manual conflict with this id', status=404)
+        log_audit('DATASET_CONFLICT_RELEASE', 'ds_conflict', cid, 'Keep manual released', conn=db, reason=reason)
+    return jsonify({'state': 'open'})
+
+
+@app.route('/api/datasets/<did>/held')
+def dataset_held(did):
+    db = get_db()
+    return jsonify(R(db.execute("""SELECT h.*, e.emp_code, cp.ref AS cp_ref FROM ds_held h
+                                   LEFT JOIN employees e ON e.id=h.emp_id LEFT JOIN cps cp ON cp.id=h.cp_id
+                                   WHERE h.dataset_id=? ORDER BY h.period_key, cp.ref""", (did,)).fetchall()))
+
+
+def _rederive(db, keys, reason, action):
+    running = engine.running(db)
+    if running:
+        raise engine.import_running_error(running)
+    with atomic_with_master(db):
+        res = dv.derive(db, keys, force_reviewed=True)
+        dv.reconcile(db, [c['key'] for c in res['changed']] + [r['key'] for r in res['removed']])
+        log_audit(action, 'dataset', 'derivation', f"{len(res['changed'])} changed, {len(res['removed'])} removed, "
+                  f"{len(res['conflicts'])} conflicts", conn=db, reason=reason)
+    return {'changed': len(res['changed']), 'removed': len(res['removed']), 'conflicts': len(res['conflicts']),
+            'locked': len(res['locked'])}
+
+
+@app.route('/api/datasets/<did>/held_months/rederive', methods=['POST'])
+def dataset_held_rederive(did):
+    """F.7.4 Re-derive now: apply the held reviewed-month changes (an explicit admin tick)."""
+    db = get_db()
+    d = request.json or {}
+    reason = (d.get('reason') or '').strip()
+    if not reason:
+        raise ApiError('reason_required', 'A reason is required')
+    q_, args = "SELECT emp_id, cp_id, period_key FROM ds_held WHERE dataset_id=? AND reason='reviewed_month'", [did]
+    if d.get('period_key'):
+        q_ += ' AND period_key=?'
+        args.append(d['period_key'])
+    keys = {tuple(r) for r in db.execute(q_, args)}
+    return jsonify(_rederive(db, keys, reason, 'DATASET_REDERIVE_HELD'))
+
+
+@app.route('/api/datasets/<did>/recompute', methods=['POST'])
+def dataset_recompute(did):
+    """Recompute the results of one period (or all) from the stored records."""
+    db = get_db()
+    dsvc.get_definition(db, did)
+    d = request.json or {}
+    reason = (d.get('reason') or '').strip()
+    if not reason:
+        raise ApiError('reason_required', 'A reason is required')
+    q_, args = 'SELECT DISTINCT emp_id, cp_id, period_key FROM ds_records WHERE dataset_id=?', [did]
+    if d.get('period_key'):
+        q_ += ' AND period_key=?'
+        args.append(d['period_key'])
+    keys = {tuple(r) for r in db.execute(q_, args) if r[2]}
+    pq, pargs = "SELECT emp_id, cp_id, period_key FROM perf WHERE source=?", ['dataset:' + dsvc.get_definition(db, did)['code']]
+    if d.get('period_key'):
+        pq += ' AND period_key=?'
+        pargs.append(d['period_key'])
+    keys |= {tuple(r) for r in db.execute(pq, pargs)}
+    return jsonify(_rederive(db, keys, reason, 'DATASET_RECOMPUTE'))
+
+
+@app.route('/api/cps/<cid>/owners/<emp_code>/valid_from', methods=['POST'])
+def cp_owner_valid_from(cid, emp_code):
+    """Back-date an open ownership (C.9; E20): only to a date with no overlapping
+    interval for the same (CP, employee) pair; audited. Lets history that predates
+    the assignment pass the owner-on-date check."""
+    db = get_db()
+    d = request.json or {}
+    new_from = cal.parse_ad(d.get('valid_from') or '').isoformat()
+    reason = (d.get('reason') or '').strip()
+    if not reason:
+        raise ApiError('reason_required', 'A reason is required')
+    emp = db.execute('SELECT id FROM employees WHERE emp_code=? AND deleted_at IS NULL', (emp_code,)).fetchone()
+    if not emp:
+        raise ApiError('emp_not_found', f'Employee {emp_code} not found')
+    with atomic_with_master(db):
+        a = db.execute("SELECT * FROM cp_assignments WHERE cp_id=? AND emp_id=? AND responsibility='owner' "
+                       "AND valid_to IS NULL ORDER BY valid_from DESC LIMIT 1", (cid, emp['id'])).fetchone()
+        if not a:
+            raise ApiError('not_found', f'{emp_code} is not a current owner of this CP', status=404)
+        if new_from >= a['valid_from']:
+            raise ApiError('bad_request', f"The new start {new_from} must be earlier than {a['valid_from']}")
+        clash = db.execute("SELECT valid_from, valid_to FROM cp_assignments WHERE cp_id=? AND emp_id=? AND id<>? "
+                           "AND responsibility='owner' AND COALESCE(valid_to,'9999-12-31') >= ? AND valid_from < ?",
+                           (cid, emp['id'], a['id'], new_from, a['valid_from'])).fetchone()
+        if clash:
+            raise ApiError('assignment_overlap', f"{emp_code} already has an ownership from {clash['valid_from']} to "
+                           f"{clash['valid_to']} in that period", status=409)
+        db.execute('UPDATE cp_assignments SET valid_from=? WHERE id=?', (new_from, a['id']))
+        log_audit('ASSIGNMENT_BACKDATE', 'cp_assignment', str(a['id']), f'{emp_code} owner from {new_from}', conn=db,
+                  old={'valid_from': a['valid_from']}, new={'valid_from': new_from}, reason=reason)
+    return jsonify({'ok': True, 'valid_from': new_from})
+
+
+@app.route('/api/cps/<cid>/primary_owner', methods=['POST'])
+def cp_primary_owner(cid):
+    """F.7.15 / B.2 rule 6: name the primary owner of a CP (one per CP, E20); audited."""
+    from services import relation_import as rel
+    db = get_db()
+    d = request.json or {}
+    emp = db.execute('SELECT id, emp_code FROM employees WHERE emp_code=? AND deleted_at IS NULL',
+                     ((d.get('emp_code') or '').strip(),)).fetchone()
+    if not emp:
+        raise ApiError('emp_not_found', f"Employee {d.get('emp_code')} not found")
+    with atomic_with_master(db):
+        before = rel.set_primary_owner(db, 'cp', cid, emp['id'])
+        log_audit('CP_PRIMARY_OWNER', 'cp', cid, f"Primary owner {emp['emp_code']}", conn=db,
+                  old={'primary_emp_id': before}, new={'primary_emp_id': emp['id']}, reason=d.get('reason', ''))
+    return jsonify({'ok': True, 'primary': emp['emp_code']})
+
+IMPORT_GUARD_EXEMPT = {'logout', 'change_password', 'switch_dept'}
+
+
+def _import_running_for(u):
+    """C.10 E3: while a batch commits in this department (from the app or a CLI
+    process), other writes get import_running at once instead of Busy after 5 s."""
+    dept = (request.args.get('dept') or u.get('active_dept')) if is_master_admin(u) else u.get('dept_code')
+    if not dept:
+        return None
+    path = get_dept_db_path(dept)
+    if not os.path.exists(path):
+        return None
+    c = dbcore.connect(path)
+    try:
+        return engine.running(c)
+    finally:
+        c.close()
+
+
+def serve():
+    # the app lock was taken before bootstrap() (see the end of STARTUP)
+    if not ensure_admin() and not CFG.ALLOW_NO_ADMIN:
+        print('[STARTUP] no_admin: no active master_admin account exists\n'
+              '  fix: python tools/create_admin.py --username admin --password-stdin\n'
+              '       (or set MPCP_ADMIN_INITIAL_PASSWORD, or MPCP_ALLOW_NO_ADMIN=1)', file=sys.stderr)
+        raise SystemExit(1)
+    print(f'  MPCP on http://{CFG.HOST}:{CFG.PORT}  data: {DATA_DIR}  key source: {SECRET_KEY_SOURCE}')
+    app.run(debug=False, host=CFG.HOST, port=CFG.PORT, threaded=True)
+
+
 if __name__ == '__main__':
-    app.run(debug=False, host="0.0.0.0", port=7860)
+    serve()

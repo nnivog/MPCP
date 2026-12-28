@@ -3,6 +3,7 @@ name: Sync MPCP to HuggingFace
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   sync-to-hf:
@@ -10,12 +11,17 @@ jobs:
 
     steps:
       - name: Checkout GitHub repo
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
 
       - name: Install huggingface_hub
-        run: pip install huggingface_hub
+        run: pip install huggingface_hub==1.18.0
 
       - name: Push to HuggingFace Space
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: pip install huggingface_hub && python sync_to_hf.py
+          HF_SPACE_ID: ${{ vars.HF_SPACE_ID }}
+        run: python sync_to_hf.py

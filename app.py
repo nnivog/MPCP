@@ -17,7 +17,7 @@ import config as _config
 from database import core as dbcore, runner as migrations, backup as backups
 from services import audit_service, calendar_service as cal, permission_service as perm
 from services import submission_service as subs, assignment_service as asg
-from services import scoring_service as score, aggregation_service as aggs
+from services import aggregation_service as aggs
 from services.errors import ApiError, problem, from_exc
 
 try:
@@ -852,7 +852,11 @@ def import_employees():
 def enrich_mp(m, db):
     r = dict(m)
     r['owner_ids'] = [x['emp_id'] for x in db.execute("SELECT emp_id FROM mp_owners WHERE mp_id=?", (r['id'],))]
-    r['pct'] = round(r['kpi_c']/r['kpi_total']*100,1) if r['kpi_total'] else None
+    # kpi_c/kpi_nc/kpi_total are counts the owner typed on the MP master. They are
+    # kept and still editable, but no percentage is derived from them any more: it
+    # was a fifth figure for an MP, shown as the MP's headline number while the
+    # scored figure sat under it as a footnote (D10). The MP's figure now comes
+    # from /api/analytics/summary like every other entity's.
     return r
 
 def _save_owners(db, kind, item_id, owner_ids):
@@ -1598,12 +1602,12 @@ def hod_rollup():
         "SELECT mp_id FROM mp_owners WHERE emp_id=?", (hod['id'],)
     ).fetchall()]
 
-    all_perf = _scored_rows(db, [fy] if fy else None)
+    all_perf = _scored_rows(db, [fy] if fy else _all_fys(db))
 
     def perf_sum(rows):
         """Phase 2b: the policy figure. Was SUM(compliant)/SUM(total), the volume
         share, which let one high-volume CP decide a whole department (D10)."""
-        return dict(_figures(aggs.rolled(rows)), **_counts(rows))
+        return _figures(aggs.rolled(rows))
 
     mp_rollups = []
     for mid in hod_mp_ids:
@@ -2537,12 +2541,27 @@ def _scored_rows(db, fys, emp_ids=None, cp_ids=None, missing=True):
             if missing and fys else rows)
 
 
+def _all_fys(db):
+    """Every FY the department can report on.
+
+    An unfiltered report has to name its years, because what is *missing* can
+    only be derived per FY: with no FY list `_scored_rows` returns the rows that
+    exist and nothing about the ones that do not, so every figure comes back at a
+    100 % submission rate (policy 3.3). FYs registered in `perf_cache` count even
+    with no results in them — that is precisely the year that owes twelve months.
+    """
+    fys = {r[0] for r in db.execute('SELECT DISTINCT fy FROM perf') if r[0]}
+    fys |= {r[0] for r in db.execute('SELECT fy FROM perf_cache') if r[0]}
+    return sorted(fys)
+
+
 def _figures(rolled):
     """The figures every report shares. policy 3.3 returns both, always: a score
     over what was submitted, and the submission rate over what was expected."""
     return {'score_pct': rolled.score_pct, 'rag': rolled.rag, 'scored': rolled.scored,
             'missing': rolled.missing, 'pending': rolled.pending,
-            'expected': rolled.expected, 'submission_pct': rolled.submission_pct}
+            'expected': rolled.expected, 'submission_pct': rolled.submission_pct,
+            'compliant': rolled.compliant, 'non_compliant': rolled.non_compliant}
 
 
 def _grouped(rows, key):
@@ -2559,14 +2578,26 @@ def _emp_attr(db, sql):
     return out
 
 
-def _counts(rows, pred=lambda r: True):
-    """Result outcomes, not record volumes. The percentage is the policy figure,
-    so nothing downstream needs compliant/total to divide for itself — that was
-    the volume formula, and the UI held four more copies of it (D10)."""
-    mine = [r for r in rows if pred(r)]
-    return {'results': len(mine),
-            'compliant': sum(1 for r in mine if r.get('status') == score.C),
-            'non_compliant': sum(1 for r in mine if r.get('status') == score.NC)}
+_LOC_SQL = ("SELECT el.emp_id, l.name FROM emp_locations el "
+            "JOIN locations l ON l.id = el.loc_id "
+            "ORDER BY el.is_primary DESC, l.code")
+_SECTOR_SQL = ("SELECT es.emp_id, s.name, s.color FROM emp_sectors es "
+               "JOIN sectors s ON s.id = es.sector_id "
+               "ORDER BY es.is_primary DESC, s.sort_order, s.code")
+
+
+def _tagged(db, rows):
+    """Rows carrying each employee's location and sector from the masters, the
+    primary link first. One place, so the Locations screen, the Sectors screen,
+    the Location Report and the Reports tab all group the same rows the same
+    way: each of those screens used to total the cached rows for itself."""
+    loc, sec = _emp_attr(db, _LOC_SQL), _emp_attr(db, _SECTOR_SQL)
+    out = []
+    for r in rows:
+        name, colour = sec.get(r.get('emp_id'), ('Unassigned', None))
+        out.append(dict(r, location=loc.get(r.get('emp_id'), ('Unassigned',))[0],
+                        sector=name, sector_color=colour or '#475569'))
+    return out
 
 
 PHDR = ['FY','BS_Month','Emp_Code','MP_Ref','CP_Ref','Metric',
@@ -2582,7 +2613,7 @@ def analytics_summary():
     figure per group, replacing five SUM(compliant)/SUM(total) queries (D10)."""
     db = get_db()
     flist = [x.strip() for x in request.args.get('fys', '').split(',') if x.strip()]
-    rows = _scored_rows(db, flist or None)
+    rows = _tagged(db, _scored_rows(db, flist or _all_fys(db)))
 
     def grouped(*keys):
         out = {}
@@ -2595,9 +2626,14 @@ def analytics_summary():
             node[key[-1]] = _figures(rolled)
         return out
 
+    # by_emp_mp is what one person's own MP tree reads: an employee's profile
+    # used to show the whole department's figure for an MP they happen to own.
     return jsonify({'by_fy': grouped('fy'), 'by_month': grouped('fy', 'bs_month'),
                     'by_mp': grouped('fy', 'mp_ref'), 'by_cp': grouped('fy', 'cp_ref'),
                     'by_emp': grouped('fy', 'emp_code'),
+                    'by_emp_mp': grouped('fy', 'emp_code', 'mp_ref'),
+                    'by_loc': grouped('fy', 'location'),
+                    'by_sector': grouped('fy', 'sector'),
                     'months': cal.BS_MONTHS})
 
 
@@ -3133,7 +3169,7 @@ def analytics_widget():
     rows = _scored_rows(db, [fy], emp_ids=[emp_id] if emp_id else None)
     if mp_ref:
         rows = [r for r in rows if r.get('mp_ref') == mp_ref]
-    summary = dict(_figures(aggs.rolled(rows)), **_counts(rows))
+    summary = _figures(aggs.rolled(rows))
 
     group = {'by_month': 'bs_month', 'by_mp': 'mp_ref', 'by_emp': 'emp_code'}.get(metric)
     if not group:
@@ -3178,15 +3214,8 @@ def analytics_by_location():
     Phase 2b replaces the status-share percentage with the policy figure."""
     db = get_db()
     fy = request.args.get('fy', '')
-    loc = _emp_attr(db, "SELECT el.emp_id, l.name FROM emp_locations el "
-                        "JOIN locations l ON l.id = el.loc_id "
-                        "ORDER BY el.is_primary DESC, l.code")
-    rows = [dict(r, location=loc.get(r.get('emp_id'), ('Unassigned',))[0])
-            for r in _scored_rows(db, [fy] if fy else None)]
-    out = _grouped(rows, 'location')
-    for name, fig in out.items():
-        fig.update(_counts(rows, lambda r, n=name: r.get('location') == n))
-    return jsonify(out)
+    rows = _tagged(db, _scored_rows(db, [fy] if fy else _all_fys(db)))
+    return jsonify(_grouped(rows, 'location'))
 
 
 @app.route('/api/analytics/by_sector')
@@ -3196,17 +3225,11 @@ def analytics_by_sector():
     Phase 2b replaces the status-share percentage with the policy figure."""
     db = get_db()
     fy = request.args.get('fy', '')
-    sec = _emp_attr(db, "SELECT es.emp_id, s.name, s.color FROM emp_sectors es "
-                        "JOIN sectors s ON s.id = es.sector_id "
-                        "ORDER BY es.is_primary DESC, s.sort_order, s.code")
-    rows = []
-    for r in _scored_rows(db, [fy] if fy else None):
-        name, colour = sec.get(r.get('emp_id'), ('Unassigned', None))
-        rows.append(dict(r, sector=name, sector_color=colour or '#475569'))
+    rows = _tagged(db, _scored_rows(db, [fy] if fy else _all_fys(db)))
     out = _grouped(rows, 'sector')
     for name, fig in out.items():
         mine = [r for r in rows if r.get('sector') == name]
-        fig.update(_counts(mine), name=name, color=mine[0]['sector_color'],
+        fig.update(name=name, color=mine[0]['sector_color'],
                    emp_count=len({r.get('emp_id') for r in mine}))
     return jsonify(out)
 
@@ -3247,21 +3270,6 @@ def delete_dashboard_layout(lid):
     return jsonify({'ok': True})
 
 
-@app.route('/api/analytics/summary_yoy')
-def analytics_summary_yoy():
-    """Analytics indexed by FY for the YoY report. Phase 2b: the policy figure
-    replaces the three volume sums this endpoint did per FY (D10)."""
-    db = get_db()
-    all_fys = [r['fy'] for r in db.execute('SELECT DISTINCT fy FROM perf ORDER BY fy')]
-    result = {}
-    for fy in all_fys:
-        rows = _scored_rows(db, [fy])
-        result[fy] = dict(_figures(aggs.rolled(rows)), **_counts(rows),
-                          by_month=_grouped(rows, 'bs_month'),
-                          by_mp=_grouped(rows, 'mp_ref'))
-    return jsonify(result)
-
-
 # ══════════════════════════════════════════════════════════
 # EXPORT ROUTES
 # ══════════════════════════════════════════════════════════
@@ -3292,6 +3300,11 @@ def _xl_response(data, filename):
     return data, 200, {
         'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         'Content-Disposition': f'attachment; filename="{filename}"'}
+
+#: the one place a RAG band becomes a colour on the server. The bands are
+#: scoring_service's (policy 3.6) — only the print page's palette lives here.
+_RAG_HEX = {'green': '#16a34a', 'amber': '#d97706', 'red': '#dc2626', 'grey': '#6b7a99'}
+
 
 def _html_page(title, body, subtitle=''):
     return f"""<!DOCTYPE html><html><head><meta charset="UTF-8"><style>
@@ -3342,7 +3355,7 @@ def export_org_tree_html():
         cps_map.setdefault(row['emp_id'],[]).append(row['cp_id'])
 
     # Compliance by employee: the policy figure (Phase 2b), not the status share
-    _rows = _scored_rows(db, [fy] if fy else None)
+    _rows = _scored_rows(db, [fy] if fy else _all_fys(db))
     perf_by_code = {code: _figures(rolled) for (code,), rolled
                     in aggs.aggregate(_rows, ('emp_code',)).items() if code}
 
@@ -3356,7 +3369,7 @@ def export_org_tree_html():
             rows.append([
                 f"L{lvl}", e.get('emp_code',''), e.get('name',''), e.get('role','') or e.get('dept',''),
                 mgr, len(mps_map.get(e['id'],[])), len(cps_map.get(e['id'],[])),
-                submitted, pct
+                submitted, pct, pr.get('rag', 'grey')
             ])
 
     cols = ['Level','Emp Code','Name','Role/Dept','Manager','MPs','CPs','Submitted','Score%']
@@ -3369,7 +3382,7 @@ def export_org_tree_html():
             lbl = {'L1':'Head of Department','L2':'Team Lead / Manager','L3':'Operations Staff'}.get(cur_lvl,'')
             tbody += f'<tr class="role-row"><td colspan="9" style="padding:10px;font-size:12px;color:#1e40af">▸ {cur_lvl} — {lbl}</td></tr>'
         score = row[8]
-        color = '#16a34a' if score not in ('—','') and float(score.replace('%','') or 0)>=95 else ('#d97706' if score not in ('—','') and float(score.replace('%','') or 0)>=80 else '#dc2626') if score not in ('—','') else '#6b7a99'
+        color = _RAG_HEX[row[9]]
         tbody += f'<tr><td>{row[0]}</td><td class="ref">{row[1]}</td><td><b>{row[2]}</b></td><td style="color:#475569">{row[3]}</td><td style="color:#6b7a99">{row[4]}</td><td style="text-align:center">{row[5]}</td><td style="text-align:center">{row[6]}</td><td style="text-align:center">{row[7]}</td><td style="font-weight:700;color:{color}">{score}</td></tr>'
 
     body = f'<table><thead><tr>{thead}</tr></thead><tbody>{tbody}</tbody></table>'
@@ -3419,7 +3432,7 @@ def export_team_mpcp_excel():
     db  = get_db()
     emps = db.execute("SELECT * FROM employees ORDER BY level,name").fetchall()
     cols = ['Level','Emp Code','Employee','Dept','Role/Obj','MP Ref','Managing Point','MP Target','MP Freq','CP Ref','Checking Point','CP Target','CP Freq','FY','Compliance%']
-    team_rows = _scored_rows(db, [fy] if fy else None)
+    team_rows = _scored_rows(db, [fy] if fy else _all_fys(db))
     rows = []
     for emp in emps:
         emp = dict(emp)
@@ -3465,7 +3478,7 @@ def export_sector_summary_excel():
     db  = get_db()
     sectors = db.execute("SELECT * FROM sectors ORDER BY name").fetchall()
     cols = ['Sector','Employee','Level','Emp Code','MPs','CPs','Compliance%']
-    sector_rows = _scored_rows(db, [fy] if fy else None)
+    sector_rows = _scored_rows(db, [fy] if fy else _all_fys(db))
     rows = []
     for sec in sectors:
         sec = dict(sec)
@@ -4083,8 +4096,7 @@ def master_summary():
         cps  = d.execute("SELECT COUNT(*) c FROM cps").fetchone()['c']
         # Phase 2b: the policy figure, not the status share (D10). Every FY the
         # department has data for, because a cross-department summary has no FY.
-        fys = [r[0] for r in d.execute('SELECT DISTINCT fy FROM perf')]
-        fig = _figures(aggs.rolled(_scored_rows(d, fys or None)))
+        fig = _figures(aggs.rolled(_scored_rows(d, _all_fys(d))))
         d.close()
         summary.append({**dept, 'employees': emps, 'mps': mps, 'cps': cps,
                         'compliance': fig['score_pct'], **fig})

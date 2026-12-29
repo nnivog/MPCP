@@ -177,7 +177,13 @@ a submission, per department, is needed before Phase 3 starts, not before Phase 
    service on a dry run first, with the before/after difference reported to the owner **before**
    anything is written. No score silently changes.
 4. The provisional-scores banner (Phase 1 step 1.12) is removed.
-5. D1, D9, D10, D11, D12, D19, D20, N3 and N4 close, each with the regression test that
+5. **Nothing else on any screen may present itself as an entity's figure.** Recorded during
+   2b-2, not a new rule: the MP master carries owner-typed `kpi_c` / `kpi_nc` / `kpi_total`
+   counts, from which `enrich_mp` derived a percentage shown as an MP's headline number while
+   the scored figure sat beneath it as a footnote. The typed counts are kept and still
+   editable — they are master data, and ground rule 5 does not let the code reinterpret them —
+   but no percentage is derived from them. An MP's figure is the scored one.
+6. D1, D9, D10, D11, D12, D19, D20, N3 and N4 close, each with the regression test that
    reproduced it.
 
 ## 5. Owner decisions

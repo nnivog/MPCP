@@ -50,22 +50,49 @@ behaviour change visible in the app (nothing reads the new service yet).
   guesses C/NC from a hardcoded `>= 95`.
 - D19 needed nothing: `analytics_by_location` was already fixed under OD-DM16.
 
-### 2b-2 — the browser (remaining)
+### 2b-2 — the browser (done)
 
-`complianceSummary()` in `index.html` is a **third implementation of the volume formula**, in
-the browser, and the Dashboard and Reports tabs use it in **17 places**, computing their
-figures from the cached `S.perf` rows instead of asking the server. While it stands, those two
-tabs still show the old number even though every endpoint now returns the policy one.
+`complianceSummary()` was the **third implementation of the volume formula**, in the browser,
+used in 16 places; four more screens (Locations, Sectors and the two sector overviews) totalled
+the cached `S.perf` rows inline without calling it, and the MP master's typed
+`kpi_c/kpi_total` was a fifth figure, shown as an MP's headline number while the scored figure
+sat under it as a footnote. All of them are gone.
 
-The fix is not to port the policy into JavaScript — that would be the second formula the
-policy forbids. Those tabs must read `/api/analytics/summary`, which 2b-1 converted and which
-already returns `by_fy`, `by_month`, `by_mp`, `by_cp` and `by_emp`. The work is rebuilding
-`renderReport()` and the dashboard cards around those figures and deleting
-`complianceSummary`, plus the `pct_c`/`tot`/`comp` destructuring at each call site.
+- `index.html`: one `S.figures`, filled by `loadAll()` from `/api/analytics/summary`, read
+  through `fig(group, ...path)` / `figKeys` / `figEntries`. `complianceSummary` and
+  `compCard`'s volume arithmetic are deleted; `compCard` takes a figures object.
+  Every screen shows the score and the submission rate together (policy 3.3), and
+  missing months are visible as such rather than absent.
+- `scoring_service.Rolled` carries `compliant` and `non_compliant`, so the ✓/✗ counts beside a
+  score come from the same roll-up as the score. `app.py`'s `_counts` helper is deleted.
+- `aggregation_service._rolled_cells` counts **results**, not cells: `scored` used to count
+  cells while `missing` and `pending` counted rows, so `expected` mixed units and a month
+  filed in full could read as "1 of 2 submitted".
+- `/api/analytics/summary` also groups `by_emp_mp`, `by_loc` and `by_sector`; location and
+  sector tagging is one `_tagged()` helper the three endpoints share.
+- **A report with no FY filter now names its years** (`_all_fys`). `with_missing` can only
+  derive what is missing per FY, so an unfiltered call returned the rows that exist and
+  nothing about the ones that do not — every figure came back at a 100 % submission rate.
+  The page loads `/api/analytics/summary` unfiltered, so this silently cancelled OD-S2 (a)
+  on every screen. FYs registered in `perf_cache` count even with no results in them: that is
+  exactly the year that owes twelve months and has filed none.
+- `/api/analytics/summary_yoy` is **deleted**: it returned the same figures `summary` already
+  groups by FY. The YoY tab had been reading its pre-2b key names since 2b-1 and showing
+  nothing; its two FY selectors had never been wired up either.
+- The last inline RAG band in `app.py` (the org-tree HTML export) now reads the band the
+  scoring service returned, through one `_RAG_HEX` map.
 
-**Gate (for 2b as a whole):** the same entity shows the same figure on every screen, asserted
-by a test that walks the report endpoints for one employee; no percentage formula left in
-`app.py` or `index.html`; AGG tests pass.
+- `tools/render_fixture.py` + `tools/render_check.mjs`: the page is one 7,000-line script
+  with no test of its own, so these render every screen in a minimal DOM from the real API
+  payloads. They are not in CI (which runs Python only) and are run by hand:
+  `python tools/render_fixture.py && node tools/render_check.mjs`. They earned their place
+  immediately — they found the unfiltered `/api/analytics/summary` reporting a 100 %
+  submission rate on every screen, and the cascade tree's MP section rendering nothing at all
+  because it read `emp.mps` while the endpoint nests MPs under each role.
+
+**Gate (2b as a whole): passed.** The same entity shows the same figure on every screen; no
+percentage formula survives in `app.py` or `index.html`; a test asserts the page calls no
+analytics route the app does not serve.
 
 ## 2c — Entry, validation and import (D1, D9, D12, N3, N4)
 
@@ -80,10 +107,10 @@ by a test that walks the report endpoints for one employee; no percentage formul
   fresh `uid()` per row behind `INSERT OR IGNORE`.
 - N3: the two Quick Entry save implementations in `index.html` become one, sending one payload.
   N4: the duplicate `qeUpdateFY` is removed.
-- `qeAutoCalc` still decides C/NC in the browser with a hardcoded `>= 95`. The client cannot
-  know the status — it depends on the CP's direction and tolerance — so the field stops
-  predicting and shows what the server returns. Left in place by 2b deliberately: changing it
-  changes entry behaviour, which belongs here.
+- The per-record `compliant/total` arithmetic in the entry forms (`autoCalcPct`,
+  `qeAutoCalc`, the Quick Entry payload) is the last division left in the browser. It is a
+  single record's own share, not a roll-up across entities, and it belongs with the entry
+  rewrite. (`qeAutoCalc` stopped predicting C/NC in 2b-1.)
 
 **Gate:** CALC and IMP tests pass; a CP without a tolerance cannot be saved; weights that do
 not total 100 are refused with the sum named.

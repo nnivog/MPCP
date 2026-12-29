@@ -560,3 +560,143 @@ def test_a_staff_report_names_no_colleague_through_their_missing_months(env):
     trend = staff.get(f'/api/analytics/employee_trend/A-003?fy={FY}').get_json()
     assert all(v is None or v['score_pct'] is None
                for v in trend['data'].get(FY, {}).values())
+
+
+# ── 2b-2: the browser stops computing (D10, D20) ────────────────────────────
+
+def test_the_page_holds_no_roll_up_formula_of_its_own():
+    """D10. complianceSummary() was the third implementation of the volume
+    share and the Dashboard, Reports, Locations and Sectors screens each totalled
+    the cached rows for themselves. Nothing may divide a figure in the browser."""
+    src = io.open(os.path.join(ROOT, 'index.html'), encoding='utf-8').read()
+    assert 'function complianceSummary' not in src
+    for banned in ("r.compliant||(r.status==='C'?1:0)",   # the volume numerator
+                   "s+(r.total||1)", "a+(r.total||1)"):   # and its denominator
+        assert banned.replace(' ', '') not in src.replace(' ', ''), banned
+    # the MP master's typed counts are no longer turned into a percentage either
+    assert 'kpi_c/mp.kpi_total' not in src.replace(' ', '')
+    assert len(re.findall(r'const fig\s*=\s*\(group', src)) == 1
+    # Every division by 100 left in the page belongs to an entry form, where it
+    # is one record's own share of what was typed, not a roll-up across entities.
+    entry = {'autoCalcPct', 'qeInlineSave', 'qeAutoCalc', 'qeSave'}
+    fn, stray = '?', []
+    for line in src.split('\n'):
+        m = re.match(r'\s*(?:async )?function (\w+)\(', line)
+        if m:
+            fn = m.group(1)
+        if re.search(r'\*\s*100', line) and fn not in entry:
+            stray.append(f'{fn}: {line.strip()}')
+    assert stray == [], f'a percentage is being computed in the browser: {stray}'
+
+
+def test_the_page_asks_only_for_analytics_routes_that_exist():
+    """2b-1 converted summary_yoy and the YoY tab kept reading keys it no longer
+    returned; the tab showed NaN until 2b-2 noticed. A screen may not call an
+    analytics endpoint this app does not serve."""
+    import app as mpcp
+    served = {r.rule for r in mpcp.app.url_map.iter_rules()}
+    src = io.open(os.path.join(ROOT, 'index.html'), encoding='utf-8').read()
+    asked = {m.group(1) for m in re.finditer(r"'(/api/analytics/[a-z_/]+)", src)}
+    missing = {p for p in asked
+               if p not in served and not any(r.startswith(p + '/') for r in served)}
+    assert missing == set(), f'the page calls routes that are gone: {missing}'
+
+
+def test_a_month_filed_in_full_is_not_reported_as_half_submitted(env):
+    """The counters count results, not cells. A cell holding two scored CPs is
+    one vote on the score and two submitted results on the submission rate."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 3.0, unit='Days')
+    db.commit()
+    r = agg.aggregate(agg.score(agg.load(db, fys=[FY], emp_ids=['A2'])), ('fy',))[(FY,)]
+    assert (r.scored, r.expected, r.submission_pct) == (2, 2, 100.0)
+    assert (r.compliant, r.non_compliant) == (2, 0)
+    db.close()
+
+
+def test_every_grouping_returns_the_outcome_counts_with_the_figure(env):
+    """The screens show ✓/✗ beside the score; both come from the one roll-up."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)    # 96 % -> C
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 9.0, unit='Days')  # 3 days target -> NC
+    db.commit()
+    db.close()
+    summ = login('heada').get(f'/api/analytics/summary?fys={FY}').get_json()
+    for group in ('by_fy', 'by_month', 'by_mp', 'by_cp', 'by_emp', 'by_loc', 'by_sector'):
+        assert group in summ, group
+    cp1 = summ['by_cp'][FY]['A-CP-1']
+    cp2 = summ['by_cp'][FY]['A-CP-2']
+    assert (cp1['compliant'], cp1['non_compliant']) == (1, 0)
+    assert (cp2['compliant'], cp2['non_compliant']) == (0, 1)
+
+
+def test_a_profile_shows_the_owner_s_own_figure_for_an_mp_not_the_department_s(env):
+    """openProfile filtered the cached rows by mp_ref alone, so an employee's
+    own MP tree showed everyone's results for an MP they happen to own."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 95.0)    # 100 %
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M1, 76.0)    # 80 %
+    db.commit()
+    db.close()
+    summ = login('heada').get(f'/api/analytics/summary?fys={FY}').get_json()
+    assert summ['by_emp_mp'][FY]['A-002']['A-MP-1']['score_pct'] == 100.0
+    assert summ['by_emp_mp'][FY]['A-003']['A-MP-1']['score_pct'] == 80.0
+    # and the MP's own figure is still the equal mean of both cells
+    assert summ['by_mp'][FY]['A-MP-1']['score_pct'] == 90.0
+
+
+def test_the_mp_master_no_longer_derives_a_percentage_from_its_typed_counts(env):
+    """The typed kpi_c/kpi_total was a fifth figure for an MP, shown as its
+    headline number while the scored figure sat underneath as a footnote."""
+    mps = login('heada').get('/api/mps').get_json()
+    assert mps, 'demo A has MPs'
+    assert all('pct' not in mp for mp in mps)
+    assert all('kpi_total' in mp for mp in mps), 'the typed counts are kept'
+
+
+def test_every_figure_producing_route_answers_with_the_policy_figures(env):
+    """No test walked the rollups and exports, so a helper change could 500 one
+    of them unnoticed — `_counts` was in four of these and `_RAG_HEX` in a fifth."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M2, 76.0)
+    db.commit()
+    db.close()
+    h = login('heada')
+    for path in (f'/api/analytics/summary?fys={FY}',
+                 f'/api/analytics/by_location?fy={FY}',
+                 f'/api/analytics/by_sector?fy={FY}',
+                 f'/api/analytics/employee_trend/A-003?fy={FY}',
+                 f'/api/analytics/widget?fy={FY}&metric=overall',
+                 f'/api/analytics/widget?fy={FY}&metric=by_month',
+                 f'/api/analytics/widget?fy={FY}&metric=by_mp',
+                 f'/api/analytics/widget?fy={FY}&metric=by_emp',
+                 f'/api/hod/rollup?fy={FY}',
+                 '/api/cascade/tree',
+                 f'/api/export/org_tree_html?fy={FY}',
+                 f'/api/export/team_mpcp_excel?fy={FY}',
+                 f'/api/export/sector_summary_excel?fy={FY}'):
+        assert h.get(path).status_code == 200, path
+    widget = h.get(f'/api/analytics/widget?fy={FY}&metric=overall').get_json()
+    assert widget['summary']['score_pct'] == 88.0        # (96 + 80) / 2
+    assert widget['summary']['compliant'] == 1 and widget['summary']['non_compliant'] == 1
+
+
+def test_a_report_with_no_fy_filter_still_knows_what_was_missing(env):
+    """`with_missing` derives what is absent per FY, so an unfiltered report used
+    to return only the rows that exist — every screen then showed a 100 %
+    submission rate, silently cancelling OD-S2 (a). The page loads
+    /api/analytics/summary with no filter, so this was every screen."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    db.commit()
+    db.close()
+    h = login('heada')
+    unfiltered = h.get('/api/analytics/summary').get_json()['by_fy'][FY]
+    filtered = h.get(f'/api/analytics/summary?fys={FY}').get_json()['by_fy'][FY]
+    assert unfiltered == filtered
+    assert (unfiltered['missing'], unfiltered['expected']) == (35, 36)
+    assert unfiltered['submission_pct'] == pytest.approx(2.78)
+    # the same holds for the grouped figures the screens actually read
+    assert h.get('/api/analytics/summary').get_json()['by_cp'][FY]['A-CP-2']['missing'] == 12

@@ -218,11 +218,18 @@ def _rolled_rows(rows):
 
 
 def _rolled_cells(rows):
-    """Cells weighted inside, equal between (policy 3.7)."""
+    """Cells weighted inside, equal between (policy 3.7).
+
+    The score is the equal mean of the cells, but the counters are results: a
+    cell holding three scored CPs is one vote on the figure and three submitted
+    results on the submission rate. Counting cells there instead would have the
+    screen report "1 of 3 submitted" for a month that was filed in full.
+    """
     cells = collections.defaultdict(list)
     for r in rows:
         cells[_cell_of(r)].append(r)
-    items, missing, pending = [], 0, 0
+    items = []
+    scored = missing = pending = compliant = non_compliant = 0
     for cell_rows in cells.values():
         w = _weights(cell_rows)
         if w is None:
@@ -231,12 +238,17 @@ def _rolled_cells(rows):
             pending += len(cell_rows)
             continue
         inner = sc.roll_up([dict(r, weight=w.get(r.get('cp_id'), 0.0)) for r in cell_rows])
+        scored += inner.scored
         missing += inner.missing
         pending += inner.pending
+        compliant += inner.compliant
+        non_compliant += inner.non_compliant
         if inner.score_pct is not None:
-            items.append({'score_pct': inner.score_pct, 'weight': 1.0, 'status': sc.C})
-    rolled = sc.roll_up(items)
-    total = rolled.scored + missing + pending
-    return rolled._replace(
-        missing=missing, pending=pending, expected=total,
-        submission_pct=round((rolled.scored + pending) / total * 100.0, 2) if total else None)
+            # the cell's own figure, carrying no outcome of its own: C and NC are
+            # properties of a result, and the counts above already hold them
+            items.append({'score_pct': inner.score_pct, 'weight': 1.0})
+    total = scored + missing + pending
+    return sc.roll_up(items)._replace(
+        scored=scored, missing=missing, pending=pending, expected=total,
+        compliant=compliant, non_compliant=non_compliant,
+        submission_pct=round((scored + pending) / total * 100.0, 2) if total else None)

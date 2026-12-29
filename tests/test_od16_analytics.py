@@ -41,7 +41,7 @@ def test_by_location_and_by_sector_use_the_masters(env):
     # that A-002 filed 1 of the 24 results two CPs over twelve months owed (OD-S2 a).
     assert loc['Birgunj'] == {'score_pct': 100.0, 'rag': 'green', 'scored': 1, 'missing': 23,
                               'pending': 0, 'expected': 24, 'submission_pct': 4.17,
-                              'results': 24, 'compliant': 1, 'non_compliant': 0}
+                              'compliant': 1, 'non_compliant': 0}
     sec = h.get('/api/analytics/by_sector?fy=2083-84').get_json()
     assert set(sec) == {'Warehouse Battery', 'Unassigned'}
     assert sec['Warehouse Battery']['score_pct'] == 100.0

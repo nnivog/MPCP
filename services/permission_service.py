@@ -140,7 +140,6 @@ POLICY = {
     # analytics, dashboards, exports
     'analytics_summary': {'GET': RV}, 'analytics_widget': {'GET': RV}, 'employee_trend': {'GET': RV},
     'analytics_by_location': {'GET': RV}, 'analytics_by_sector': {'GET': RV},
-    'analytics_summary_yoy': {'GET': RV},
     'dashboard_layouts': {'GET': 'layouts.own', 'POST': 'layouts.own'},
     'delete_dashboard_layout': {'DELETE': 'layouts.own'},
     'export_org_tree_html': {'GET': RV}, 'export_employee_mpcp_excel': {'GET': RV},

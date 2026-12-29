@@ -5,6 +5,7 @@ Every test names the policy clause or defect it holds down. The policy is
 MPCP_SCORING_POLICY.md, approved 2026-12-28 (OD-S1 c, OD-S2 a, OD-S3 a, OD-S4 a).
 """
 import io
+import json
 import os
 import re
 import tokenize
@@ -887,3 +888,146 @@ def test_no_entry_path_keeps_a_status_formula_of_its_own():
     assert page.count('async function qeSubmit(') == 1
     assert 'qeInlineSave' not in page and 'function qeSave(' not in page
     assert page.count('async function qeUpdateFY(') == 1
+
+
+# ═══ checkpoint 2d: recompute and the gate ═════════════════════════════════
+
+def _rescore(*args):
+    """Run tools/rescore.py against the test data dir, as an operator would."""
+    import subprocess
+    import sys
+    from conftest import DATA
+    r = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'rescore.py'),
+                        '--data-dir', DATA, *args],
+                       capture_output=True, text=True, cwd=os.path.join(ROOT, 'tools'))
+    return r
+
+
+def test_the_dry_run_reports_every_change_and_writes_nothing(env):
+    """policy §4 item 3: the before/after difference is reported to the owner
+    before anything is written. No score silently changes."""
+    db = dept_db('demo_a')
+    # a result the deleted +/-5 % called compliant: 3.1 days against a 3-day
+    # target with tolerance 0 is not compliant under the approved rule
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 3.1, unit='Days', status='C')
+    db.commit()
+    db.close()
+    r = _rescore('--dry-run', '--json')
+    assert r.returncode == 0, r.stderr
+    rep = json.loads(r.stdout)
+    change = rep['departments']['demo_a.db']['changes'][0]
+    assert change['from']['status'] == 'C' and change['to']['status'] == 'NC'
+    assert change['from']['score_pct'] is None and change['to']['score_pct'] == pytest.approx(96.77)
+    # nothing was written
+    db = dept_db('demo_a')
+    row = db.execute('SELECT status, score_pct FROM perf').fetchone()
+    assert (row['status'], row['score_pct']) == ('C', None)
+    db.close()
+
+
+def test_apply_refuses_while_a_live_cp_has_no_tolerance(env):
+    """Rescoring then would replace real C/NC verdicts with 'not scored' before
+    the rules they are waiting for exist (policy 3.2)."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    db.execute("UPDATE cps SET tolerance_pct=NULL WHERE id='cpA2'")
+    db.commit()
+    db.close()
+    r = _rescore('--apply', '--yes')
+    assert r.returncode == 1
+    assert 'tolerance' in r.stderr and 'A-CP-2' in r.stderr
+    db = dept_db('demo_a')
+    assert db.execute('SELECT score_pct FROM perf').fetchone()['score_pct'] is None
+    db.close()
+
+
+def test_apply_writes_the_figures_behind_a_pinned_backup(env):
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2, status='NC')
+    db.commit()
+    db.close()
+    r = _rescore('--apply', '--yes', '--json')
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out['written']['demo_a.db'] == 1 and out['backup'].endswith('pre-rescore')
+    db = dept_db('demo_a')
+    row = db.execute('SELECT status, achievement_pct, score_pct FROM perf').fetchone()
+    assert (row['status'], row['score_pct']) == ('C', 96.0)
+    assert row['achievement_pct'] == 96.0
+    db.close()
+    # the only way back from an irreversible write survives rotation
+    from database import backup as backups
+    assert 'pre-rescore' in backups.PINNED_KINDS
+    assert [b for b in backups.list_backups(env.CFG) if b['kind'] == 'pre-rescore'][0]['pinned']
+    # and running it again changes nothing
+    again = json.loads(_rescore('--dry-run', '--json').stdout)
+    assert again['would_change'] == 0
+
+
+def test_review_names_every_cp_still_waiting_on_a_decision(env):
+    """OD-S6: the owner confirms the direction, target and tolerance of every
+    live CP. Zero CPs with an unset tolerance is the Phase 2 gate item."""
+    assert _rescore('--review').returncode == 0          # the demo seed is complete
+    db = dept_db('demo_a')
+    db.execute("UPDATE cps SET tolerance_pct=NULL WHERE id='cpA1'")
+    db.commit()
+    db.close()
+    r = _rescore('--review', '--json')
+    assert r.returncode == 3, 'findings a person must look at exit 3 (tools/_cli.py)'
+    rep = json.loads(r.stdout)
+    assert rep['blocking'] == 1 and rep['ok'] is False
+    item = [i for i in rep['departments']['demo_a.db'] if i['ref'] == 'A-CP-1'][0]
+    assert 'tolerance_unset' in item['needs'] and item['tolerance_pct'] is None
+
+
+def test_the_provisional_banner_states_what_is_outstanding_and_then_clears(env):
+    """Step 1.12 hardcoded it to True. The policy is approved, so what is left is
+    the per-CP review and the rescore — and the banner goes when they are done."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    db.execute("UPDATE cps SET tolerance_pct=NULL WHERE id='cpA2'")
+    db.commit()
+    db.close()
+    h = login('heada')
+    assert h.get('/api/auth/me').get_json()['provisional']['reason'] == 'tolerance_unset'
+    db = dept_db('demo_a')
+    db.execute("UPDATE cps SET tolerance_pct=0 WHERE id='cpA2'")
+    db.commit()
+    db.close()
+    # the tolerances are set, but the stored results have not been rescored yet
+    assert h.get('/api/auth/me').get_json()['provisional']['reason'] == 'not_rescored'
+    assert _rescore('--apply', '--yes').returncode == 0
+    assert h.get('/api/auth/me').get_json()['provisional'] is None
+
+
+def test_the_dry_run_names_the_rows_whose_stored_verdict_it_would_replace(env):
+    """OD-S8: nothing marks a status as overridden, so a dept_admin's deliberate
+    C/NC/NA and a stale pre-policy status look identical here. The dry run has to
+    say so, because the rescore cannot tell them apart and would overwrite both."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 3.1, unit='Days', status='C')   # -> NC
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M1, 91.2, status='C')               # stays C
+    db.commit()
+    db.close()
+    rep = json.loads(_rescore('--dry-run', '--json').stdout)
+    assert rep['overrides_at_risk'] == 1
+    at_risk = rep['departments']['demo_a.db']['overrides_at_risk']
+    assert [(r['cp_ref'], r['from']['status'], r['to']['status']) for r in at_risk] \
+        == [('A-CP-2', 'C', 'NC')]
+
+
+def test_the_banner_does_not_stay_up_for_a_cp_the_rescore_cannot_fix(env):
+    """A result whose CP has an unreadable target can never carry a score, so
+    counting it as "not rescored" would leave the banner up for ever."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    db.execute("UPDATE cps SET target_val=NULL WHERE id='cpA1'")   # m0008 could not parse it
+    db.commit()
+    db.close()
+    assert _rescore('--apply', '--yes').returncode == 0
+    me = login('heada').get('/api/auth/me').get_json()
+    assert me['provisional'] is None
+    # and the CP is still listed for the owner, which is where it belongs
+    rep = json.loads(_rescore('--review', '--json').stdout)
+    assert 'target_unset' in [n for i in rep['departments']['demo_a.db']
+                              if i['ref'] == 'A-CP-1' for n in i['needs']]

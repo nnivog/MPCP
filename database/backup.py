@@ -17,7 +17,10 @@ import os
 import shutil
 import sqlite3
 
-PINNED_KINDS = ('pre-migration', 'pre-restore', 'pre-delete')
+#: kept through rotation: the only way back from a write that cannot be undone.
+#: pre-rescore belongs here for the same reason pre-migration does — it is taken
+#: immediately before every stored score is rewritten (tools/rescore.py --apply).
+PINNED_KINDS = ('pre-migration', 'pre-restore', 'pre-delete', 'pre-rescore')
 LOCK_FILES = ('.app.lock.db', '.migrate.lock.db')
 SQLITE_HEADER = b'SQLite format 3\x00'
 

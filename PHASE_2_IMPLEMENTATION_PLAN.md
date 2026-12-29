@@ -3,7 +3,8 @@
 Gate passed: `MPCP_SCORING_POLICY.md` approved 2026-12-28 (OD-S1 c, OD-S2 a, OD-S3 a, OD-S4 a).
 Scope from `MPCP_CORRECTION_MASTER_PLAN.md` §3: D1, D9, D10, D11, D12, D19, D20, N3, N4.
 Exit: **PILOT READY** — one figure per entity on every screen, weight validation working,
-the provisional-scores banner gone.
+the provisional-scores banner gone (it now clears itself when the last tolerance is set and the
+stored results have been rescored).
 
 Phase 2 lands as four checkpoints, each with its own test gate and merge, as Phase 1 landed
 as 1a and 1b. The policy is the specification; nothing below may add a rule that is not in it.
@@ -154,18 +155,52 @@ for the owner anyway.
 never chosen by anyone). None is invented in code; each is left as it was and listed for the
 owner with the 2d dry run.
 
-## 2d — Recompute and the gate
+## 2d — Recompute and the gate (code complete; the gate is the owner's to close)
 
-- `tools/rescore.py --dry-run`: recomputes every existing `perf` row through the service and
-  reports the before/after difference **before** anything is written (policy §4 item 3). The
-  owner reviews it; only then does `--apply` write, inside one backed-up transaction.
-- The OD-S6 review: the owner confirms direction, target and tolerance for every live CP from
-  the `migration_report` listing. Zero CPs with an unset tolerance is a gate item.
-- The provisional-scores banner (Phase 1 step 1.12) is removed — one constant in `index.html`.
-- `MPCP_TEST_RESULTS.md` updated; `MPCP_CORRECTION_MASTER_PLAN.md` Phase 2 row closed.
+- `tools/rescore.py`, with the three modes the policy's §4 item 3 implies:
+  - `--review` lists every CP whose tolerance, direction, target or unit is unset or was only
+    guessed by the m0008 migration, with what the migration said about each. **This is the
+    OD-S6 listing.** It exits 3 (*findings a person must look at*, `tools/_cli.py`) while any
+    live CP has no tolerance, which is the Phase 2 gate item.
+  - `--dry-run` recomputes every stored result through `scoring_service` and reports what
+    would change — grouped by kind (`C -> NC`, `C -> not scored`, `figure only`), by reason,
+    by CP, with a sample of rows and the full set under `--json`. It writes nothing.
+  - `--apply --yes` writes it, after a `pre-rescore` backup, one transaction per database. It
+    is **refused while any live CP has no tolerance**: rescoring then would replace real C/NC
+    verdicts with "not scored" wholesale, before the rules they are waiting for exist. It is
+    idempotent — a second run reports nothing to change.
+  - `pre-rescore` joins `PINNED_KINDS`, so the only way back from a write that cannot be
+    undone survives backup rotation, for the same reason `pre-migration` is pinned.
+  - The dry run names **every row whose stored C/NC/NA the rescore would replace**. Nothing
+    marks a status as overridden — `_upsert_perf` stores `override or scored['status']` — so a
+    dept_admin's deliberate correction and a stale pre-policy status are indistinguishable
+    here, and the rescore would overwrite both. That is OD-S8, and it is the line in the dry
+    run the owner most needs to read.
+- **The provisional-scores banner is now true rather than hardcoded.** Step 1.12 set
+  `provisional_scores = True` until the policy shipped. The policy is approved, so the server
+  says what is actually outstanding — *N checking points have no tolerance* or *N results have
+  not been rescored* — and the banner **disappears on its own** when neither is true. That is
+  the Phase 2 gate, made visible on the dashboard, instead of a constant somebody deletes on
+  trust.
+- `tolerance_required`, `direction_required` and `weights_invalid` are registered in
+  `services/errors.py` and documented in `docs/errors.md`. They were introduced in 2c and
+  should have been registered there; the `type` link in the problem body pointed at a heading
+  that did not exist.
 
-**Gate:** PILOT READY per the master plan §7 — Phase 0, 1 and 2 gates passed, scoring policy
-approved, backup/restore and deployment persistence verified.
+### What is left, and it is not code
+
+The gate needs the owner, on the live databases:
+
+1. `python tools/rescore.py --review` — confirm the direction, target, unit and tolerance of
+   every CP it lists (OD-S6), and decide OD-S7, OD-S8 and OD-S9 in
+   `MPCP_SCORING_POLICY.md` §5.
+2. `python tools/rescore.py --dry-run` — read the before/after. **No score changes until this
+   has been read.**
+3. `python tools/rescore.py --apply --yes` — write it, behind the backup it takes.
+
+The banner clears itself when step 3 finishes, and `MPCP_CORRECTION_MASTER_PLAN.md`'s Phase 2
+row closes with it. Until then Phase 2 is code complete and its gate is open: the figures are
+correct for the rules that are set, and the screens say so.
 
 ## Risks
 

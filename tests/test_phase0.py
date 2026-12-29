@@ -188,6 +188,9 @@ def test_master_admin_without_department_gets_dept_required(env):
     r = c.get('/api/employees')
     assert r.status_code == 400 and r.get_json()['code'] == 'dept_required'
     assert not os.path.exists(os.path.join(DATA, 'scm.db'))
+    # /api/auth/me must still answer: it is what tells the page to show the picker
+    me = c.get('/api/auth/me')
+    assert me.status_code == 200 and me.get_json()['provisional'] is None
 
 
 # ── 0.5c SQLite correctness ─────────────────────────────────────────────────
@@ -389,6 +392,8 @@ def test_tools_exit_codes(env):
     assert _tool('unlock_user.py', 'nobody').returncode == 1
     assert _tool('unlock_user.py', 'staffa').returncode == 0
     assert _tool('seed_demo.py').returncode == 1                     # refuses a non-empty data dir
+    assert _tool('rescore.py').returncode == 2                       # usage: no mode chosen
+    assert _tool('rescore.py', '--apply').returncode == 2             # destructive, no --yes
     assert _tool('create_admin.py', '--username', 'boss', '--password-stdin', stdin='short\n').returncode == 1
     assert _tool('create_admin.py', '--username', 'boss', '--password-stdin', stdin='A-Long-Password-1\n').returncode == 0
 

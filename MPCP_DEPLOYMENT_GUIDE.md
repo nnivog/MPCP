@@ -55,6 +55,26 @@ There are no down-migrations: roll back by restoring the pre-migration backup. I
 appears, open `DATA_DIR/reports/duplicates-<db>.csv`, resolve each row by hand (OD11), and dry-run again.
 Rows the migration could not resolve are listed in each department DB's `migration_report` table.
 
+## Scoring: the per-CP review and the rescore
+
+`m0008` added the structured CP definition but **assigned no tolerance** — there is no default
+anywhere (`MPCP_SCORING_POLICY.md` 3.2, OD-S1 c), so a CP without one records results and
+produces no score. Completing that review, and then bringing the stored figures up to date, is
+a three-step operator task:
+
+```bash
+python tools/rescore.py --review            # every CP still missing a rule, or only guessed
+python tools/rescore.py --dry-run           # what --apply would change; writes nothing
+python tools/rescore.py --apply --yes       # writes it, after a pinned pre-rescore backup
+```
+
+`--review` exits 3 while any live CP has no tolerance. `--apply` refuses in that state too:
+rescoring then would replace real C/NC verdicts with "not scored" before the rules they are
+waiting for exist. Roll back by restoring the `pre-rescore` backup, which rotation keeps.
+
+The dashboard's "Scores are provisional" banner says which of the two is outstanding, and
+disappears once every tolerance is set and every stored result has been scored.
+
 ## Accounts
 
 ```bash

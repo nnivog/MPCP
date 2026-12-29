@@ -782,8 +782,9 @@ let charts = {}
 // X-Requested-With headers, an Idempotency-Key on mutating calls, disables the
 // triggering button while in flight, retries `busy` (503) once, and handles
 // 401 / password_change_required / dept_required centrally.
-// The provisional-scores banner text (1.12). Remove in Phase 2 with the scoring policy.
-const PROVISIONAL_BANNER_TEXT = 'Scores are provisional until the scoring rules are approved'
+// The provisional-scores banner (1.12). The scoring policy is approved, so the
+// server now says what is actually outstanding — an unset tolerance, or results
+// not yet rescored — and the banner disappears on its own when nothing is.
 function csrfToken(){ const m=document.querySelector('meta[name="csrf-token"]'); return (m&&m.content)||(S.authUser&&S.authUser.csrf)||'' }
 function newKey(){ return (window.crypto&&crypto.randomUUID)?crypto.randomUUID():(Date.now().toString(36)+Math.random().toString(36).slice(2)) }
 function hasCap(c){ return !!(S.authUser && (S.authUser.capabilities||[]).indexOf(c)!==-1) }
@@ -7211,10 +7212,14 @@ async function qeInlineReplace(){
 }
 
 function insertProvisionalBanner(sel){
-  const host=q(sel); if(!host || host.querySelector('.provisional-banner')) return
+  const host=q(sel); if(!host) return
+  const state = S.authUser && S.authUser.provisional
+  const existing = host.querySelector('.provisional-banner')
+  if(!state){ if(existing) existing.remove(); return }
+  if(existing) return
   const d=document.createElement('div'); d.className='provisional-banner'; d.setAttribute('role','note')
   d.style.cssText='margin:0 0 12px;padding:8px 14px;border-radius:6px;background:#fffbeb;border:1px solid #fcd34d;color:#78350f;font-size:12px;font-weight:600'
-  d.textContent='⚠ '+PROVISIONAL_BANNER_TEXT
+  d.textContent='⚠ Scores are provisional: '+state.text
   host.insertBefore(d, host.firstChild)
 }
 ;(function(){

@@ -3973,6 +3973,39 @@ def logout():
     session.clear()
     return redirect('/login')
 
+
+def _provisional_state(db):
+    """Why this department's scores are still provisional, or None when they are not.
+
+    Phase 1 (step 1.12) hardcoded this to True until the scoring policy shipped.
+    The policy is approved, so the banner now states what is actually outstanding
+    and clears itself when it is done — which is the Phase 2 gate, visible:
+
+      * every live CP has a tolerance (OD-S1 c / OD-S6), and
+      * every stored result carries the figure the service computed for it,
+        i.e. `tools/rescore.py --apply` has run since the rules were set.
+    """
+    incomplete = db.execute('SELECT COUNT(*) FROM cps WHERE deleted_at IS NULL '
+                            'AND (tolerance_pct IS NULL OR direction IS NULL)').fetchone()[0]
+    if incomplete:
+        return {'reason': 'tolerance_unset', 'cps': incomplete,
+                'text': f'{incomplete} checking point(s) have no scoring rule set, so they '
+                        f'produce no score. Set them in Master Setup → CPs.'}
+    # only results the current rules *can* score: a row whose CP still has an
+    # unreadable target is a known gap that running the tool again would not fix,
+    # so counting it here would leave the banner up for ever
+    stale = db.execute(
+        'SELECT COUNT(*) FROM perf p JOIN cps c ON c.id = p.cp_id '
+        'WHERE p.score_pct IS NULL AND p.actual_val IS NOT NULL '
+        "  AND c.tolerance_pct IS NOT NULL AND c.direction IS NOT NULL "
+        "  AND (c.target_val IS NOT NULL OR c.direction = 'range')").fetchone()[0]
+    if stale:
+        return {'reason': 'not_rescored', 'results': stale,
+                'text': f'{stale} recorded result(s) have not been scored under the approved '
+                        f'rules yet. An administrator runs tools/rescore.py to bring them up to date.'}
+    return None
+
+
 @app.route('/api/auth/me')
 def auth_me():
     u = dict(current_user())
@@ -3980,7 +4013,10 @@ def auth_me():
     u['capabilities'] = sorted(perm.caps_for(u.get('role')))
     u['csrf'] = session.get('csrf', '')
     u['release_note'] = bool(session.get('show_release_note'))
-    u['provisional_scores'] = True  # 1.12: until the scoring policy ships (Phase 2)
+    # a master_admin who has not picked a department yet gets the picker first, and
+    # there is no department database to ask about their scores
+    u['provisional'] = (_provisional_state(get_db())
+                        if (u.get('active_dept') or u.get('dept_code')) else None)
     return jsonify(u)
 
 

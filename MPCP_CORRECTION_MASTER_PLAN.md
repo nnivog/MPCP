@@ -25,7 +25,20 @@ Turn the existing MPCP into a dependable departmental performance management sys
 | **0. Secure** | Preserve uncommitted work; secrets out of git and Docker; forced admin password change; one data directory; HF persistence; tested backup and restore | N1, D7, N5, N9, D18, N10 | No factory password active; no signing key or DB tracked; restart keeps data; restore proven | 2–3 days |
 | **1. Integrity** | Migration runner; stable IDs and unique keys; soft delete and version history; effective-dated assignments; person registry and transfers; permission service on every route; verified BS calendar; FY lock on every write path; atomic submission write; audit service; Creator crashes | D2–D6, D8, D13–D17, D21, D22, N2, N6, N7 | Every audit AUTHZ, LOCK, CONC, MD, CAL, DB test passes; no orphaned history; isolation holds | 3–4 weeks |
 | **Policy gate** ✅ | Owner approves `MPCP_SCORING_POLICY.md` (direction, tolerance, weightage, missing data, overachievement, RAG bands, aggregation) | — | Signed-off policy document | **Passed 2026-12-28** (OD-S1 c, OD-S2 a, OD-S3 a, OD-S4 a) |
-| **2. Scoring and entry** 🔄 | Structured CP definition (type, direction, target, min/max, unit, tolerance, weight); one scoring service (the RAG bands live in it, per the approved policy §4); one submission service for every entry path and import; all reports read the scoring service | D1, D9–D12, D19, D20, N3, N4 | All CALC, AGG, IMP tests pass; one figure per entity on every screen; weight validation works → **PILOT READY** | 3–4 weeks |
+| **2. Scoring and entry** 🔄 *(code complete 2026-12-29; gate open — see below)* | Structured CP definition (type, direction, target, min/max, unit, tolerance, weight); one scoring service (the RAG bands live in it, per the approved policy §4); one submission service for every entry path and import; all reports read the scoring service | D1, D9–D12, D19, D20, N3, N4 | All CALC, AGG, IMP tests pass; one figure per entity on every screen; weight validation works → **PILOT READY** | 3–4 weeks |
+
+**Phase 2's gate is the owner's to close, on the live databases.** Everything it asks of the code is
+done and tested (2a–2d, PRs #5–#8). What remains cannot be done from here, because it is a set of
+decisions about real checking points and a write to real results:
+
+1. `python tools/rescore.py --review` — confirm the direction, target, unit and tolerance of every CP
+   it lists (OD-S6), and settle OD-S7, OD-S8 and OD-S9 in `MPCP_SCORING_POLICY.md` §5.
+2. `python tools/rescore.py --dry-run` — read the before/after. No stored score changes until this has
+   been read (policy §4 item 3).
+3. `python tools/rescore.py --apply --yes` — write it, behind the `pre-rescore` backup it takes.
+
+The provisional-scores banner clears itself when step 3 finishes, and this row closes with it.
+
 | **3. Workflow** | Draft → Submitted → Under Review → Approved / Rejected → Resubmitted; evidence; amendments to approved data; expected-submission calendar per frequency; full audit trail; role-specific dashboards | Missing features | One department completes 2 monthly cycles in the pilot | 3–4 weeks |
 | **4. Improvement loop** | CAPA module with verification of effectiveness; repeat-deviation detection and escalation; management dashboard; production hardening (WSGI server, pinned deps) | Missing features, N8 | **PRODUCTION READY** review: security review, UAT, 2 cycles in production | 3–4 weeks |
 

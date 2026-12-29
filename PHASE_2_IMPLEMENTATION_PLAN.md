@@ -8,7 +8,7 @@ the provisional-scores banner gone.
 Phase 2 lands as four checkpoints, each with its own test gate and merge, as Phase 1 landed
 as 1a and 1b. The policy is the specification; nothing below may add a rule that is not in it.
 
-## 2a — The engine (this checkpoint)
+## 2a — The engine (done)
 
 Pure logic and the backfill, with no screen touched, so it can be reviewed on its own.
 
@@ -30,24 +30,42 @@ behaviour change visible in the app (nothing reads the new service yet).
 
 ## 2b — One figure everywhere (D10, D19, D20)
 
-- Every report, dashboard, widget and export reads `scoring_service`. Both roll-up families in
-  `app.py` are deleted: volume (`analytics_summary`, `analytics_widget`, `org_tree`,
-  `hod_rollup`, `summary_yoy`) and status share (`employee_trend`, `analytics_by_sector`,
-  `master_summary`).
-- `expected_periods(db, emp_id, cp_id, fy)` derives what was expected from the effective-dated
-  assignment and the CP frequency, so a missing month becomes `MISSING` rather than absent
-  (OD-S2 a). Achievement and submission percentages are shown together, always.
-- The ~15 inline RAG copies in `index.html` are replaced by one helper reading the service's
-  bands; `0 %` renders red, not grey (D20).
-- `analytics_by_location` queries the real column instead of the non-existent `perf.loc`, and
-  its exception is no longer swallowed (D19). `ORDER BY bs_month` becomes BS month order, not
-  alphabetical (D20).
-- A CP with an unset tolerance shows *"tolerance not set"* in place of a figure, and counts as
-  submitted.
+### 2b-1 — the server (done)
 
-**Gate:** the same entity shows the same figure on every screen (a test that walks all report
-endpoints for one employee and asserts one value); AGG tests pass; the dry-run recompute report
-of 2d is produced but not applied.
+- `services/aggregation_service.py`: `load`, `score`, `expected_periods`, `assignments`,
+  `with_missing`, `rolled`, `aggregate`. It decides which rows a report is about, which rows
+  should exist and do not, and how figures combine; `scoring_service` decides what one result
+  is worth.
+- Every figure-producing endpoint now reads it, through `_scored_rows()` / `_figures()` /
+  `_grouped()` in `app.py`: `analytics_summary`, `analytics_summary_yoy`, `analytics_widget`,
+  `analytics_by_location`, `analytics_by_sector`, `employee_trend`, `org_tree`, `hod_rollup`,
+  `master_summary`, and the `org_tree_html`, `team_mpcp_excel` and `sector_summary_excel`
+  exports. **No `SUM(compliant)/SUM(total)` and no `COUNT(status='C')/COUNT(*)` remains in
+  `app.py`** — a grep test holds that.
+- Missing months are real rows (OD-S2 a), derived from the effective-dated assignment and the
+  CP frequency, scoped to what the caller asked about, and carrying their CP's weight.
+- Every report returns the score and the submission rate together (policy 3.3).
+- `index.html`: the ~15 inline RAG copies become one block (`RAG_GREEN`, `RAG_AMBER`,
+  `ragBand`, `ragColor`, `pc`, `pctBadge`); 0 % is red, not grey (D20). `qeAutoCalc` no longer
+  guesses C/NC from a hardcoded `>= 95`.
+- D19 needed nothing: `analytics_by_location` was already fixed under OD-DM16.
+
+### 2b-2 — the browser (remaining)
+
+`complianceSummary()` in `index.html` is a **third implementation of the volume formula**, in
+the browser, and the Dashboard and Reports tabs use it in **17 places**, computing their
+figures from the cached `S.perf` rows instead of asking the server. While it stands, those two
+tabs still show the old number even though every endpoint now returns the policy one.
+
+The fix is not to port the policy into JavaScript — that would be the second formula the
+policy forbids. Those tabs must read `/api/analytics/summary`, which 2b-1 converted and which
+already returns `by_fy`, `by_month`, `by_mp`, `by_cp` and `by_emp`. The work is rebuilding
+`renderReport()` and the dashboard cards around those figures and deleting
+`complianceSummary`, plus the `pct_c`/`tot`/`comp` destructuring at each call site.
+
+**Gate (for 2b as a whole):** the same entity shows the same figure on every screen, asserted
+by a test that walks the report endpoints for one employee; no percentage formula left in
+`app.py` or `index.html`; AGG tests pass.
 
 ## 2c — Entry, validation and import (D1, D9, D12, N3, N4)
 
@@ -89,5 +107,6 @@ approved, backup/restore and deployment persistence verified.
 |---|---|
 | Scores move when the policy lands | Nothing is written until the 2d dry run is reviewed. Equal default weights and per-CP tolerances mean the owner chooses every value that moves a figure. |
 | A live CP has an unreadable target | Reported by the migration, never guessed. That CP shows "tolerance not set" / no score rather than a wrong one. |
-| 2b touches ~9 report endpoints at once | One endpoint per commit, each with its assertion that the figure matches the service. |
+| 2b touches ~12 figure-producing endpoints | Converted together in 2b-1 behind two helpers, with a grep test asserting no formula survives in `app.py`, rather than twelve near-identical commits. |
+| The Dashboard and Reports tabs still show the old figure until 2b-2 | They compute in the browser from cached rows; the provisional-scores banner is still up, and it stays up until 2d. |
 | The banner comes off before the figures are trusted | Banner removal is in 2d, after the OD-S6 review, not in 2b. |

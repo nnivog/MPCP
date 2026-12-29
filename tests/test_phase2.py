@@ -7,6 +7,7 @@ MPCP_SCORING_POLICY.md, approved 2026-12-28 (OD-S1 c, OD-S2 a, OD-S3 a, OD-S4 a)
 import io
 import os
 import re
+import tokenize
 
 import pytest
 
@@ -524,3 +525,38 @@ def test_a_report_shows_the_score_and_the_submission_rate_together(env):
     # a green score sitting on a 2.78 % submission rate, which is the honest picture
     assert (fig['missing'], fig['expected']) == (35, 36)
     assert fig['submission_pct'] == pytest.approx(2.78)
+
+
+def test_no_volume_or_status_share_formula_survives_in_app_py():
+    """D10: both roll-up families are deleted, not merely unused.
+
+    The SQL lives in string literals, so only the literals that actually query
+    perf are checked: a docstring may name the formula it replaced, never run it.
+    """
+    path = os.path.join(ROOT, 'app.py')
+    with tokenize.open(path) as fh:
+        sql = ' '.join(t.string for t in tokenize.generate_tokens(fh.readline)
+                       if t.type == tokenize.STRING and 'FROM perf' in t.string)
+    for banned in ('SUM(compliant)', 'SUM(total)', "SUM(CASE WHEN status='C'",
+                   "SUM(CASE WHEN p.status='C'"):
+        assert banned not in sql, f'{banned} still queries a figure out of perf'
+
+
+def test_a_staff_report_names_no_colleague_through_their_missing_months(env):
+    """OD6 and the 2b leak it nearly caused: get_db() scopes `perf` with a TEMP
+    VIEW, but the expectation side reads cp_assignments, which no view covers."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M1, 76.0)
+    db.commit()
+    db.close()
+    staff = login('staffa')          # linked to employee A2 / A-002
+    summ = staff.get(f'/api/analytics/summary?fys={FY}').get_json()
+    assert {c for per_fy in summ['by_emp'].values() for c in per_fy} == {'A-002'}
+    loc = staff.get(f'/api/analytics/by_location?fy={FY}').get_json()
+    # A-002 owns two CPs: 24 expected, 1 filed. A-003's 12 must not be in here.
+    assert loc['Unassigned']['expected'] == 24
+    assert loc['Unassigned']['score_pct'] == 96.0
+    trend = staff.get(f'/api/analytics/employee_trend/A-003?fy={FY}').get_json()
+    assert all(v is None or v['score_pct'] is None
+               for v in trend['data'].get(FY, {}).values())

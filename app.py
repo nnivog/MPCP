@@ -11,6 +11,7 @@ performance write path (services/submission_service.py).
 
 from flask import Flask, jsonify, request, send_file, session, redirect, render_template_string, g, Response
 import sqlite3, csv, io, os, sys, json, datetime, random, string, hashlib, hmac, secrets, uuid, re, traceback
+import collections
 
 import config as _config
 from database import core as dbcore, runner as migrations, backup as backups
@@ -1597,19 +1598,12 @@ def hod_rollup():
         "SELECT mp_id FROM mp_owners WHERE emp_id=?", (hod['id'],)
     ).fetchall()]
 
-    perf_q = "SELECT * FROM perf WHERE 1=1"
-    perf_args = []
-    if fy:
-        perf_q += " AND fy=?"
-        perf_args.append(fy)
-    all_perf = R(db.execute(perf_q, perf_args).fetchall())
+    all_perf = _scored_rows(db, [fy] if fy else None)
 
     def perf_sum(rows):
-        tot = sum(r.get('total',0) or 0 for r in rows)
-        comp = sum(r.get('compliant',0) or 0 for r in rows)
-        nc   = sum(r.get('non_compliant',0) or 0 for r in rows)
-        pct  = round(comp/tot*100,1) if tot else None
-        return {'total':tot,'compliant':comp,'non_compliant':nc,'pct_compliant':pct}
+        """Phase 2b: the policy figure. Was SUM(compliant)/SUM(total), the volume
+        share, which let one high-volume CP decide a whole department (D10)."""
+        return dict(_figures(aggs.rolled(rows)), **_counts(rows))
 
     mp_rollups = []
     for mid in hod_mp_ids:
@@ -2514,7 +2508,30 @@ def perf_record(pid):
 # share COUNT(status='C')/COUNT(*) disagreed, so one employee showed two different
 # figures on two screens (D10).
 
+#: an emp_id no row can have, so an out-of-scope request returns nothing rather
+#: than falling back to an unfiltered query
+_NO_EMPLOYEE = '\x00 out of scope'
+
+
+def _read_scope():
+    """The employee ids the signed-in user may see, or None for all (OD6).
+
+    get_db() enforces this for `perf` with a TEMP VIEW, so anything selecting from
+    perf is already scoped. The expectation side of a report reads cp_assignments,
+    which no view covers, so it has to be applied here too — otherwise a staff
+    report names colleagues through their missing months.
+    """
+    user = current_user() or {}
+    if perm.system_role(user.get('role')) != 'staff':
+        return None
+    return [str(user.get('employee_id') or _NO_EMPLOYEE)]
+
+
 def _scored_rows(db, fys, emp_ids=None, cp_ids=None, missing=True):
+    scope = _read_scope()
+    if scope is not None:
+        allowed = [e for e in emp_ids if e in scope] if emp_ids else list(scope)
+        emp_ids = allowed or [_NO_EMPLOYEE]
     rows = aggs.score(aggs.load(db, fys=fys, emp_ids=emp_ids, cp_ids=cp_ids))
     return (aggs.with_missing(db, rows, fys, emp_ids, cp_ids)
             if missing and fys else rows)
@@ -2561,54 +2578,28 @@ PHDR = ['FY','BS_Month','Emp_Code','MP_Ref','CP_Ref','Metric',
 
 @app.route('/api/analytics/summary')
 def analytics_summary():
-    db    = get_db()
-    fys   = request.args.get('fys','')
-    flist = [x.strip() for x in fys.split(',') if x.strip()]
-    ph    = ','.join('?'*len(flist)) if flist else "''"
-    wh    = f"WHERE fy IN ({ph})" if flist else ""
-    wh_and = f"WHERE fy IN ({ph}) AND" if flist else "WHERE"
+    """Figures for the Reports screen, grouped five ways. Phase 2b: one policy
+    figure per group, replacing five SUM(compliant)/SUM(total) queries (D10)."""
+    db = get_db()
+    flist = [x.strip() for x in request.args.get('fys', '').split(',') if x.strip()]
+    rows = _scored_rows(db, flist or None)
 
-    by_fy = R(db.execute(f'''
-        SELECT fy,
-          SUM(total) as total, SUM(compliant) as compliant, SUM(non_compliant) as nc,
-          ROUND(SUM(compliant)*100.0/NULLIF(SUM(total),0),2) as pct_c,
-          ROUND(SUM(non_compliant)*100.0/NULLIF(SUM(total),0),2) as pct_nc
-        FROM perf {wh} GROUP BY fy ORDER BY fy
-    ''', flist).fetchall())
+    def grouped(*keys):
+        out = {}
+        for key, rolled in aggs.aggregate(rows, keys).items():
+            if any(k in (None, '') for k in key):
+                continue
+            node = out
+            for part in key[:-1]:
+                node = node.setdefault(part, {})
+            node[key[-1]] = _figures(rolled)
+        return out
 
-    by_month = R(db.execute(f'''
-        SELECT fy, bs_month, quarter,
-          SUM(total) as total, SUM(compliant) as compliant,
-          ROUND(SUM(compliant)*100.0/NULLIF(SUM(total),0),2) as pct_c
-        FROM perf {wh} GROUP BY fy,bs_month ORDER BY fy,bs_month
-    ''', flist).fetchall())
+    return jsonify({'by_fy': grouped('fy'), 'by_month': grouped('fy', 'bs_month'),
+                    'by_mp': grouped('fy', 'mp_ref'), 'by_cp': grouped('fy', 'cp_ref'),
+                    'by_emp': grouped('fy', 'emp_code'),
+                    'months': cal.BS_MONTHS})
 
-    by_mp = R(db.execute(f'''
-        SELECT fy, mp_ref,
-          SUM(total) as total, SUM(compliant) as compliant,
-          ROUND(SUM(compliant)*100.0/NULLIF(SUM(total),0),2) as pct_c
-        FROM perf {wh_and} mp_ref!=''
-        GROUP BY fy,mp_ref ORDER BY fy,mp_ref
-    ''', flist).fetchall())
-
-    by_cp = R(db.execute(f'''
-        SELECT fy, mp_ref, cp_ref,
-          SUM(total) as total, SUM(compliant) as compliant,
-          ROUND(SUM(compliant)*100.0/NULLIF(SUM(total),0),2) as pct_c
-        FROM perf {wh_and} cp_ref!=''
-        GROUP BY fy,mp_ref,cp_ref ORDER BY fy,mp_ref,cp_ref
-    ''', flist).fetchall())
-
-    by_emp = R(db.execute(f'''
-        SELECT fy, emp_code,
-          SUM(total) as total, SUM(compliant) as compliant,
-          ROUND(SUM(compliant)*100.0/NULLIF(SUM(total),0),2) as pct_c
-        FROM perf {wh_and} emp_code!=''
-        GROUP BY fy,emp_code ORDER BY fy,emp_code
-    ''', flist).fetchall())
-
-    return jsonify({'by_fy': by_fy, 'by_month': by_month,
-                    'by_mp': by_mp, 'by_cp': by_cp, 'by_emp': by_emp})
 
 @app.route('/api/calendar')
 def calendar_api():
@@ -3063,45 +3054,46 @@ def import_perf_simple():
 
 @app.route('/api/org/tree')
 def org_tree():
-    db   = get_db()
-    fy   = request.args.get('fy', '2081-82')
-    loc  = request.args.get('loc','')
-    sect = request.args.get('sect','')
+    """The manager tree with each person's figure and their subtree's.
+
+    Phase 2b: both come from the scoring service. The rollup used to add record
+    counts up the tree, so a manager inherited the volume of everyone beneath them
+    and a single busy CP decided the branch (D10). A subtree figure is now the
+    equal mean of every cell it contains (policy 3.7), which is what "the level
+    below" means once people, not records, are being compared.
+    """
+    db = get_db()
+    fy = request.args.get('fy', '2081-82')
     emps = R(db.execute("SELECT * FROM employees ORDER BY level,name").fetchall())
-    perf_rows = R(db.execute("SELECT * FROM perf WHERE fy=?", (fy,)).fetchall())
-    # Build compliance per emp
-    def emp_perf(eid, ec):
-        rows = [p for p in perf_rows if p['emp_id']==eid or p['emp_code']==ec]
-        tot  = sum(r.get('total',1) for r in rows)
-        comp = sum(r.get('compliant', 1 if r.get('status')=='C' else 0) for r in rows)
-        pct  = round(comp/tot*100,1) if tot else None
-        return {'tot':tot,'comp':comp,'pct':pct}
+    by_emp = collections.defaultdict(list)
+    for r in _scored_rows(db, [fy]):
+        by_emp[r.get('emp_id')].append(r)
+
     def build(eid):
-        emp  = next((e for e in emps if e['id']==eid), None)
-        if not emp: return None
-        children_raw = [e for e in emps if e.get('manager_id')==eid]
-        children = [build(c['id']) for c in children_raw]
-        children = [c for c in children if c]
-        own = emp_perf(eid, emp.get('emp_code',''))
-        # rollup
-        def rollup(node):
-            t = node['own']['tot']; c = node['own']['comp']
-            for ch in (node.get('children') or []):
-                rt,rc = rollup(ch); t+=rt; c+=rc
-            return t,c
-        rt,rc = rollup({'own':own,'children':children})
-        rpct  = round(rc/rt*100,1) if rt else None
-        mps_  = R(db.execute("SELECT m.* FROM mps m JOIN mp_owners o ON m.id=o.mp_id WHERE o.emp_id=?", (eid,)).fetchall())
-        roles_= R(db.execute("SELECT r.* FROM roles r JOIN emp_roles er ON r.id=er.role_id WHERE er.emp_id=?", (eid,)).fetchall())
+        emp = next((e for e in emps if e['id'] == eid), None)
+        if not emp:
+            return None, []
+        children, subtree = [], list(by_emp.get(eid, []))
+        for child in [e for e in emps if e.get('manager_id') == eid]:
+            node, rows = build(child['id'])
+            if node:
+                children.append(node)
+                subtree += rows
+        mps_ = R(db.execute("SELECT m.* FROM mps m JOIN mp_owners o ON m.id=o.mp_id "
+                            "WHERE o.emp_id=?", (eid,)).fetchall())
         for mp in mps_:
             mp['cps'] = R(db.execute("SELECT * FROM cps WHERE mp_id=?", (mp['id'],)).fetchall())
-        return {**emp, 'own':own, 'rollup':{'tot':rt,'comp':rc,'pct':rpct},
-                'children':children, 'mps':mps_, 'roles':roles_, 'locations':[]}
-    roots = [e for e in emps if not e.get('manager_id') or
-             not any(x['id']==e['manager_id'] for x in emps)]
-    tree  = [build(r['id']) for r in roots]
-    tree  = [t for t in tree if t]
-    return jsonify(tree)
+        roles_ = R(db.execute("SELECT r.* FROM roles r JOIN emp_roles er ON r.id=er.role_id "
+                              "WHERE er.emp_id=?", (eid,)).fetchall())
+        return {**emp,
+                'own': _figures(aggs.rolled(by_emp.get(eid, []))),
+                'rollup': _figures(aggs.rolled(subtree)),
+                'children': children, 'mps': mps_, 'roles': roles_, 'locations': []}, subtree
+
+    roots = [e for e in emps if not e.get('manager_id')
+             or not any(x['id'] == e['manager_id'] for x in emps)]
+    return jsonify([node for node, _rows in (build(r['id']) for r in roots) if node])
+
 
 @app.route('/api/org/move', methods=['POST'])
 def org_move():
@@ -3131,59 +3123,32 @@ def org_assign_cp():
 # ── ANALYTICS WIDGET ───────────────────────────────────────────────────────
 @app.route('/api/analytics/widget')
 def analytics_widget():
-    db  = get_db()
-    fy  = request.args.get('fy','2081-82')
-    metric = request.args.get('metric','overall')
-    loc    = request.args.get('loc','')
-    emp_id = request.args.get('emp_id','')
-    sector = request.args.get('sector','')
-    mp_ref = request.args.get('mp_ref','')
-    q2  = "SELECT * FROM perf WHERE fy=?"; args=[fy]
-    if emp_id: q2+=" AND emp_id=?";  args.append(emp_id)
-    if mp_ref: q2+=" AND mp_ref=?";  args.append(mp_ref)
-    rows = R(db.execute(q2, args).fetchall())
-    tot  = sum(r.get('total',1) for r in rows)
-    comp = sum(r.get('compliant',0) for r in rows)
-    nc   = tot - comp
-    pct  = round(comp/tot*100,2) if tot else 0
-    summary = {'tot':tot,'comp':comp,'nc':nc,'pct':pct}
-    if metric == 'overall':
-        return jsonify({'summary': summary, 'labels': ['Compliant','NC'], 'values': [comp, nc]})
-    if metric == 'by_month':
-        BS_M = ["Shrawan","Bhadra","Ashwin","Kartik","Mangsir","Poush","Magh","Falgun","Chaitra","Baisakh","Jestha","Ashadh"]
-        labels=[]; values=[]
-        for m in BS_M:
-            mr = [r for r in rows if r['bs_month']==m]
-            if not mr: continue
-            mt = sum(r.get('total',1) for r in mr)
-            mc = sum(r.get('compliant',0) for r in mr)
-            labels.append(m[:3]); values.append(round(mc/mt*100,1) if mt else 0)
-        return jsonify({'summary':summary,'labels':labels,'values':values})
-    if metric == 'by_mp':
-        by_mp = {}
-        for r in rows:
-            ref = r.get('mp_ref','')
-            if not ref: continue
-            by_mp.setdefault(ref, {'tot':0,'comp':0})
-            by_mp[ref]['tot']+=r.get('total',1); by_mp[ref]['comp']+=r.get('compliant',0)
-        labels=[]; values=[]
-        for ref,d2 in sorted(by_mp.items()):
-            labels.append(ref)
-            values.append(round(d2['comp']/d2['tot']*100,1) if d2['tot'] else 0)
-        return jsonify({'summary':summary,'labels':labels,'values':values})
-    if metric == 'by_emp':
-        by_e = {}
-        for r in rows:
-            ec = r.get('emp_code',''); 
-            if not ec: continue
-            by_e.setdefault(ec, {'tot':0,'comp':0})
-            by_e[ec]['tot']+=r.get('total',1); by_e[ec]['comp']+=r.get('compliant',0)
-        labels=[]; values=[]
-        for ec,d2 in sorted(by_e.items()):
-            labels.append(ec)
-            values.append(round(d2['comp']/d2['tot']*100,1) if d2['tot'] else 0)
-        return jsonify({'summary':summary,'labels':labels,'values':values})
-    return jsonify({'summary':summary,'labels':[],'values':[]})
+    """Dashboard widget figures. Phase 2b: the policy score replaces the four
+    volume sums this endpoint used to do by hand, one per metric (D10)."""
+    db = get_db()
+    fy = request.args.get('fy', '2081-82')
+    metric = request.args.get('metric', 'overall')
+    emp_id = request.args.get('emp_id', '')
+    mp_ref = request.args.get('mp_ref', '')
+    rows = _scored_rows(db, [fy], emp_ids=[emp_id] if emp_id else None)
+    if mp_ref:
+        rows = [r for r in rows if r.get('mp_ref') == mp_ref]
+    summary = dict(_figures(aggs.rolled(rows)), **_counts(rows))
+
+    group = {'by_month': 'bs_month', 'by_mp': 'mp_ref', 'by_emp': 'emp_code'}.get(metric)
+    if not group:
+        return jsonify({'summary': summary, 'labels': ['Compliant', 'NC'],
+                        'values': [summary['compliant'], summary['non_compliant']]})
+    figures = _grouped(rows, group)
+    order = cal.BS_MONTHS if group == 'bs_month' else sorted(figures)
+    labels, values = [], []
+    for name in order:
+        fig = figures.get(name)
+        if not fig or fig['score_pct'] is None:
+            continue
+        labels.append(name[:3] if group == 'bs_month' else name)
+        values.append(fig['score_pct'])
+    return jsonify({'summary': summary, 'labels': labels, 'values': values})
 
 
 @app.route('/api/analytics/employee_trend/<emp_code>')
@@ -3284,40 +3249,16 @@ def delete_dashboard_layout(lid):
 
 @app.route('/api/analytics/summary_yoy')
 def analytics_summary_yoy():
-    """Returns analytics indexed by FY for YoY report."""
+    """Analytics indexed by FY for the YoY report. Phase 2b: the policy figure
+    replaces the three volume sums this endpoint did per FY (D10)."""
     db = get_db()
-    all_fys = [r['fy'] for r in db.execute("SELECT DISTINCT fy FROM perf ORDER BY fy").fetchall()]
+    all_fys = [r['fy'] for r in db.execute('SELECT DISTINCT fy FROM perf ORDER BY fy')]
     result = {}
     for fy in all_fys:
-        rows = R(db.execute("SELECT * FROM perf WHERE fy=?", (fy,)).fetchall())
-        tot  = sum(r.get('total',1) for r in rows)
-        comp = sum(r.get('compliant',0) for r in rows)
-        nc   = tot-comp
-        pct_c = round(comp/tot*100,2) if tot else 0
-        pct_nc= round(nc/tot*100,2) if tot else 0
-        # by_month
-        by_month = {}
-        for r in rows:
-            m = r.get('bs_month','')
-            by_month.setdefault(m,{'total':0,'compliant':0,'nc':0})
-            by_month[m]['total']+=r.get('total',1)
-            by_month[m]['compliant']+=r.get('compliant',0)
-            by_month[m]['nc']+=r.get('non_compliant',0)
-        # by_mp
-        by_mp = {}
-        for r in rows:
-            ref = r.get('mp_ref','')
-            if not ref: continue
-            by_mp.setdefault(ref,{'total':0,'compliant':0,'nc':0})
-            by_mp[ref]['total']+=r.get('total',1)
-            by_mp[ref]['compliant']+=r.get('compliant',0)
-            by_mp[ref]['nc']+=r.get('non_compliant',0)
-        for ref in by_mp:
-            t=by_mp[ref]['total']
-            c=by_mp[ref]['compliant']
-            by_mp[ref]['pct_c'] = round(c/t*100,2) if t else 0
-        result[fy] = {'total':tot,'compliant':comp,'nc':nc,'pct_c':pct_c,'pct_nc':pct_nc,
-                      'by_month':by_month,'by_mp':by_mp}
+        rows = _scored_rows(db, [fy])
+        result[fy] = dict(_figures(aggs.rolled(rows)), **_counts(rows),
+                          by_month=_grouped(rows, 'bs_month'),
+                          by_mp=_grouped(rows, 'mp_ref'))
     return jsonify(result)
 
 
@@ -3400,27 +3341,25 @@ def export_org_tree_html():
     for row in db.execute("SELECT cp_id,emp_id FROM cp_owners"):
         cps_map.setdefault(row['emp_id'],[]).append(row['cp_id'])
 
-    # Compliance by employee
-    perf_q = "SELECT emp_code,COUNT(*) tot,SUM(CASE WHEN status='C' THEN 1 ELSE 0 END) comp FROM perf WHERE 1=1"
-    p_params = []
-    if fy: perf_q += " AND fy=?"; p_params.append(fy)
-    perf_q += " GROUP BY emp_code"
-    perf_by_code = {r['emp_code']: r for r in db.execute(perf_q, p_params)}
+    # Compliance by employee: the policy figure (Phase 2b), not the status share
+    _rows = _scored_rows(db, [fy] if fy else None)
+    perf_by_code = {code: _figures(rolled) for (code,), rolled
+                    in aggs.aggregate(_rows, ('emp_code',)).items() if code}
 
     rows = []
     for lvl in [1,2,3]:
         for e in [v for v in emps.values() if v.get('level')==lvl]:
-            pr = perf_by_code.get(e.get('emp_code',''), {})
-            tot = pr.get('tot',0); comp = pr.get('comp',0)
-            pct = f"{round(comp/tot*100,1)}%" if tot else "—"
+            pr = perf_by_code.get(e.get('emp_code', ''), {})
+            pct = f"{pr['score_pct']}%" if pr.get('score_pct') is not None else "—"
+            submitted = (f"{pr['scored']}/{pr['expected']}" if pr.get('expected') else "—")
             mgr = emps.get(e.get('manager_id',''),{}).get('name','—')
             rows.append([
                 f"L{lvl}", e.get('emp_code',''), e.get('name',''), e.get('role','') or e.get('dept',''),
                 mgr, len(mps_map.get(e['id'],[])), len(cps_map.get(e['id'],[])),
-                f"{comp}/{tot}" if tot else "—", pct
+                submitted, pct
             ])
 
-    cols = ['Level','Emp Code','Name','Role/Dept','Manager','MPs','CPs','Comp/Total','Score%']
+    cols = ['Level','Emp Code','Name','Role/Dept','Manager','MPs','CPs','Submitted','Score%']
     thead = ''.join(f'<th>{h}</th>' for h in cols)
     tbody = ''
     cur_lvl = None
@@ -3480,6 +3419,7 @@ def export_team_mpcp_excel():
     db  = get_db()
     emps = db.execute("SELECT * FROM employees ORDER BY level,name").fetchall()
     cols = ['Level','Emp Code','Employee','Dept','Role/Obj','MP Ref','Managing Point','MP Target','MP Freq','CP Ref','Checking Point','CP Target','CP Freq','FY','Compliance%']
+    team_rows = _scored_rows(db, [fy] if fy else None)
     rows = []
     for emp in emps:
         emp = dict(emp)
@@ -3490,12 +3430,10 @@ def export_team_mpcp_excel():
         for mp in mps:
             mp = dict(mp)
             cps = db.execute("SELECT * FROM cps WHERE mp_id=? ORDER BY ref",(mp['id'],)).fetchall()
-            perf_q = "SELECT COUNT(*) tot,SUM(CASE WHEN status='C' THEN 1 ELSE 0 END) comp FROM perf WHERE mp_ref=? AND emp_code=?"
-            p_params = [mp['ref'], emp.get('emp_code','')]
-            if fy: perf_q += " AND fy=?"; p_params.append(fy)
-            pr = dict(db.execute(perf_q, p_params).fetchone() or {})
-            tot = pr.get('tot',0) or 0; comp = pr.get('comp',0) or 0
-            pct = f"{round(comp/tot*100,1)}%" if tot else ""
+            fig = _figures(aggs.rolled(
+                [r for r in team_rows if r.get('mp_ref') == mp['ref']
+                 and r.get('emp_code') == emp.get('emp_code', '')]))
+            pct = f"{fig['score_pct']}%" if fig['score_pct'] is not None else ""
             if not cps:
                 rows.append([f"L{emp.get('level',3)}", emp.get('emp_code',''), emp['name'], emp.get('dept',''), emp.get('role',''), mp['ref'], mp['title'], mp.get('target',''), mp.get('freq',''), '','','','', fy, pct])
                 continue
@@ -3527,6 +3465,7 @@ def export_sector_summary_excel():
     db  = get_db()
     sectors = db.execute("SELECT * FROM sectors ORDER BY name").fetchall()
     cols = ['Sector','Employee','Level','Emp Code','MPs','CPs','Compliance%']
+    sector_rows = _scored_rows(db, [fy] if fy else None)
     rows = []
     for sec in sectors:
         sec = dict(sec)
@@ -3538,12 +3477,10 @@ def export_sector_summary_excel():
             emp = dict(emp)
             mp_cnt = db.execute("SELECT COUNT(*) c FROM mp_owners WHERE emp_id=?",(emp['id'],)).fetchone()['c']
             cp_cnt = db.execute("SELECT COUNT(*) c FROM cp_owners WHERE emp_id=?",(emp['id'],)).fetchone()['c']
-            pq = "SELECT COUNT(*) tot,SUM(CASE WHEN status='C' THEN 1 ELSE 0 END) comp FROM perf WHERE emp_code=?"
-            pp = [emp.get('emp_code','')]
-            if fy: pq += " AND fy=?"; pp.append(fy)
-            pr = dict(db.execute(pq,pp).fetchone() or {})
-            tot = pr.get('tot',0) or 0; comp = pr.get('comp',0) or 0
-            rows.append([sec['name'] if j==0 else '', emp['name'], f"L{emp.get('level',3)}", emp.get('emp_code',''), mp_cnt, cp_cnt, f"{round(comp/tot*100,1)}%" if tot else "—"])
+            fig = _figures(aggs.rolled(
+                [r for r in sector_rows if r.get('emp_code') == emp.get('emp_code', '')]))
+            pct = f"{fig['score_pct']}%" if fig['score_pct'] is not None else '—'
+            rows.append([sec['name'] if j==0 else '', emp['name'], f"L{emp.get('level',3)}", emp.get('emp_code',''), mp_cnt, cp_cnt, pct])
     data = _xl_sheet(cols, rows)
     fname = f"Sector_Summary_{fy or 'All'}_{_dt.now().strftime('%Y%m%d')}.xlsx"
     return _xl_response(data, fname)
@@ -4144,12 +4081,13 @@ def master_summary():
         emps = d.execute("SELECT COUNT(*) c FROM employees").fetchone()['c']
         mps  = d.execute("SELECT COUNT(*) c FROM mps").fetchone()['c']
         cps  = d.execute("SELECT COUNT(*) c FROM cps").fetchone()['c']
-        perf = d.execute(
-            "SELECT COUNT(*) tot,SUM(CASE WHEN status='C' THEN 1 ELSE 0 END) comp FROM perf"
-        ).fetchone()
-        pct = round(perf['comp']/perf['tot']*100,1) if perf['tot'] else None
+        # Phase 2b: the policy figure, not the status share (D10). Every FY the
+        # department has data for, because a cross-department summary has no FY.
+        fys = [r[0] for r in d.execute('SELECT DISTINCT fy FROM perf')]
+        fig = _figures(aggs.rolled(_scored_rows(d, fys or None)))
         d.close()
-        summary.append({**dept,'employees':emps,'mps':mps,'cps':cps,'compliance':pct})
+        summary.append({**dept, 'employees': emps, 'mps': mps, 'cps': cps,
+                        'compliance': fig['score_pct'], **fig})
     return jsonify(summary)
 
 

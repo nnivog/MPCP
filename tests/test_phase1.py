@@ -135,7 +135,10 @@ def test_staff_read_scope(env):
     rows = s.get('/api/perf').get_json()
     assert rows and {r['emp_code'] for r in rows} == {'A-002'}
     summ = s.get('/api/analytics/summary').get_json()
-    assert {r['emp_code'] for r in summ['by_emp']} == {'A-002'}
+    # by_emp is keyed {fy: {emp_code: figures}} since Phase 2b. A staff report must
+    # not name a colleague, not even through a month they failed to submit (OD6).
+    seen = {code for per_fy in summ['by_emp'].values() for code in per_fy}
+    assert seen == {'A-002'}
     export = s.get('/api/perf/export').get_data(as_text=True)
     assert 'A-003' not in export
 

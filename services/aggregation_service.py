@@ -189,6 +189,15 @@ def _weights(rows):
         return None
 
 
+def rolled(rows, at_cp=False):
+    """One figure for an arbitrary set of rows (policy 3.7).
+
+    `at_cp` when the set is one CP's rows, where weighting is a no-op and each row
+    counts equally; otherwise the rows are grouped into cells first.
+    """
+    return _rolled_rows(rows) if at_cp else _rolled_cells(rows)
+
+
 def aggregate(rows, keys):
     """{key tuple: scoring_service.Rolled} for the requested grouping.
 
@@ -200,7 +209,7 @@ def aggregate(rows, keys):
     groups = collections.defaultdict(list)
     for r in rows:
         groups[tuple(r.get(k) for k in keys)].append(r)
-    return {k: (_rolled_rows(v) if at_cp else _rolled_cells(v)) for k, v in groups.items()}
+    return {k: rolled(v, at_cp) for k, v in groups.items()}
 
 
 def _rolled_rows(rows):

@@ -1258,7 +1258,7 @@ function renderHODRollup(data){
   let html = '<div class="card-body" style="padding:0">'
   data.mp_rollups.forEach(function(mp){
     const p = mp.direct_perf || {}
-    const pct = p.pct_compliant
+    const pct = p.score_pct
     html += '<div style="border-bottom:1px solid var(--border);padding:12px 16px">'
     html += '<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">'
     html += '<span class="ref-badge">'+esc(mp.ref)+'</span>'
@@ -1271,7 +1271,7 @@ function renderHODRollup(data){
       html += '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px">'
       mp.delegations.forEach(function(d){
         const dp = d.perf_summary || {}
-        const dpct = dp.pct_compliant
+        const dpct = dp.score_pct
         html += '<div style="background:var(--bg-2);border-radius:8px;padding:10px;border:1px solid var(--border)">'
         html += '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">'
         html += '<div class="avatar avatar-sm" style="background:var(--accent)20;color:var(--accent);font-size:9px;font-weight:900">'+av(d.sub_name)+'</div>'
@@ -5128,8 +5128,8 @@ function printOrgTree() {
     return l==1?'#0a1628':l==2?'#ED1C24':'#047857';
   }
   function drawNode(n) {
-    const ownPct  = n.own    && n.own.pct    !== null ? n.own.pct    : null;
-    const rPct    = n.rollup && n.rollup.pct !== null ? n.rollup.pct : null;
+    const ownPct  = n.own    ? n.own.score_pct    : null;
+    const rPct    = n.rollup ? n.rollup.score_pct : null;
     const showPct = rPct !== null ? rPct : ownPct;
     const pctStr  = showPct !== null ? showPct + '%' : '—';
     const barCol  = col(showPct);
@@ -6710,26 +6710,26 @@ async function loadWidget(idx, cfg) {
   if (wtype === 'stat_box') {
     const s = data.summary||{}
     el.innerHTML = `<div class="grid-3">
-      <div class="stat-box"><div class="val" style="color:var(--blue)">${(s.tot||0).toLocaleString()}</div><div class="lbl">Total</div></div>
-      <div class="stat-box"><div class="val" style="color:var(--green)">${(s.comp||0).toLocaleString()}</div><div class="lbl">Compliant</div><div class="sub">${s.pct||0}%</div></div>
-      <div class="stat-box"><div class="val" style="color:var(--red)">${(s.nc||0).toLocaleString()}</div><div class="lbl">Non-Compliant</div></div>
+      <div class="stat-box"><div class="val" style="color:var(--blue)">${(s.results||0).toLocaleString()}</div><div class="lbl">Results</div><div class="sub">${s.missing||0} missing</div></div>
+      <div class="stat-box"><div class="val" style="color:var(--green)">${(s.compliant||0).toLocaleString()}</div><div class="lbl">Compliant</div><div class="sub">${s.score_pct!=null?s.score_pct+'%':'—'}</div></div>
+      <div class="stat-box"><div class="val" style="color:var(--red)">${(s.non_compliant||0).toLocaleString()}</div><div class="lbl">Non-Compliant</div></div>
     </div>`
     return
   }
 
   if (wtype === 'kpi_overall') {
     const s = data.summary||{}
-    const pctVal = s.pct||0
+    const pctVal = s.score_pct
     const col = pc(pctVal)
     el.innerHTML = `<div style="text-align:center;padding:16px">
       <canvas id="${canvasId}" height="120" style="max-width:180px;margin:0 auto"></canvas>
-      <div style="font-size:32px;font-weight:900;font-family:'Syne',sans-serif;color:${col};margin-top:-50px">${pctVal}%</div>
-      <div style="font-size:11px;color:var(--muted);margin-top:48px">${(s.comp||0).toLocaleString()} / ${(s.tot||0).toLocaleString()} compliant</div>
+      <div style="font-size:32px;font-weight:900;font-family:'Syne',sans-serif;color:${col};margin-top:-50px">${pctVal!=null?pctVal+'%':'—'}</div>
+      <div style="font-size:11px;color:var(--muted);margin-top:48px">${(s.scored||0).toLocaleString()} of ${(s.expected||0).toLocaleString()} submitted${s.submission_pct!=null?' ('+s.submission_pct+'%)':''}</div>
     </div>`
     const cv = q(`#${canvasId}`)
     if (cv) dashWidgetCharts[canvasId] = new Chart(cv, {
       type:'doughnut',
-      data:{labels:['Compliant','Non-Compliant'],datasets:[{data:[s.comp||0,s.nc||0],backgroundColor:[col,'#f1f5f9'],borderWidth:0,borderRadius:4}]},
+      data:{labels:['Compliant','Non-Compliant'],datasets:[{data:[s.compliant||0,s.non_compliant||0],backgroundColor:[col,'#f1f5f9'],borderWidth:0,borderRadius:4}]},
       options:{cutout:'78%',plugins:{legend:{display:false}},animation:{animateRotate:true}}
     })
     return

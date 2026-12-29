@@ -96,10 +96,21 @@ work; Phase 2 derives expectation from the effective-dated assignment and the CP
 
 No weights exist today. The Phase 2 gate requires "weight validation works".
 
-- **(a) CHOSEN — per-CP `weight`, equal by default, validated to sum to 100 within each
-  (employee, MP, FY).** The default reproduces today's equal treatment exactly, so approving
-  the policy changes no figure until someone sets a weight. A sum other than 100 is a
-  validation error on save, named in the UI, never silently normalised.
+- **(a) CHOSEN — per-CP `weight`, equal by default, validated to sum to 100 within each MP.**
+  The default reproduces today's equal treatment exactly, so approving the policy changes no
+  figure until someone sets a weight. A sum other than 100 is a validation error on save,
+  named in the UI, never silently normalised.
+
+  *Wording corrected 2026-12-29, during 2b, not a new decision.* The draft said "within each
+  (employee, MP, FY)". A weight lives on the CP — 3.1 calls it "the CP's share of its MP's
+  score" — so it cannot differ per employee, and the two sentences contradicted each other.
+  The scope is the MP. Where employees own different subsets of an MP's CPs, each person is
+  scored on the weighted mean of the CPs they actually own: employee A owning only CP-1 (50)
+  and CP-2 (30) scores `(CP1×50 + CP2×30) / 80`. Dividing by the weights actually present is
+  the weighted mean, not the auto-normalising that (c) rejects — (c) is about rescaling
+  *configured* weights so a forgotten CP still looks like a valid setup. If per-person
+  weighting is wanted instead, it belongs on `cp_assignments`, needs its own migration and UI,
+  and is a new decision rather than this one.
 - (b) Equal weights only; no weight field. Less to build, but the gate item disappears and an
   important CP cannot be made to matter more than a trivial one.
 - (c) Weights normalised automatically to whatever they sum to. Rejected in this draft: it

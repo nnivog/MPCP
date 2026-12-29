@@ -31,10 +31,31 @@ def test_by_location_and_by_sector_use_the_masters(env):
     enter(h, 'A-002', 'A-CP-1', 10, 10)   # C, linked to BIR / Warehouse Battery
     enter(h, 'A-003', 'A-CP-1', 10, 1)    # NC, no links
     loc = h.get('/api/analytics/by_location?fy=2083-84').get_json()
-    assert loc == {'Birgunj': {'total': 1, 'compliant': 1, 'non_compliant': 0, 'pct': 100.0},
-                   'Unassigned': {'total': 1, 'compliant': 0, 'non_compliant': 1, 'pct': 0}}
+    assert set(loc) == {'Birgunj', 'Unassigned'}
+    # Phase 2b: the figure is the policy score, not the status share. A-003's one
+    # result reached 10 of the CP's 95 target, which is 10.53 % achieved — the old
+    # share counted it as a flat 0 because the row was simply not compliant.
+    assert loc['Birgunj']['score_pct'] == 100.0 and loc['Birgunj']['rag'] == 'green'
+    assert loc['Unassigned']['score_pct'] == 10.53 and loc['Unassigned']['rag'] == 'red'
+    # ... and the submission figure travels with it, so "green" cannot hide the fact
+    # that A-002 filed 1 of the 24 results two CPs over twelve months owed (OD-S2 a).
+    assert loc['Birgunj'] == {'score_pct': 100.0, 'rag': 'green', 'scored': 1, 'missing': 23,
+                              'pending': 0, 'expected': 24, 'submission_pct': 4.17,
+                              'results': 24, 'compliant': 1, 'non_compliant': 0}
     sec = h.get('/api/analytics/by_sector?fy=2083-84').get_json()
     assert set(sec) == {'Warehouse Battery', 'Unassigned'}
-    assert sec['Warehouse Battery']['total'] == 1 and sec['Warehouse Battery']['color'] == '#ff0000'
+    assert sec['Warehouse Battery']['score_pct'] == 100.0
+    assert sec['Warehouse Battery']['color'] == '#ff0000'
+    assert sec['Warehouse Battery']['emp_count'] == 1
     assert 'SomethingElse' not in sec  # employees.dept no longer drives the grouping
-    assert h.get('/api/analytics/by_location?fy=2070-71').get_json() == {}
+
+
+def test_an_old_fy_reports_what_was_owed_rather_than_nothing(env):
+    """OD-S2 (a): an FY with no results is not silence. The assignment says those
+    results were owed, so the report says they are missing and scores nothing."""
+    seed_links()
+    h = login('heada')
+    loc = h.get('/api/analytics/by_location?fy=2070-71').get_json()
+    assert loc, 'an FY with owed-but-unsubmitted results must not come back empty'
+    assert all(v['score_pct'] is None and v['rag'] == 'grey' for v in loc.values())
+    assert all(v['submission_pct'] == 0.0 and v['missing'] > 0 for v in loc.values())

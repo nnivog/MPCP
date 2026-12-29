@@ -16,6 +16,7 @@ import config as _config
 from database import core as dbcore, runner as migrations, backup as backups
 from services import audit_service, calendar_service as cal, permission_service as perm
 from services import submission_service as subs, assignment_service as asg
+from services import scoring_service as score, aggregation_service as aggs
 from services.errors import ApiError, problem, from_exc
 
 try:
@@ -2506,6 +2507,51 @@ def perf_record(pid):
                       old=old, new=new, reason=d.get('reason', ''))
     return jsonify({'ok': True})
 
+# ── report figures (Phase 2b, MPCP_SCORING_POLICY.md 3.3 and 3.7) ───────────
+#
+# Every report goes through these two helpers. No endpoint computes a percentage
+# of its own any more: the volume formula SUM(compliant)/SUM(total) and the status
+# share COUNT(status='C')/COUNT(*) disagreed, so one employee showed two different
+# figures on two screens (D10).
+
+def _scored_rows(db, fys, emp_ids=None, cp_ids=None, missing=True):
+    rows = aggs.score(aggs.load(db, fys=fys, emp_ids=emp_ids, cp_ids=cp_ids))
+    return (aggs.with_missing(db, rows, fys, emp_ids, cp_ids)
+            if missing and fys else rows)
+
+
+def _figures(rolled):
+    """The figures every report shares. policy 3.3 returns both, always: a score
+    over what was submitted, and the submission rate over what was expected."""
+    return {'score_pct': rolled.score_pct, 'rag': rolled.rag, 'scored': rolled.scored,
+            'missing': rolled.missing, 'pending': rolled.pending,
+            'expected': rolled.expected, 'submission_pct': rolled.submission_pct}
+
+
+def _grouped(rows, key):
+    """{group name: figures} for a field already on the rows."""
+    return {k[0]: _figures(v) for k, v in aggs.aggregate(rows, (key,)).items()
+            if k[0] is not None}
+
+
+def _emp_attr(db, sql):
+    """emp_id -> the first (primary) name its master link gives."""
+    out = {}
+    for emp_id, name, *rest in db.execute(sql):
+        out.setdefault(emp_id, (name, rest[0] if rest else None))
+    return out
+
+
+def _counts(rows, pred=lambda r: True):
+    """Result outcomes, not record volumes. The percentage is the policy figure,
+    so nothing downstream needs compliant/total to divide for itself — that was
+    the volume formula, and the UI held four more copies of it (D10)."""
+    mine = [r for r in rows if pred(r)]
+    return {'results': len(mine),
+            'compliant': sum(1 for r in mine if r.get('status') == score.C),
+            'non_compliant': sum(1 for r in mine if r.get('status') == score.NC)}
+
+
 PHDR = ['FY','BS_Month','Emp_Code','MP_Ref','CP_Ref','Metric',
         'Total','Compliant','Non_Compliant','Pct_Compliant','Pct_NC',
         'Target_Val','Actual_Val','Unit','Status','Notes']
@@ -3142,91 +3188,65 @@ def analytics_widget():
 
 @app.route('/api/analytics/employee_trend/<emp_code>')
 def employee_trend(emp_code):
+    """One employee's month-by-month figure. Phase 2b: the policy score, and the
+    months BS order comes from calendar_service rather than a local copy."""
     db = get_db()
     fy = request.args.get('fy', '')
-    BS_MONTHS = ['Shrawan','Bhadra','Ashwin','Kartik','Mangsir','Poush',
-                 'Magh','Falgun','Chaitra','Baisakh','Jestha','Ashadh']
-    params = [emp_code]
-    sql = ("SELECT bs_month, fy, COUNT(*) tot, "
-           "SUM(CASE WHEN status='C' THEN 1 ELSE 0 END) comp "
-           "FROM perf WHERE emp_code=?")
-    if fy: sql += " AND fy=?"; params.append(fy)
-    sql += " GROUP BY fy, bs_month"
-    rows = db.execute(sql, params).fetchall()
-    # Build month-indexed result
+    emp = db.execute('SELECT id FROM employees WHERE emp_code=?', (emp_code,)).fetchone()
+    fys = [fy] if fy else [r[0] for r in db.execute(
+        'SELECT DISTINCT fy FROM perf WHERE emp_code=? ORDER BY fy', (emp_code,))]
+    rows = _scored_rows(db, fys, emp_ids=[emp['id']] if emp else None) if fys else []
     result = {}
-    for r in rows:
-        key = r['fy']
-        if key not in result: result[key] = {m: None for m in BS_MONTHS}
-        tot = r['tot'] or 0
-        comp = r['comp'] or 0
-        result[key][r['bs_month']] = round(comp/tot*100, 1) if tot else 0
-    return jsonify({'months': BS_MONTHS, 'data': result})
+    for key, rolled in aggs.aggregate(rows, ('fy', 'bs_month')).items():
+        year, month = key
+        if not year or not month:
+            continue
+        result.setdefault(year, {m: None for m in cal.BS_MONTHS})[month] = _figures(rolled)
+    return jsonify({'months': cal.BS_MONTHS, 'data': result})
+
 
 @app.route('/api/analytics/by_location')
 def analytics_by_location():
     """Results grouped by each employee's location from the Locations master
-    (primary link first). OD-DM16: the old query read p.loc, a column perf does
-    not have, and swallowed the error, so this view was always empty."""
+    (primary link first). OD-DM16 fixed the query, which read a p.loc column perf
+    does not have and swallowed the error, so this view was always empty (D19).
+    Phase 2b replaces the status-share percentage with the policy figure."""
     db = get_db()
-    fy = request.args.get('fy','')
-    params = []
-    sql = """
-        SELECT COALESCE((SELECT l.name FROM emp_locations el JOIN locations l ON l.id = el.loc_id
-                         WHERE el.emp_id = p.emp_id
-                         ORDER BY el.is_primary DESC, l.code LIMIT 1), 'Unassigned') grp,
-               COUNT(*) tot,
-               SUM(CASE WHEN p.status='C' THEN 1 ELSE 0 END) comp
-        FROM perf p WHERE 1=1
-    """
-    if fy:
-        sql += " AND p.fy=?"; params.append(fy)
-    sql += " GROUP BY 1 ORDER BY 1"
-    result = {}
-    for r in db.execute(sql, params).fetchall():
-        tot = r[1] or 0; comp = r[2] or 0
-        result[r[0]] = {
-            'total': tot, 'compliant': comp,
-            'non_compliant': tot - comp,
-            'pct': round(comp/tot*100, 1) if tot else 0
-        }
-    return jsonify(result)
+    fy = request.args.get('fy', '')
+    loc = _emp_attr(db, "SELECT el.emp_id, l.name FROM emp_locations el "
+                        "JOIN locations l ON l.id = el.loc_id "
+                        "ORDER BY el.is_primary DESC, l.code")
+    rows = [dict(r, location=loc.get(r.get('emp_id'), ('Unassigned',))[0])
+            for r in _scored_rows(db, [fy] if fy else None)]
+    out = _grouped(rows, 'location')
+    for name, fig in out.items():
+        fig.update(_counts(rows, lambda r, n=name: r.get('location') == n))
+    return jsonify(out)
 
-# ── DASHBOARD LAYOUTS ──────────────────────────────────────────────────────
+
 @app.route('/api/analytics/by_sector')
 def analytics_by_sector():
     """Results grouped by each employee's sector from the Sectors master (primary
-    link first). OD-DM16: the old query grouped by the free-text employees.dept."""
+    link first). OD-DM16 stopped it grouping by the free-text employees.dept;
+    Phase 2b replaces the status-share percentage with the policy figure."""
     db = get_db()
-    fy = request.args.get('fy','')
-    params = []
-    sql = """
-        SELECT COALESCE(s.name, 'Unassigned') grp, COALESCE(s.color, '#475569') color,
-               COUNT(DISTINCT p.emp_id) emp_count, COUNT(*) tot,
-               SUM(CASE WHEN p.status='C' THEN 1 ELSE 0 END) comp
-        FROM perf p
-        LEFT JOIN sectors s ON s.id = (SELECT es.sector_id FROM emp_sectors es JOIN sectors s2 ON s2.id = es.sector_id
-                                       WHERE es.emp_id = p.emp_id
-                                       ORDER BY es.is_primary DESC, s2.sort_order, s2.code LIMIT 1)
-        WHERE 1=1
-    """
-    if fy:
-        sql += ' AND p.fy=?'; params.append(fy)
-    sql += ' GROUP BY 1, 2 ORDER BY 1'
-    result = {}
-    for r in db.execute(sql, params).fetchall():
-        tot = r[3] or 0; comp = r[4] or 0
-        grp = r[0]
-        result[grp] = {
-            'name': grp, 'emp_count': r[2] or 0,
-            'total': tot, 'compliant': comp,
-            'nc': tot - comp,
-            'pct': round(comp/tot*100,1) if tot else 0,
-            'color': r[1]
-        }
-    return jsonify(result)
+    fy = request.args.get('fy', '')
+    sec = _emp_attr(db, "SELECT es.emp_id, s.name, s.color FROM emp_sectors es "
+                        "JOIN sectors s ON s.id = es.sector_id "
+                        "ORDER BY es.is_primary DESC, s.sort_order, s.code")
+    rows = []
+    for r in _scored_rows(db, [fy] if fy else None):
+        name, colour = sec.get(r.get('emp_id'), ('Unassigned', None))
+        rows.append(dict(r, sector=name, sector_color=colour or '#475569'))
+    out = _grouped(rows, 'sector')
+    for name, fig in out.items():
+        mine = [r for r in rows if r.get('sector') == name]
+        fig.update(_counts(mine), name=name, color=mine[0]['sector_color'],
+                   emp_count=len({r.get('emp_id') for r in mine}))
+    return jsonify(out)
 
 
+# ── DASHBOARD LAYOUTS ──────────────────────────────────────────────────────
 @app.route('/api/dashboard_layouts', methods=['GET','POST'])
 def dashboard_layouts():
     """Layouts are keyed by the signed-in user (1.6), never by a client-sent name."""

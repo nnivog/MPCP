@@ -1,11 +1,16 @@
-"""Phase 2 checkpoint 2a: the scoring engine and the structured CP migration.
+"""Phase 2: the scoring engine, the structured CP migration, and the one figure
+every report reads.
 
 Every test names the policy clause or defect it holds down. The policy is
 MPCP_SCORING_POLICY.md, approved 2026-12-28 (OD-S1 c, OD-S2 a, OD-S3 a, OD-S4 a).
 """
+import io
+import os
+import re
+
 import pytest
 
-from conftest import dept_db
+from conftest import ROOT, dept_db, login
 from database.migrations import m0008_scoring as mig
 from services import scoring_service as sc
 
@@ -289,3 +294,233 @@ def test_a_cp_created_today_already_carries_its_scoring_rule(env):
     assert all(c['direction'] and c['tolerance_pct'] is not None for c in cps)
     assert sc.check_weights(cps) == {'cpA1': 60.0, 'cpA2': 40.0}
     db.close()
+
+
+# ═══ checkpoint 2b: one figure everywhere (D10, D19, D20) ═══════════════════
+
+from services import aggregation_service as agg  # noqa: E402
+
+
+def _perf(db, emp_id, emp_code, cp_id, cp_ref, pkey, actual, **kw):
+    month = agg._month_of(pkey)
+    db.execute(
+        'INSERT INTO perf(id,fy,bs_month,quarter,emp_id,emp_code,mp_id,mp_ref,cp_id,cp_ref,'
+        'actual_val,unit,total,compliant,status,period_key,source) '
+        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (f'p{emp_id}{cp_id}{pkey}'.replace('/', ''), pkey.split('/')[0], month,
+         kw.get('quarter', 'Q1'), emp_id, emp_code, 'mpA1', 'A-MP-1', cp_id, cp_ref,
+         actual, kw.get('unit', '%'), kw.get('total', 10), kw.get('compliant', 10),
+         kw.get('status', 'C'), pkey, 'manual'))
+
+
+FY = '2083-84'
+M1, M2 = f'{FY}/M01', f'{FY}/M02'
+
+
+def test_load_joins_each_row_to_the_cp_definition_that_scores_it(env):
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)   # 96 % of the 95 target
+    db.commit()
+    row = agg.score(agg.load(db, fys=[FY]))[0]
+    assert row['direction'] == 'higher_better' and row['tolerance_pct'] == 5.0
+    assert row['status'] == sc.C and row['score_pct'] == 96.0
+    db.close()
+
+
+def test_a_row_whose_cp_was_deleted_still_appears_and_is_not_scored(env):
+    """History stays reportable; it just carries no rule to be scored by."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpGone', 'A-CP-X', M1, 96.0)
+    db.commit()
+    rows = agg.score(agg.load(db, fys=[FY]))
+    assert len(rows) == 1
+    assert rows[0]['status'] == sc.PENDING_POLICY
+    db.close()
+
+
+# ── expected submissions: OD-S2 (a) ─────────────────────────────────────────
+
+def test_expected_periods_follow_the_cp_frequency():
+    assert len(agg.expected_periods(FY, 'Monthly')) == 12
+    assert len(agg.expected_periods(FY, 'Daily')) == 12
+    quarters = agg.expected_periods(FY, 'Quarterly')
+    assert len(quarters) == 4
+    assert [len(keys) for _b, keys in quarters] == [3, 3, 3, 3]
+    assert len(agg.expected_periods(FY, 'Annual')) == 1
+
+
+def test_a_quarterly_cp_is_satisfied_by_a_result_in_any_month_of_the_quarter(env):
+    db = dept_db('demo_a')
+    db.execute("UPDATE cps SET freq='Quarterly' WHERE id='cpA1'")
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M2, 96.0)   # 2nd month of Q1
+    db.commit()
+    rows = agg.with_missing(db, agg.score(agg.load(db, fys=[FY])), [FY])
+    a3 = [r for r in rows if r['emp_id'] == 'A3' and r['cp_id'] == 'cpA1']
+    assert len([r for r in a3 if r['status'] == sc.MISSING]) == 3   # Q2, Q3, Q4
+    db.close()
+
+
+def test_a_month_with_no_result_becomes_a_missing_row_carrying_its_group_fields(env):
+    """D1/OD-S2: before this, an absent month simply did not appear."""
+    db = dept_db('demo_a')
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M1, 96.0)
+    db.commit()
+    rows = agg.with_missing(db, agg.score(agg.load(db, fys=[FY])), [FY])
+    miss = [r for r in rows if r['status'] == sc.MISSING and r['emp_id'] == 'A3']
+    assert len(miss) == 11                       # 12 months, one submitted
+    assert all(r['emp_code'] == 'A-003' and r['cp_ref'] == 'A-CP-1' for r in miss)
+    assert all(r['bs_month'] and r['mp_ref'] == 'A-MP-1' for r in miss)
+    db.close()
+
+
+def test_an_assignment_that_starts_midyear_is_not_missing_before_it_existed(env):
+    db = dept_db('demo_a')
+    db.execute("UPDATE cp_assignments SET valid_from=? WHERE cp_id='cpA1' AND emp_id='A3'",
+               ({m: lo for m, lo, _hi in agg.cal.month_bounds(FY)}['Poush'],))
+    db.commit()
+    rows = agg.with_missing(db, [], [FY])
+    a3 = [r for r in rows if r['emp_id'] == 'A3' and r['cp_id'] == 'cpA1']
+    assert len(a3) == 7                          # Poush (6th) .. Ashadh (12th)
+    assert min(r['period_key'] for r in a3) == f'{FY}/M06'
+    db.close()
+
+
+def test_not_submitting_anything_yields_no_score_rather_than_a_full_one(env):
+    """The defect in one line: empty used to mean perfect."""
+    db = dept_db('demo_a')
+    rows = agg.with_missing(db, [], [FY])
+    r = agg.aggregate(rows, ('fy',))[(FY,)]
+    assert r.score_pct is None and r.submission_pct == 0.0
+    assert r.missing > 0
+    db.close()
+
+
+# ── one figure everywhere: D10 ──────────────────────────────────────────────
+
+def test_the_same_employee_shows_one_figure_whichever_grouping_asks(env):
+    """D10: the volume and status-share formulas disagreed on exactly this."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2, total=10000, compliant=9600)
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 3.0, total=10, compliant=10, unit='Days')
+    db.commit()
+    rows = agg.score(agg.load(db, fys=[FY], emp_ids=['A2']))
+    by_emp = agg.aggregate(rows, ('emp_code',))[('A-002',)]
+    by_fy = agg.aggregate(rows, ('fy',))[(FY,)]
+    by_mp = agg.aggregate(rows, ('mp_ref',))[('A-MP-1',)]
+    assert by_emp.score_pct == by_fy.score_pct == by_mp.score_pct
+    # CP-1 at 96 % with weight 60, CP-2 at 100 % with weight 40
+    assert by_emp.score_pct == pytest.approx(97.6)
+    db.close()
+
+
+def test_record_volume_does_not_move_the_figure(env):
+    """Why the volume formula was rejected: 10,000 rows must not outvote 10."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2, total=10000, compliant=9600)
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 3.0, total=10, compliant=10, unit='Days')
+    db.commit()
+    before = agg.aggregate(agg.score(agg.load(db, fys=[FY], emp_ids=['A2'])), ('emp_code',))
+    db.execute("UPDATE perf SET total=5, compliant=4 WHERE cp_id='cpA1'")
+    db.commit()
+    after = agg.aggregate(agg.score(agg.load(db, fys=[FY], emp_ids=['A2'])), ('emp_code',))
+    assert before[('A-002',)].score_pct == after[('A-002',)].score_pct
+    db.close()
+
+
+def test_months_roll_up_as_the_equal_mean_of_their_cells(env):
+    db = dept_db('demo_a')
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M1, 95.0)   # 100 %
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M2, 76.0)   # 80 %
+    db.commit()
+    rows = agg.score(agg.load(db, fys=[FY], emp_ids=['A3']))
+    assert agg.aggregate(rows, ('emp_code',))[('A-003',)].score_pct == 90.0
+    db.close()
+
+
+def test_grouping_by_cp_needs_no_weights_and_counts_every_row_equally(env):
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 95.0)   # 100 %
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M1, 57.0)   # 60 %
+    db.commit()
+    rows = agg.score(agg.load(db, fys=[FY]))
+    assert agg.aggregate(rows, ('cp_ref',))[('A-CP-1',)].score_pct == 80.0
+    db.close()
+
+
+def test_a_half_weighted_mp_waits_for_its_weights_instead_of_being_guessed(env):
+    """policy 3.4 rejects auto-normalising, so the cell is pending, not invented."""
+    db = dept_db('demo_a')
+    db.execute("UPDATE cps SET weight=NULL WHERE id='cpA2'")
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 96.0)
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 3.0, unit='Days')
+    db.commit()
+    r = agg.aggregate(agg.score(agg.load(db, fys=[FY], emp_ids=['A2'])), ('emp_code',))
+    assert r[('A-002',)].score_pct is None
+    assert r[('A-002',)].pending == 2
+    db.close()
+
+
+def test_period_keys_sort_in_bs_month_order_not_alphabetically(env):
+    """D20: ORDER BY bs_month put Ashwin before Shrawan."""
+    db = dept_db('demo_a')
+    for pkey, val in ((f'{FY}/M01', 95.0), (f'{FY}/M02', 85.5), (f'{FY}/M12', 47.5)):
+        _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', pkey, val)
+    db.commit()
+    keys = [r['period_key'] for r in agg.load(db, fys=[FY])]
+    assert keys == sorted(keys)
+    assert [agg._month_of(k) for k in keys] == ['Shrawan', 'Bhadra', 'Ashadh']
+    db.close()
+
+
+# ── the formulas are gone, not merely unused ────────────────────────────────
+
+def test_the_page_holds_no_rag_thresholds_of_its_own():
+    """policy 3.6: the bands lived in ~15 inline copies in index.html."""
+    src = io.open(os.path.join(ROOT, 'index.html'), encoding='utf-8').read()
+    inline = [ln.strip() for ln in src.split('\n')
+              if re.search(r'>=\s*95\s*\?|>=\s*80\s*\?', ln)]
+    assert inline == [], f'{len(inline)} inline RAG copies remain: {inline[:2]}'
+    assert src.count('const RAG_GREEN = 95, RAG_AMBER = 80') == 1
+
+
+def test_converted_reports_hold_no_percentage_formula_of_their_own():
+    """D10: every converted endpoint reads the scoring service."""
+    src = io.open(os.path.join(ROOT, 'app.py'), encoding='utf-8').read()
+    for name in ('analytics_by_location', 'analytics_by_sector', 'employee_trend'):
+        body = src[src.index(f'def {name}('):]
+        body = body[:body.index('\n@app.route')]
+        assert 'compliant/' not in body.replace(' ', ''), name
+        assert "status='C'" not in body, name
+        assert '_scored_rows' in body or 'aggs.' in body, name
+
+
+def test_one_employee_shows_the_same_figure_on_every_converted_report(env):
+    """The Phase 2 gate item: one figure per entity, whichever screen asks."""
+    db = dept_db('demo_a')
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M1, 91.2)
+    db.commit()
+    db.close()
+    h = login('heada')
+    trend = h.get(f'/api/analytics/employee_trend/A-003?fy={FY}').get_json()
+    loc = h.get(f'/api/analytics/by_location?fy={FY}').get_json()
+    sec = h.get(f'/api/analytics/by_sector?fy={FY}').get_json()
+    month = trend['data'][FY]['Shrawan']
+    assert month['score_pct'] == 96.0
+    # nobody in demo A has a location or sector link, and A-003's row is the only
+    # scored one, so the 'Unassigned' group's figure is that same row's figure
+    assert loc['Unassigned']['score_pct'] == 96.0
+    assert sec['Unassigned']['score_pct'] == 96.0
+
+
+def test_a_report_shows_the_score_and_the_submission_rate_together(env):
+    """policy 3.3: a green score on an empty month is the failure mode this avoids."""
+    db = dept_db('demo_a')
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M1, 95.0)
+    db.commit()
+    db.close()
+    fig = login('heada').get(f'/api/analytics/by_location?fy={FY}').get_json()['Unassigned']
+    assert fig['score_pct'] == 100.0 and fig['rag'] == 'green'
+    # demo A owes 36 results (3 CP assignments x 12 months) and exactly one arrived:
+    # a green score sitting on a 2.78 % submission rate, which is the honest picture
+    assert (fig['missing'], fig['expected']) == (35, 36)
+    assert fig['submission_pct'] == pytest.approx(2.78)

@@ -62,6 +62,10 @@ of 2d is produced but not applied.
   fresh `uid()` per row behind `INSERT OR IGNORE`.
 - N3: the two Quick Entry save implementations in `index.html` become one, sending one payload.
   N4: the duplicate `qeUpdateFY` is removed.
+- `qeAutoCalc` still decides C/NC in the browser with a hardcoded `>= 95`. The client cannot
+  know the status — it depends on the CP's direction and tolerance — so the field stops
+  predicting and shows what the server returns. Left in place by 2b deliberately: changing it
+  changes entry behaviour, which belongs here.
 
 **Gate:** CALC and IMP tests pass; a CP without a tolerance cannot be saved; weights that do
 not total 100 are refused with the sum named.

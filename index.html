@@ -923,12 +923,24 @@ const dc = d => {
   return DC[d]||'#475569'
 }
 const av = n => (n||'?').split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase()
-const pc = p => p==null?'#94a3b8':p>=95?'#16a34a':p>=80?'#d97706':'#dc2626'
+
+// ── RAG bands (MPCP_SCORING_POLICY.md 3.6) ─────────────────────────────────
+// The only place the thresholds live on this page; they match GREEN/AMBER in
+// services/scoring_service.py. A null score is grey because nothing was expected;
+// 0 % is red, because the figure exists — it used to render grey, as "no data" (D20).
+const RAG_GREEN = 95, RAG_AMBER = 80
+const ragBand = p => p==null ? 'grey' : p>=RAG_GREEN ? 'green' : p>=RAG_AMBER ? 'amber' : 'red'
+const RAG_VAR = {green:'var(--green)', amber:'var(--amber)', red:'var(--red)', grey:'#94a3b8'}
+const RAG_HEX = {green:'#16a34a', amber:'#d97706', red:'#dc2626', grey:'#94a3b8'}
+const ragColor = p => RAG_VAR[ragBand(p)]
+const pc = p => RAG_HEX[ragBand(p)]
+const missingNote = f => (f && f.missing)
+  ? `<span class="cc-nc" title="Expected results that were never submitted (policy 3.3)">&#8856; ${f.missing} missing</span>`
+  : ''
 
 function pctBadge(p) {
   if (p==null) return '<span class="text-muted text-xs">—</span>'
-  const cls = p>=95?'pct-green':p>=80?'pct-amber':'pct-red'
-  return `<span class="badge badge-${cls}">${p}%</span>`
+  return `<span class="badge badge-pct-${ragBand(p)}">${p}%</span>`
 }
 function statusBadge(s) { return s==='C'?'<span class="badge badge-c">✓ C</span>':'<span class="badge badge-nc">✗ NC</span>' }
 function deptBadge(d) { return `<span class="dept-badge" style="background:${dc(d)}">${d}</span>` }
@@ -3470,17 +3482,23 @@ function qeAutoCalc() {
   const nc    = Math.max(0, total - comp)
   const pctC  = total > 0 ? (comp / total * 100).toFixed(1) : ''
   const pctNC = total > 0 ? (nc   / total * 100).toFixed(1) : ''
-  const status = total > 0 ? (parseFloat(pctC) >= 95 ? 'C' : 'NC') : ''
 
   const setVal = (id, v) => { const el = document.getElementById(id); if(el) el.value = v }
   setVal('qe-nc',     nc > 0 || total > 0 ? nc : '')
   setVal('qe-pct-c',  pctC  ? pctC  + '%' : '')
   setVal('qe-pct-nc', pctNC ? pctNC + '%' : '')
-  setVal('qe-status', status)
 
+  // The counts above are arithmetic on what was typed. The status is not: it is the
+  // scoring policy's to decide, from the CP's own direction, target and tolerance,
+  // and a CP with no tolerance set has no status at all (MPCP_SCORING_POLICY.md 3.2).
+  // The browser used to guess it with a hardcoded >= 95. It no longer guesses.
+  setVal('qe-status', '')
   const sEl = document.getElementById('qe-status')
-  if (sEl) sEl.style.background = status==='C'?'#F0FDF4':status==='NC'?'#FFF0F0':'#F8F8F8'
-  if (sEl) sEl.style.color = status==='C'?'#16A34A':status==='NC'?'#ED1C24':'#666'
+  if (sEl) {
+    sEl.placeholder = total > 0 ? 'set when saved' : ''
+    sEl.style.background = '#F8F8F8'
+    sEl.style.color = '#666'
+  }
 }
 
 
@@ -3737,7 +3755,7 @@ function renderOverviewReport(){
   </div>`
 
   // ══ LEVEL 1 — Top KPIs ══
-  const overallColor = pct_c>=95?'var(--green)':pct_c>=80?'var(--amber)':'var(--red)'
+  const overallColor = ragColor(pct_c)
   html += `<div style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr;gap:12px;margin-bottom:20px">
     <div class="card" style="border-left:4px solid ${overallColor};padding:20px">
       <div class="text-xxs text-muted font-bold" style="text-transform:uppercase;letter-spacing:.6px;margin-bottom:6px">Overall Compliance — FY ${S.currentFY}</div>
@@ -3785,7 +3803,7 @@ function renderOverviewReport(){
     <div class="card-body">
       <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px">
         ${mpStats.map(m=>{
-          const col = m.pct_c>=95?'var(--green)':m.pct_c>=80?'var(--amber)':'var(--red)'
+          const col = ragColor(m.pct_c)
           // Get CPs for this MP with data
           const mpCPs = S.cps.filter(c=>c.mp_id===S.mps.find(mp=>mp.ref===m.ref)?.id)
           const cpFails = mpCPs.filter(c=>{
@@ -4168,9 +4186,9 @@ function renderSectors() {
           ${pct!==null ? `<div style="margin-bottom:10px">
             <div style="display:flex;justify-content:space-between;margin-bottom:3px">
               <span class="text-xxs text-muted">FY ${S.currentFY}</span>
-              <span style="font-weight:900;font-size:13px;color:${pct>=95?'var(--green)':pct>=80?'var(--amber)':'var(--red)'}">${pct}%</span>
+              <span style="font-weight:900;font-size:13px;color:${ragColor(pct)}">${pct}%</span>
             </div>
-            <div class="cc-bar"><span class="cc-bar-c" style="width:${Math.min(pct,100)}%;background:${pct>=95?'var(--green)':pct>=80?'var(--amber)':'var(--red)'}"></span></div>
+            <div class="cc-bar"><span class="cc-bar-c" style="width:${Math.min(pct,100)}%;background:${ragColor(pct)}"></span></div>
           </div>` : '<p class="text-xxs text-muted italic mb-10">No data this FY</p>'}
           <div style="display:flex;flex-wrap:wrap;gap:4px;min-height:24px">
             ${emps.map(e=>`<span class="owner-chip" style="background:${col}" onclick="openProfile('${e.id}',event)">${e.name.split(' ')[0]}</span>`).join('')}
@@ -4263,7 +4281,7 @@ function renderDepartments() {
     html+='<div class="grid-3">'
     depts.forEach(function(d){
       const pct=d.compliance!==null&&d.compliance!==undefined?d.compliance:null
-      const barCol=pct===null?'#94a3b8':pct>=95?'#16a34a':pct>=80?'#d97706':'#dc2626'
+      const barCol=pc(pct)
       html+='<div class="stat-box" data-id="'+d.id+'" style="border-top:4px solid '+barCol+';text-align:left;padding:14px">'
       html+='<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">'
       html+='<div>'
@@ -4314,7 +4332,7 @@ function renderDepartments() {
         +'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:var(--violet)">'+totalEmps+'</div><div class="lbl">Total Employees</div></div>'
         +'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:#047857">'+totalMPs+'</div><div class="lbl">Total MPs</div></div>'
         +'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:#d97706">'+totalCPs+'</div><div class="lbl">Total CPs</div></div>'
-        +(avgComp!==null?'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:'+(avgComp>=95?'#16a34a':avgComp>=80?'#d97706':'#dc2626')+'">'+avgComp+'%</div><div class="lbl">Avg Compliance</div></div>':'')
+        +(avgComp!==null?'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:'+pc(avgComp)+'">'+avgComp+'%</div><div class="lbl">Avg Compliance</div></div>':'')
         +'</div>'
       // Rebuild dept cards with real employee counts from summary
       var summaryMap={};summary.forEach(function(s){summaryMap[s.id]=s});
@@ -4323,7 +4341,7 @@ function renderDepartments() {
         var s=summaryMap[d.id]||{};
         var empCount=s.employees||0;
         var pct2=s.compliance!==null&&s.compliance!==undefined?s.compliance:null;
-        var bc=pct2===null?'#94a3b8':pct2>=95?'#16a34a':pct2>=80?'#d97706':'#dc2626';
+        var bc=pc(pct2);
         html2+='<div class="stat-box" style="border-top:4px solid '+bc+';text-align:left;padding:14px">';
         html2+='<div style="font-size:10px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-family:monospace">'+esc(d.code)+'</div>';
         html2+='<div style="font-size:14px;font-weight:700;color:var(--text);margin-top:2px">'+esc(d.name)+'</div>';
@@ -4589,7 +4607,7 @@ function renderLocations() {
                 <span class="text-xs text-muted"><strong>${myCPs}</strong> CPs</span>
             </div>
             ${pct !== null
-                ? `<div style="margin-top:8px;font-size:18px;font-weight:900;font-family:'Syne',sans-serif;color:${+pct>=95?'var(--green)':+pct>=80?'var(--amber)':'var(--red)'}">${pct}%</div>
+                ? `<div style="margin-top:8px;font-size:18px;font-weight:900;font-family:'Syne',sans-serif;color:${ragColor(+pct)}">${pct}%</div>
                    <div class="text-xxs text-muted">FY ${S.currentFY} compliance</div>`
                 : '<div class="text-xs text-muted italic mt-8">No performance data</div>'}
             <div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:4px">
@@ -4648,9 +4666,9 @@ function renderLocations() {
                     <div style="margin:12px 0 8px">
                         <div style="display:flex;justify-content:space-between;margin-bottom:4px">
                             <span class="text-xs text-muted font-bold">FY ${S.currentFY} Compliance</span>
-                            <span style="font-weight:900;color:${pct>=95?'var(--green)':pct>=80?'var(--amber)':'var(--red)'}">${pct}%</span>
+                            <span style="font-weight:900;color:${ragColor(pct)}">${pct}%</span>
                         </div>
-                        <div class="cc-bar"><span class="cc-bar-c" style="width:${Math.min(pct,100)}%;background:${pct>=95?'var(--green)':pct>=80?'var(--amber)':'var(--red)'}"></span></div>
+                        <div class="cc-bar"><span class="cc-bar-c" style="width:${Math.min(pct,100)}%;background:${ragColor(pct)}"></span></div>
                         <div class="text-xxs text-muted mt-4">${comp} compliant / ${tot} total</div>
                     </div>` : ''}
 
@@ -4814,12 +4832,12 @@ async function renderLocationReport(selFY, cmpFY) {
     html += '<div class="grid-3">'
     locEntries.forEach(function(kv) {
       const locName = kv[0]; const loc = kv[1]
-      const pct  = loc.pct != null ? +loc.pct : (loc.total ? +(loc.compliant/loc.total*100).toFixed(1) : null)
-      const col  = pct!=null ? (pct>=95?'var(--green)':pct>=80?'var(--amber)':'var(--red)') : '#94a3b8'
-      const nc   = loc.non_compliant != null ? loc.non_compliant : (loc.total - loc.compliant)
+      const pct  = loc.score_pct != null ? +loc.score_pct : null
+      const col  = ragColor(pct)
+      const nc   = loc.non_compliant || 0
       // Comparison delta
       const cmp  = cmpLocData[locName]
-      const cmpPct = cmp && cmp.total ? +(cmp.compliant/cmp.total*100).toFixed(1) : null
+      const cmpPct = cmp && cmp.score_pct != null ? +cmp.score_pct : null
       const delta = (pct!=null && cmpPct!=null) ? (pct - cmpPct).toFixed(1) : null
       const deltaHTML = delta!=null
         ? `<span style="font-size:10px;font-weight:700;color:${+delta>=0?'var(--green)':'var(--red)'};margin-left:6px">${+delta>=0?'▲':'▼'}${Math.abs(delta)}%</span>`
@@ -4831,9 +4849,10 @@ async function renderLocationReport(selFY, cmpFY) {
         </div>
         ${pct!=null?`<div class="cc-bar"><span class="cc-bar-c" style="width:${Math.min(pct,100)}%;background:${col}"></span></div>
         <div class="cc-nums">
-          <span class="cc-total">Total: <strong>${loc.total}</strong></span>
-          <span class="cc-c">✓ ${loc.compliant}</span>
+          <span class="cc-total">Results: <strong>${loc.results||0}</strong></span>
+          <span class="cc-c">✓ ${loc.compliant||0}</span>
           <span class="cc-nc">✗ ${nc}</span>
+          ${missingNote(loc)}
           ${cmpPct!=null?`<span style="font-size:10px;color:#999;margin-left:auto">${esc(cmpFY)}: ${cmpPct}%</span>`:''}
         </div>`:'<p class="text-xs text-muted italic">No data</p>'}
       </div>`
@@ -4856,9 +4875,9 @@ async function renderLocationReport(selFY, cmpFY) {
     secEntries.forEach(function(kv) {
       const code=kv[0]; const s=kv[1]
       const col = s.color || '#475569'
-      const pct = s.total ? +(s.compliant/s.total*100).toFixed(1) : null
+      const pct = s.score_pct != null ? +s.score_pct : null
       const cmpS = cmpSecData[code]
-      const cmpPct = cmpS && cmpS.total ? +(cmpS.compliant/cmpS.total*100).toFixed(1) : null
+      const cmpPct = cmpS && cmpS.score_pct != null ? +cmpS.score_pct : null
       const delta = (pct!=null && cmpPct!=null) ? (pct-cmpPct).toFixed(1) : null
       const deltaHTML = delta!=null
         ? `<span style="font-size:10px;font-weight:700;color:${+delta>=0?'var(--green)':'var(--red)'}">${+delta>=0?'▲':'▼'}${Math.abs(delta)}%</span>`
@@ -4867,13 +4886,14 @@ async function renderLocationReport(selFY, cmpFY) {
         <div class="cc-title">
           <span class="dept-badge" style="background:${col}">${esc(s.name||code)}</span>
           <span class="flex-1 text-xs text-muted">${s.emp_count||0} staff</span>
-          <span class="cc-pct" style="color:${pct?(pct>=95?'var(--green)':pct>=80?'var(--amber)':'var(--red)'):'#94a3b8'}">${pct!=null?pct+'%':'—'} ${deltaHTML}</span>
+          <span class="cc-pct" style="color:${ragColor(pct)}">${pct!=null?pct+'%':'—'} ${deltaHTML}</span>
         </div>
-        ${pct!=null?`<div class="cc-bar"><span class="cc-bar-c" style="width:${Math.min(pct,100)}%;background:${pct>=95?'var(--green)':pct>=80?'var(--amber)':'var(--red)'}"></span></div>
+        ${pct!=null?`<div class="cc-bar"><span class="cc-bar-c" style="width:${Math.min(pct,100)}%;background:${ragColor(pct)}"></span></div>
         <div class="cc-nums">
-          <span class="cc-total">Total: <strong>${s.total}</strong></span>
-          <span class="cc-c">✓ ${s.compliant}</span>
-          <span class="cc-nc">✗ ${s.nc||0}</span>
+          <span class="cc-total">Results: <strong>${s.results||0}</strong></span>
+          <span class="cc-c">✓ ${s.compliant||0}</span>
+          <span class="cc-nc">✗ ${s.non_compliant||0}</span>
+          ${missingNote(s)}
           ${cmpPct!=null?`<span style="font-size:10px;color:#999;margin-left:auto">${esc(cmpFY)}: ${cmpPct}%</span>`:''}
         </div>`:'<p class="text-xs text-muted italic">No data this FY</p>'}
       </div>`
@@ -4941,7 +4961,7 @@ function renderTreeNodes(nodes, depth) {
                 <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
                     <span class="ref-badge" style="background:#0f2540;color:#fff;font-weight:900">${esc(mp.ref)}</span>
                     <span class="font-bold text-sm flex-1">${esc(mp.title)}</span>
-                    ${mpPct!==null?`<span class="badge" style="background:${mpPct>=95?'#dcfce7':mpPct>=80?'#fef3c7':'#fee2e2'};color:${mpPct>=95?'#15803d':mpPct>=80?'#92400e':'#b91c1c'}">${mpPct}%</span>`:''}
+                    ${mpPct!==null?pctBadge(mpPct):''}
                     <span class="badge badge-blue">⌖ ${esc(mp.target||'')}</span>
                 </div>`
 
@@ -5099,7 +5119,7 @@ function printOrgTree() {
   const loc = q('#ot-loc')?.value || 'All Locations';
 
   function col(pct) {
-    return pct===null||pct===undefined?'#94a3b8':pct>=95?'#16a34a':pct>=80?'#d97706':'#dc2626';
+    return pc(pct);
   }
   function av(name) {
     return (name||'').split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase();
@@ -5220,7 +5240,7 @@ h1{font-size:13px;font-weight:700;color:#0a1628}
   w.document.close();
 }
 
-function pctCol(p){return p===null||p===undefined?'#94a3b8':p>=95?'#16a34a':p>=80?'#d97706':'#dc2626'}
+function pctCol(p){return pc(p)}
 
 function drawOrgLevel(nodes,depth){
   if(!nodes||!nodes.length)return''
@@ -6700,7 +6720,7 @@ async function loadWidget(idx, cfg) {
   if (wtype === 'kpi_overall') {
     const s = data.summary||{}
     const pctVal = s.pct||0
-    const col = pctVal>=95?'#16a34a':pctVal>=80?'#d97706':'#dc2626'
+    const col = pc(pctVal)
     el.innerHTML = `<div style="text-align:center;padding:16px">
       <canvas id="${canvasId}" height="120" style="max-width:180px;margin:0 auto"></canvas>
       <div style="font-size:32px;font-weight:900;font-family:'Syne',sans-serif;color:${col};margin-top:-50px">${pctVal}%</div>

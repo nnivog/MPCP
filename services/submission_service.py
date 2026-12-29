@@ -15,9 +15,13 @@ mode 'replace'  a correction: needs perf.edit, is audited with old and new
 mode 'skip'     import_perf semantics: an existing key is skipped, never
                 overwritten.
 
-The C/NC formula itself is unchanged until the scoring policy is approved
-(Phase 2): a new row uses calc_status(actual, target, unit); an accumulated
-row uses the existing >= 95 % rule.
+Phase 2c: the status is scoring_service's, from the CP's own definition
+(policy 3.1) — direction, target_val, bounds and tolerance_pct. The guessed
+direction, the fixed +/-5 % and the digit-scraping target parser are deleted,
+and so is the separate >= 95 % rule an accumulated row used, which was a second
+status rule for the same CP. A CP whose tolerance is unset stores
+status = 'PENDING_POLICY' and no figure: the result is submitted and counts as
+submitted, and only the rule is missing (policy 3.2).
 """
 import datetime
 import hashlib
@@ -27,32 +31,12 @@ import string
 
 from database import core
 from services import audit_service, calendar_service as cal, permission_service as perm
+from services import scoring_service as sc
 from services.errors import ApiError
 
 
 def uid():
     return ''.join(random.choices(string.ascii_lowercase + string.digits, k=8))
-
-
-def calc_status(actual, target, unit):
-    """Existing formula, unchanged until Phase 2 (D1/D9/D10)."""
-    try:
-        a, t = float(actual), float(target)
-    except (TypeError, ValueError):
-        return 'C'
-    lb = any(u in str(unit).lower() for u in ['day', 'hour', 'hr'])
-    return 'C' if (a <= t * 1.05 if lb else a >= t * 0.95) else 'NC'
-
-
-def parse_target(raw):
-    raw = (raw or '').strip()
-    num = ''.join(c for c in raw if c.isdigit() or c == '.')
-    try:
-        val = float(num)
-    except ValueError:
-        val = 0.0
-    parts = raw.split()
-    return val, (parts[-1] if parts else '%')
 
 
 # ── FY lock (1.8) ───────────────────────────────────────────────────────────
@@ -205,9 +189,20 @@ def check_write(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None
         raise ApiError('bad_request', 'Total must be greater than 0')
     if compliant > total:
         raise ApiError('bad_request', f'Compliant ({compliant}) cannot exceed total ({total})')
-    tgt_val, tgt_unit = parse_target(cp['target'])
-    unit = (unit or tgt_unit or '%')[:20]
-    actual_val = float(actual_val or 0)
+    # The CP defines the measure (policy 3.1): its structured unit wins over
+    # whatever a caller or an import column says, and the free-text cps.target is
+    # kept for reference and never parsed again (D11).
+    unit = (cp['unit'] or unit or '')[:20]
+    # D1: an omitted actual is absent, not a measured zero. score_row returns
+    # PENDING_POLICY with reason 'no_actual' for it; storing 0.0 claimed the
+    # employee achieved nothing, which is a different statement from silence.
+    if actual_val in (None, ''):
+        actual_val = None
+    else:
+        try:
+            actual_val = float(actual_val)
+        except (TypeError, ValueError):
+            raise ApiError('bad_request', f"Actual value must be a number, got '{actual_val}'")
     metric = (metric or (cp['title'] or cp['ref'] or ''))[:60]
     mp_ref, mp_id = '', cp['mp_id'] or None
     if cp['mp_id']:
@@ -215,7 +210,7 @@ def check_write(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None
         mp_ref = mp['ref'] if mp else ''
     return {'user': user, 'emp': emp, 'cp': cp, 'fy': fy, 'month': month, 'entry_date': entry_date,
             'pkey': cal.period_key(fy, month), 'total': total, 'compliant': compliant, 'actual_val': actual_val,
-            'unit': unit, 'metric': metric, 'tgt_val': tgt_val, 'mp_ref': mp_ref, 'mp_id': mp_id,
+            'unit': unit, 'metric': metric, 'tgt_val': cp['target_val'], 'mp_ref': mp_ref, 'mp_id': mp_id,
             'override': override, 'mode': mode, 'source': source}
 
 
@@ -248,38 +243,49 @@ def _upsert_perf(db, w, notes=''):
         total = (existing['total'] or 0) + total
         compliant = (existing['compliant'] or 0) + compliant
         nc = total - compliant
-        actual_val = max(actual_val, existing['actual_val'] or 0)
-        pct_c = round(compliant / total * 100, 2) if total else 0
-        pct_nc = round(nc / total * 100, 2) if total else 0
-        status = 'C' if pct_c >= 95 else 'NC'
+        # OD-S9 (open): nobody chose `max`. For a CP filed daily it means one good
+        # day sets the month. The counts accumulate correctly; only the actual is
+        # unresolved, so this keeps what the code has always done.
+        actuals = [v for v in (actual_val, existing['actual_val']) if v is not None]
+        actual_val = max(actuals) if actuals else None
         note_txt = existing['notes'] or ''
         if notes:
             note_txt = (note_txt + '\n' if note_txt else '') + f'[{stamp}] {notes}'
     else:
-        pct_c = round(compliant / total * 100, 2) if total else 0
-        pct_nc = round(nc / total * 100, 2) if total else 0
-        status = override or calc_status(actual_val, w['tgt_val'], w['unit'])
         note_txt = notes or ''
+    # pct_compliant / pct_nc are this one record's own share of what was counted.
+    # They are not a figure for the CP, the month or anybody: the figure is the
+    # score below, and totalling these was the volume formula the gate rejected.
+    pct_c = round(compliant / total * 100, 2) if total else 0
+    pct_nc = round(nc / total * 100, 2) if total else 0
+    # One status rule, from the CP's own definition (policy 3.1/3.2). An
+    # accumulated row used to get its own >= 95 % record-share rule here, so the
+    # same CP was judged two different ways depending on how often it was filed.
+    scored = sc.score_row(actual_val, {k: cp[k] for k in sc.CP_FIELDS})
+    status = override or scored['status']
     pid = existing['id'] if existing else uid()
     db.execute("""INSERT INTO main.perf(id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,metric,total,
                     compliant,non_compliant,pct_compliant,pct_nc,target_val,actual_val,unit,status,notes,
-                    entry_date,cp_id,mp_id,period_key,source)
-                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    entry_date,cp_id,mp_id,period_key,source,achievement_pct,score_pct)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                   ON CONFLICT(emp_id, cp_id, period_key) DO UPDATE SET
                     total=excluded.total, compliant=excluded.compliant, non_compliant=excluded.non_compliant,
                     pct_compliant=excluded.pct_compliant, pct_nc=excluded.pct_nc,
                     target_val=excluded.target_val, actual_val=excluded.actual_val, unit=excluded.unit,
                     status=excluded.status, notes=excluded.notes, metric=excluded.metric,
                     entry_date=excluded.entry_date, emp_code=excluded.emp_code,
-                    mp_ref=excluded.mp_ref, cp_ref=excluded.cp_ref, mp_id=excluded.mp_id, source=excluded.source""",
+                    mp_ref=excluded.mp_ref, cp_ref=excluded.cp_ref, mp_id=excluded.mp_id, source=excluded.source,
+                    achievement_pct=excluded.achievement_pct, score_pct=excluded.score_pct""",
                (pid, fy, month, cal.QUARTER[month], emp['id'], emp['emp_code'] or '', w['mp_ref'], cp['ref'],
                 w['metric'], total, compliant, nc, pct_c, pct_nc, w['tgt_val'], actual_val, w['unit'], status,
                 note_txt, entry_date or (existing['entry_date'] if existing else ''), cp['id'], w['mp_id'], pkey,
-                w.get('source', 'manual')))
+                w.get('source', 'manual'), scored['achievement_pct'], scored['score_pct']))
     result = {'id': pid, 'fy': fy, 'bs_month': month, 'quarter': cal.QUARTER[month], 'period_key': pkey,
               'emp_code': emp['emp_code'], 'emp_id': emp['id'], 'mp_ref': w['mp_ref'], 'cp_ref': cp['ref'],
               'metric': w['metric'], 'total': total, 'compliant': compliant, 'non_compliant': nc,
               'pct_compliant': pct_c, 'pct_nc': pct_nc, 'status': status, 'unit': w['unit'],
+              'achievement_pct': scored['achievement_pct'], 'score_pct': scored['score_pct'],
+              'not_scored': scored['reason'] if scored['score_pct'] is None else None,
               'notes': note_txt, 'loc': '', 'accumulated': accumulated, 'mode': mode,
               'previous_total': old['total'] if old else 0, 'replaced': bool(old) and mode == 'replace'}
     return result, old

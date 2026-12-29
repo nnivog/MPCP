@@ -174,7 +174,9 @@ def test_db01_new_department_employee_and_entry(admin):
     assert admin.post('/api/auth/switch_dept', json={'dept_code': 'newdept'}).status_code == 200
     r = admin.post('/api/employees', json={'name': 'N One', 'emp_code': 'N-1'})
     assert r.status_code == 200, r.get_json()
-    assert admin.post('/api/cps', json={'ref': 'N-CP', 'title': 'n', 'target': '95%'}).status_code == 200
+    assert admin.post('/api/cps', json={'ref': 'N-CP', 'title': 'n', 'target': '95%', 'direction':
+                                        'higher_better', 'target_val': 95, 'unit': '%',
+                                        'tolerance_pct': 5}).status_code == 200
     r = admin.post('/api/perf/quick', json={'date': '2026-11-10', 'emp_code': 'N-1', 'cp_ref': 'N-CP',
                                             'total': 10, 'compliant': 10})
     assert r.status_code == 200, r.get_json()

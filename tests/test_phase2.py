@@ -578,7 +578,7 @@ def test_the_page_holds_no_roll_up_formula_of_its_own():
     assert len(re.findall(r'const fig\s*=\s*\(group', src)) == 1
     # Every division by 100 left in the page belongs to an entry form, where it
     # is one record's own share of what was typed, not a roll-up across entities.
-    entry = {'autoCalcPct', 'qeInlineSave', 'qeAutoCalc', 'qeSave'}
+    entry = {'autoCalcPct', 'qeSubmit', 'qeAutoCalc'}
     fn, stray = '?', []
     for line in src.split('\n'):
         m = re.match(r'\s*(?:async )?function (\w+)\(', line)
@@ -700,3 +700,190 @@ def test_a_report_with_no_fy_filter_still_knows_what_was_missing(env):
     assert unfiltered['submission_pct'] == pytest.approx(2.78)
     # the same holds for the grouped figures the screens actually read
     assert h.get('/api/analytics/summary').get_json()['by_cp'][FY]['A-CP-2']['missing'] == 12
+
+
+# ═══ checkpoint 2c: entry, validation and import (D1, D9, D11, D12, N3, N4) ══
+
+def _cp_payload(**kw):
+    """What a CP must now carry to be saved at all (policy 3.1/3.2)."""
+    return {'ref': 'A-CP-NEW', 'title': 'new cp', 'direction': 'higher_better',
+            'target_val': 95, 'unit': '%', 'tolerance_pct': 5, **kw}
+
+
+def test_a_saved_result_is_scored_by_its_cp_not_by_the_deleted_guess(env):
+    """D1/D11. A-CP-2's target is '3 Days' with tolerance 0, so 3.1 days misses it.
+    calc_status read the direction off the word 'Days' and allowed +5 %, which
+    called the same result compliant."""
+    h = login('heada')
+    r = h.post('/api/perf/quick', json={'date': '2026-11-10', 'emp_code': 'A-002',
+                                        'cp_ref': 'A-CP-2', 'total': 10, 'compliant': 10,
+                                        'actual_val': 3.1})
+    assert r.status_code == 200, r.get_json()
+    body = r.get_json()
+    assert body['status'] == 'NC'                      # the deleted rule said C
+    assert body['achievement_pct'] == pytest.approx(96.77)
+    assert body['score_pct'] == pytest.approx(96.77)
+    row = dept_db('demo_a').execute(
+        'SELECT status, achievement_pct, score_pct, actual_val FROM perf').fetchone()
+    assert (row['status'], row['actual_val']) == ('NC', 3.1)
+    assert row['score_pct'] == pytest.approx(96.77)
+
+
+def test_an_entry_with_no_actual_is_stored_unscored_rather_than_as_a_zero(env):
+    """D1: `float(actual_val or 0)` turned silence into a measured zero, and the
+    old calc_status returned 'C' for an unparseable actual."""
+    h = login('heada')
+    body = h.post('/api/perf/quick', json={'date': '2026-11-10', 'emp_code': 'A-002',
+                                           'cp_ref': 'A-CP-1', 'total': 10,
+                                           'compliant': 10}).get_json()
+    assert body['status'] == sc.PENDING_POLICY
+    assert body['score_pct'] is None and body['not_scored'] == 'no_actual'
+    row = dept_db('demo_a').execute('SELECT actual_val, score_pct FROM perf').fetchone()
+    assert row['actual_val'] is None and row['score_pct'] is None
+
+
+def test_a_cp_with_no_tolerance_records_the_result_and_scores_nothing(env):
+    """policy 3.2: the rule is missing, not the submission. The result still
+    counts as submitted, so the gap shows up as 'not scored', never as NC."""
+    db = dept_db('demo_a')
+    db.execute("UPDATE cps SET tolerance_pct=NULL WHERE id='cpA1'")
+    db.commit()
+    db.close()
+    h = login('heada')
+    body = h.post('/api/perf/quick', json={'date': '2026-11-10', 'emp_code': 'A-002',
+                                           'cp_ref': 'A-CP-1', 'total': 10, 'compliant': 10,
+                                           'actual_val': 95}).get_json()
+    assert body['status'] == sc.PENDING_POLICY and body['not_scored'] == 'tolerance_unset'
+    fig = h.get(f'/api/analytics/summary?fys={FY}').get_json()['by_cp'][FY]['A-CP-1']
+    assert fig['score_pct'] is None and fig['pending'] == 1
+    assert fig['submission_pct'] is not None and fig['submission_pct'] > 0
+
+
+def test_an_accumulated_month_is_judged_by_the_same_rule_as_a_first_entry(env):
+    """An accumulated row had its own >= 95 % record-share rule, so the same CP
+    was judged two different ways depending on how often it was filed."""
+    h = login('heada')
+    entry = {'date': '2026-11-10', 'emp_code': 'A-002', 'cp_ref': 'A-CP-2',
+             'total': 10, 'compliant': 10, 'actual_val': 3.1}
+    assert h.post('/api/perf/quick', json=entry).status_code == 200
+    second = h.post('/api/perf/quick', json=dict(entry, actual_val=2.0)).get_json()
+    assert second['accumulated'] and second['total'] == 20
+    # every count is compliant, which the old record-share rule called C; the CP's
+    # own rule looks at the actual, and 3.1 days still misses a 3-day target
+    assert second['pct_compliant'] == 100.0
+    assert second['status'] == 'NC'
+
+
+# ── CP definition required on save: OD-S1 (c), OD-S3 (a) ───────────────────
+
+def test_a_cp_cannot_be_created_without_a_tolerance(env):
+    h = login('heada')
+    d = _cp_payload()
+    d.pop('tolerance_pct')
+    r = h.post('/api/cps', json=d)
+    assert r.status_code == 400 and r.get_json()['code'] == 'tolerance_required'
+    assert 'no default' in r.get_json()['detail']
+
+
+def test_a_cp_cannot_be_created_without_a_direction(env):
+    h = login('heada')
+    d = _cp_payload()
+    d.pop('direction')
+    r = h.post('/api/cps', json=d)
+    assert r.status_code == 400 and r.get_json()['code'] == 'direction_required'
+
+
+def test_a_tolerance_of_zero_is_a_real_answer_and_not_a_blank(env):
+    """policy 3.2: 0 means the target itself is the threshold."""
+    h = login('heada')
+    assert h.post('/api/cps', json=_cp_payload(tolerance_pct=0)).status_code == 200
+    row = dept_db('demo_a').execute("SELECT tolerance_pct FROM cps WHERE ref='A-CP-NEW'").fetchone()
+    assert row['tolerance_pct'] == 0
+
+
+def test_a_range_cp_needs_both_of_its_bounds(env):
+    h = login('heada')
+    r = h.post('/api/cps', json=_cp_payload(direction='range', min_val=5))
+    assert r.status_code == 400 and 'minimum and a maximum' in r.get_json()['detail']
+    assert h.post('/api/cps', json=_cp_payload(direction='range', min_val=5, max_val=9)).status_code == 200
+
+
+def test_editing_a_title_keeps_the_cp_s_scoring_definition(env):
+    """A PUT that says nothing about the score must not clear it, and must not be
+    refused for not repeating it."""
+    h = login('heada')
+    r = h.put('/api/cps/cpA1', json={'ref': 'A-CP-1', 'title': 'renamed', 'reason': 'typo'})
+    assert r.status_code == 200, r.get_json()
+    row = dept_db('demo_a').execute("SELECT title, direction, tolerance_pct, target_val "
+                                    "FROM cps WHERE id='cpA1'").fetchone()
+    assert row['title'] == 'renamed'
+    assert (row['direction'], row['tolerance_pct'], row['target_val']) == ('higher_better', 5.0, 95.0)
+
+
+def test_weights_that_do_not_total_one_hundred_are_refused_with_the_sum_named(env):
+    """The Phase 2 gate item (OD-S3 a). Never rescaled: silently turning 60/60
+    into 50/50 moves two people's figures without telling anyone."""
+    h = login('heada')
+    r = h.put('/api/cps/cpA1', json={'ref': 'A-CP-1', 'title': 'Demo checking point A1',
+                                     'mp_id': 'mpA1', 'weight': 60.5})
+    assert r.status_code == 400 and r.get_json()['code'] == 'weights_invalid'
+    detail = r.get_json()['detail']
+    assert 'not 100.5' in detail and 'A-CP-1: 60.5' in detail and 'A-CP-2: 40.0' in detail
+    # the stored weights are untouched
+    kept = dept_db('demo_a').execute("SELECT weight FROM cps WHERE id='cpA1'").fetchone()
+    assert kept['weight'] == 60.0
+
+
+def test_a_cp_joining_a_weighted_mp_must_say_what_its_share_is(env):
+    """Adding a CP under an MP whose weights are already set cannot leave its own
+    blank: resolve_weights refuses to half-guess the split (policy 3.4)."""
+    h = login('heada')
+    r = h.post('/api/cps', json=_cp_payload(mp_id='mpA1'))
+    assert r.status_code == 400 and r.get_json()['code'] == 'weights_invalid'
+    assert 'needs a weight' in r.get_json()['detail']
+
+
+# ── imports ────────────────────────────────────────────────────────────────
+
+def test_a_new_cp_from_excel_must_arrive_scoreable(env):
+    """The form is not the only way a CP is created (D12). An import that could
+    add an unscoreable CP would leave the Phase 2 gate unreachable."""
+    import io as _io
+    import openpyxl
+    def sheet(rows):
+        wb = openpyxl.Workbook()
+        for r in rows:
+            wb.active.append(r)
+        buf = _io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+    h = login('heada')
+    head = ['Ref', 'Title', 'Direction', 'Target_Val', 'Unit', 'Tolerance_Pct']
+    bad = sheet([head[:2], ['A-CP-X', 'no rule']])
+    r = h.c.post('/api/cps/import_excel', data={'file': (_io.BytesIO(bad), 'c.xlsx')},
+                 headers={'X-CSRF-Token': h.csrf}, content_type='multipart/form-data').get_json()
+    assert r['rejected'] == 1 and 'Direction is required' in ' '.join(r['errors'])
+    good = sheet([head, ['A-CP-X', 'with a rule', 'lower_better', 3, 'Days', 0]])
+    r = h.c.post('/api/cps/import_excel', data={'file': (_io.BytesIO(good), 'c.xlsx')},
+                 headers={'X-CSRF-Token': h.csrf}, content_type='multipart/form-data').get_json()
+    assert r.get('added') == 1, r
+    row = dept_db('demo_a').execute("SELECT direction, tolerance_pct FROM cps WHERE ref='A-CP-X'").fetchone()
+    assert (row['direction'], row['tolerance_pct']) == ('lower_better', 0.0)
+
+
+# ── the formulas are deleted, not merely unused ────────────────────────────
+
+def test_no_entry_path_keeps_a_status_formula_of_its_own():
+    """D1/D11: calc_status and parse_target are gone from the codebase, and so is
+    the browser's copy of both (the unit-string direction guess and the +/-5 %)."""
+    for name in ('app.py', 'services/submission_service.py'):
+        src = io.open(os.path.join(ROOT, name), encoding='utf-8').read()
+        assert 'def calc_status' not in src and 'def parse_target' not in src, name
+        assert 'calc_status(' not in src, name
+    page = io.open(os.path.join(ROOT, 'index.html'), encoding='utf-8').read()
+    assert 'day|hour' not in page, 'the unit-string direction guess is still in the page'
+    assert '* 1.05' not in page and '* 0.95' not in page
+    # N3/N4: one save path and one qeUpdateFY
+    assert page.count('async function qeSubmit(') == 1
+    assert 'qeInlineSave' not in page and 'function qeSave(' not in page
+    assert page.count('async function qeUpdateFY(') == 1

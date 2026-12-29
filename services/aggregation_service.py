@@ -25,9 +25,6 @@ import collections
 from services import calendar_service as cal
 from services import scoring_service as sc
 
-#: the columns of a CP definition that scoring_service.score_row reads
-CP_FIELDS = ('direction', 'target_val', 'min_val', 'max_val', 'tolerance_pct', 'weight')
-
 Cell = collections.namedtuple('Cell', 'emp_id mp_id period_key')
 
 
@@ -64,7 +61,7 @@ def score(rows):
     out = []
     for r in rows:
         d = dict(r)
-        cp = {k: d.get(k) for k in CP_FIELDS}
+        cp = {k: d.get(k) for k in sc.CP_FIELDS}
         d.update(sc.score_row(d.get('actual_val'), cp))
         out.append(d)
     return out

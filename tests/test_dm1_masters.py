@@ -58,7 +58,10 @@ def test_employee_upload_preview_commit_and_undo(heada):
 
 def test_undo_refused_after_a_later_edit_or_use(heada):
     h = heada
-    p = preview(h, 'cps', [['Ref', 'Title', 'MP_Ref'], ['A-CP-7', 'New CP', 'A-MP-1']]).get_json()
+    # a new CP must arrive scoreable (scoring policy 3.1/3.2), so the import carries
+    # the direction and tolerance the CP form also requires
+    p = preview(h, 'cps', [['Ref', 'Title', 'MP_Ref', 'Direction', 'Target_Val', 'Tolerance_Pct'],
+                           ['A-CP-7', 'New CP', 'A-MP-1', 'higher_better', '95', '5']]).get_json()
     commit(h, p['id'])
     db = dept_db('demo_a')
     cid = db.execute("SELECT id FROM cps WHERE ref='A-CP-7'").fetchone()[0]
@@ -155,8 +158,11 @@ def test_permissions_and_template(heada):
     r = heada.get('/api/imports/cps/template')
     wb = openpyxl.load_workbook(io.BytesIO(r.data))
     assert wb.sheetnames == ['Data', 'Instructions', 'Example']
+    # the scored part of a CP (policy 3.1) is part of the template, because a new
+    # CP cannot be imported without a direction and a tolerance
     assert [c.value for c in wb['Data'][1]] == ['Ref', 'Title', 'Target', 'Frequency', 'Source', 'MP_Ref', 'Status',
-                                                'Owner_Codes']
+                                                'Direction', 'Target_Val', 'Min_Val', 'Max_Val', 'Unit',
+                                                'Tolerance_Pct', 'Weight', 'Metric_Type', 'Owner_Codes']
 
 
 def test_auto_employee_codes_keep_counting_past_999(heada):

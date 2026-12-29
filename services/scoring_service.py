@@ -33,6 +33,11 @@ PENDING_POLICY = 'PENDING_POLICY'   # the data is present; the CP's rule is not
 MISSING = 'MISSING'                 # expected, never submitted (policy 3.3)
 
 
+#: the CP columns score_row reads. Every caller builds its mapping from these,
+#: so adding a field to the policy does not leave one caller behind.
+CP_FIELDS = ('direction', 'target_val', 'min_val', 'max_val', 'tolerance_pct', 'weight')
+
+
 class PolicyError(ValueError):
     """A CP definition that the policy cannot score. Reported, never guessed around."""
 

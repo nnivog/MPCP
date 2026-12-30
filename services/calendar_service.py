@@ -92,6 +92,38 @@ def period_key(fy, month):
     return f'{fy}/M{month_no(month):02d}'
 
 
+def month_end_ad(fy, month):
+    """The AD date on which a BS month of an FY ends (workflow policy 3.6).
+
+    A deadline is counted in AD days from the end of the BS period, so this is
+    the one place the two calendars meet for a due date. The month length comes
+    from the pinned conversion table, never from an AD month: Shrawan is not
+    July and the lengths differ year to year.
+    """
+    idx = BS_MONTHS.index(month) if month in BS_MONTHS else None
+    if idx is None:
+        raise ApiError('bad_request', f"Unknown BS month '{month}'", bs_month=str(month))
+    if not valid_fy(fy):
+        raise ApiError('bad_request', f"'{fy}' is not a valid FY", fy=str(fy))
+    # Shrawan is BS month 4, so the FY's last three months fall in the next BS year
+    bs_year = int(str(fy).split('-')[0]) + (1 if idx >= 9 else 0)
+    bs_month = ((idx + 3) % 12) + 1
+    if not nd.MINYEAR <= bs_year <= nd.MAXYEAR:
+        lo, hi = supported_range()
+        raise ApiError('date_out_of_range',
+                       f'{month} {fy} is outside the supported calendar range {lo} to {hi}',
+                       fy=str(fy), bs_month=month, supported_from=lo, supported_to=hi)
+    return nd.date(bs_year, bs_month, nd._days_in_month(bs_year, bs_month)).to_datetime_date()
+
+
+def period_end_ad(key):
+    """The AD date a period key ("<FY>/M<nn>") ends on."""
+    fy, _, mm = str(key).partition('/M')
+    if not mm.isdigit() or not 1 <= int(mm) <= 12:
+        raise ApiError('bad_request', f"'{key}' is not a period key", period_key=str(key))
+    return month_end_ad(fy, BS_MONTHS[int(mm) - 1])
+
+
 def resolve_period(date=None, fy=None, bs_month=None):
     """Decide (fy, bs_month, entry_date) for a write.
 

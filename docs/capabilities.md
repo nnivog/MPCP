@@ -31,6 +31,11 @@ that nobody has signed off, and the age of the oldest — but only to someone ho
 picked up sits in its team lead's queue and in no one else's, and under OD-W3 (b) an approval
 moves no figure, so the backlog's size and age are the only signal that the review is happening.
 
+`GET /api/workflow/calendar` is scoped like any other report (a staff user sees their own
+buckets), and `PUT /api/workflow/window` needs `fy.manage` — the department's submission window
+is a period rule, so whoever manages its periods sets it. Changing it rewrites no result:
+whether something was late is derived from the window every time it is asked (OD-W5 a).
+
 **The one widening of OD6's staff read scope.** A reviewer's queue reads the results of the
 employees `workflow_service.reviewed_by` names, which for a staff team lead means rows the staff
 view would otherwise hide: nobody can review what they cannot see. It is the queue and nothing

@@ -7,12 +7,14 @@ a submitted result is scored immediately and approval is a separate flag,
 OD-W4 (a) an amendment reopens the result into a new review cycle.
 """
 import ast
+import datetime
 import io
 import os
 
 import pytest
 
 from conftest import ROOT, dept_db, login, master_db
+from services import calendar_service as cal
 from services import scoring_service as sc
 from services import workflow_service as wf
 from test_phase2 import FY, M1, M2, _perf          # noqa: F401  (same demo fixtures)
@@ -476,3 +478,119 @@ def test_a_signed_off_failure_leaves_the_backlog_but_stays_a_failure(env):
     head.post(f'/api/workflow/{pid}/approve')
     d = head.get('/api/workflow/queue').get_json()['department']
     assert (d['failures'], d['open']) == (1, 0), 'signed off, and still a failure'
+
+
+# ── 3c: the submission calendar (OD-W5 a) ───────────────────────────────────
+
+WINDOW = datetime.timedelta(days=10)
+
+
+def _due(key, days=10):
+    return (cal.period_end_ad(key) + datetime.timedelta(days=days)).isoformat()
+
+
+def test_a_deadline_is_counted_from_the_end_of_the_bs_month(env):
+    """The two calendars meet here and nowhere else: a BS period ends on a day
+    the conversion table decides, and the window is counted in AD days from it."""
+    end = cal.month_end_ad(FY, 'Shrawan')
+    assert cal.period_end_ad(M1) == end
+    assert cal.ad_to_bs(end)['bs_month'] == 'Shrawan', 'the last day is still in the month'
+    assert cal.ad_to_bs(end + datetime.timedelta(days=1))['bs_month'] == 'Bhadra'
+    assert cal.month_end_ad(FY, 'Ashadh') > cal.month_end_ad(FY, 'Baisakh'), 'the FY wraps'
+    for bad in ('July', '', None):
+        with pytest.raises(Exception):
+            cal.month_end_ad(FY, bad)
+    with pytest.raises(Exception):
+        cal.period_end_ad(f'{FY}/M13')
+
+
+def test_the_calendar_names_every_expected_bucket_with_its_due_date(env):
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    db.commit()
+    db.close()
+    j = login('heada').get(f'/api/workflow/calendar?fy={FY}').get_json()
+    assert j['window'] == {'submit_days': 10, 'review_days': 10}, 'the approved defaults'
+    assert len(j['rows']) == 36, 'three monthly CP assignments, twelve months each'
+    first = next(r for r in j['rows'] if r['cp_ref'] == 'A-CP-1' and r['emp_code'] == 'A-002')
+    assert (first['due'], first['review_due']) == (_due(M1), _due(M1, 20))
+    assert first['state'] == 'filed_undated', 'filed before the lifecycle: no stamp to judge'
+    # what is overdue is what is not there, and that is true of every row of history
+    today = datetime.date.today().isoformat()
+    for r in j['rows']:
+        if r['state'] in ('overdue', 'due'):
+            assert (r['due'] < today) == (r['state'] == 'overdue'), r
+
+
+def test_a_result_is_late_or_on_time_against_its_own_window(env):
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 3.0, unit='Days')
+    on = cal.period_end_ad(M1) + WINDOW
+    db.execute("UPDATE perf SET wf_at=? WHERE cp_id='cpA1'", (on.isoformat() + 'T09:00:00',))
+    db.execute("UPDATE perf SET wf_at=? WHERE cp_id='cpA2'",
+               ((on + datetime.timedelta(days=1)).isoformat() + 'T09:00:00',))
+    db.commit()
+    db.close()
+    j = login('heada').get(f'/api/workflow/calendar?fy={FY}').get_json()
+    rows = {r['cp_ref']: r for r in j['rows']
+            if r['bs_month'] == 'Shrawan' and r['emp_code'] == 'A-002'}
+    assert (rows['A-CP-1']['state'], rows['A-CP-1']['days']) == ('on_time', 0), 'the last day counts'
+    assert (rows['A-CP-2']['state'], rows['A-CP-2']['days']) == ('late', 1)
+
+
+def test_a_quarterly_cp_is_owed_once_and_is_due_after_its_quarter_ends(env):
+    """A deadline attaches to the bucket, not to each month in it: nothing can be
+    late before its period is over."""
+    db = dept_db('demo_a')
+    db.execute("UPDATE cps SET freq='Quarterly' WHERE id='cpA2'")
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    db.commit()
+    db.close()
+    j = login('heada').get(f'/api/workflow/calendar?fy={FY}').get_json()
+    q = [r for r in j['rows'] if r['cp_ref'] == 'A-CP-2']
+    assert len(q) == 4 and {r['bucket'] for r in q} == {f'{FY}/Q{i}' for i in (1, 2, 3, 4)}
+    assert q[0]['due'] == _due(f'{FY}/M03'), 'the quarter ends with its third month'
+
+
+def test_changing_the_window_changes_what_is_late_and_rewrites_no_result(env):
+    """"Late" is derived every time it is asked, never stored, so widening the
+    window cannot silently alter a result."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    db.execute("UPDATE perf SET wf_at=? WHERE cp_id='cpA1'",
+               ((cal.period_end_ad(M1) + datetime.timedelta(days=15)).isoformat() + 'T09:00:00',))
+    db.commit()
+    before = dict(_row(db, 'pA2cpA1' + M1.replace('/', '')))
+    db.close()
+    adm = login('heada')
+    shrawan = lambda: next(r for r in adm.get(f'/api/workflow/calendar?fy={FY}').get_json()['rows']
+                           if r['cp_ref'] == 'A-CP-1' and r['bs_month'] == 'Shrawan')
+    assert shrawan()['state'] == 'late'
+    assert adm.put('/api/workflow/window', json={'submit_days': 20}).get_json() == {
+        'submit_days': 20, 'review_days': 10}
+    assert shrawan()['state'] == 'on_time'
+    d = dept_db('demo_a')
+    assert dict(_row(d, 'pA2cpA1' + M1.replace('/', ''))) == before, 'no result was touched'
+    d.close()
+
+
+def test_the_window_is_validated_and_is_not_a_staff_setting(env):
+    adm = login('heada')
+    for bad in ({'submit_days': -1}, {'review_days': 400}, {'submit_days': 'soon'},
+                {'submit_days': 1.5}):
+        r = adm.put('/api/workflow/window', json=bad)
+        assert r.status_code == 400 and r.get_json()['code'] == 'bad_request', bad
+    r = login('staffa').put('/api/workflow/window', json={'submit_days': 30})
+    assert r.status_code == 403 and r.get_json()['code'] == 'forbidden_capability'
+    assert adm.get('/api/workflow/window').get_json()['submit_days'] == 10, 'nothing stuck'
+
+
+def test_the_calendar_shows_a_staff_user_only_their_own_rows(env):
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2)
+    db.commit()
+    db.close()
+    j = login('staffa').get(f'/api/workflow/calendar?fy={FY}').get_json()
+    assert {r['emp_code'] for r in j['rows']} == {'A-002'}
+    assert len(j['rows']) == 24, 'their two CPs, twelve months each'

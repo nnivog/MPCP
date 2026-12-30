@@ -17,29 +17,44 @@ Screenshots: `.gstack/browse-reports/2026-11-11-1037/screenshots/` (not committe
 Not checked in a browser: the HuggingFace iframe login (deferred with OD3) and the transfer dialog
 (covered by API tests only).
 
-## Screen checks (Phase 2, 2026-12-29)
+## Browser checks (Phase 2, 2026-12-30)
 
-Phase 2 rewrote every figure-producing screen, and `index.html` is one 7,000-line script with no
-test of its own. These were checked with the repo's own harness rather than a browser:
+Phase 2 rewrote every figure-producing screen, and `index.html` is one 7,000-line script. Two
+checks cover it, both in the repo and both runnable by anyone:
 
 ```bash
-python tools/render_fixture.py && node tools/render_check.mjs
+python tools/browser_check.py            # a real headless Chromium against the running app
+python tools/render_fixture.py && node tools/render_check.mjs   # the stub-DOM harness
 ```
 
-It loads the page's script in a minimal DOM and renders all 13 screens from the real
-`/api/...` payloads, failing on any `undefined%`, `NaN` or `[object Object]`, then prints the
-percentages each screen shows so one entity can be compared across them.
+`browser_check.py` starts the app on a throwaway data directory, signs in as a department
+admin, clicks through every screen Phase 2 touched, and fails on a JavaScript error, a failed
+request, a figure rendered as `undefined`/`NaN`/`[object Object]`, or **a chart canvas that
+drew nothing**. It writes a screenshot per screen.
 
 | Check | Result |
 |---|---|
-| All 13 screens render without throwing | pass |
+| All 12 screens open and render | pass |
+| No JavaScript error and no failed request on any screen | pass |
 | No screen renders `undefined%`, `NaN` or `[object Object]` | pass |
-| FY 2083-84 reads 92.53 % on the dashboard, overview, YoY, MP/CP report, MPs list, Perf Data and Cache Manager | pass |
-| Employee A-002 reads 98.8 % on the employee report, Sectors, Locations, the cascade tree and their profile | pass |
-| Every figure is shown with its submission rate beside it (4/36, 3/24, 1/12) | pass |
+| Every visible chart canvas actually painted | pass |
+| FY 2083-84 reads **92.53 %** on the dashboard, Reports Overview, YoY, MP/CP drill-down, Data Manager and the MPs list | pass |
+| Employee A-002 reads **98.8 %** on the employee report and By Location; A-003 reads **80 %** on both | pass |
+| A-CP-1 reads **92 %** and A-CP-2 **100 %** on the MP/CP drill-down | pass |
+| Every figure is shown with its submission rate beside it (4/36 submitted, 11.11 %) | pass |
+| The provisional banner names what is outstanding and says how to clear it | pass |
+| Quick Entry shows the Actual value field and the CP's scoring rule | pass |
+| The CP list shows each CP's rule ("target 95 %, higher is better, tolerance ±5 %") and weight | pass |
 
-Not checked: real layout and styling; Chart.js itself (the harness stubs it, so chart
-*rendering* is unverified even though the data passed to each chart is); and the DOM insertion
-of the provisional-scores banner (its logic moved to the server in 2d and is tested there, but
-the stub DOM is too permissive to prove the element appears). A browser pass over the
+**Two defects this found that no unit test did:** the exception panel counted months nobody had
+filed as "repeat failures" for a CP, and the CP upload banner still listed the old required
+columns. Both fixed.
+
+The stub-DOM harness (`render_check.mjs`) is kept because it runs in a second without a browser
+and is what to reach for while editing a screen; it renders 14 screens, stubs Chart.js, and
+cannot see a chart that fails to draw.
+
+Not checked: visual design and layout (nothing asserts that a screen *looks* right), responsive
+and print styles, and the staff and master-admin views — `browser_check.py` signs in as a
+department admin only. A browser pass over the
 Phase 2 screens is still worth doing before the pilot.

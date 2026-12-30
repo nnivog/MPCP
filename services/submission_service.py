@@ -262,12 +262,16 @@ def _upsert_perf(db, w, notes=''):
     # accumulated row used to get its own >= 95 % record-share rule here, so the
     # same CP was judged two different ways depending on how often it was filed.
     scored = sc.score_row(actual_val, {k: cp[k] for k in sc.CP_FIELDS})
-    status = override or scored['status']
+    # OD-S8: which of the two set the status is recorded, so a rescore can keep a
+    # person's decision and rewrite only what the old formula left behind. An
+    # existing override survives a later 'add' that carries no override of its own.
+    status_override = override or (existing['status_override'] if existing else None)
+    status = status_override or scored['status']
     pid = existing['id'] if existing else uid()
     db.execute("""INSERT INTO main.perf(id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,metric,total,
                     compliant,non_compliant,pct_compliant,pct_nc,target_val,actual_val,unit,status,notes,
-                    entry_date,cp_id,mp_id,period_key,source,achievement_pct,score_pct)
-                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    entry_date,cp_id,mp_id,period_key,source,achievement_pct,score_pct,status_override)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                   ON CONFLICT(emp_id, cp_id, period_key) DO UPDATE SET
                     total=excluded.total, compliant=excluded.compliant, non_compliant=excluded.non_compliant,
                     pct_compliant=excluded.pct_compliant, pct_nc=excluded.pct_nc,
@@ -275,16 +279,19 @@ def _upsert_perf(db, w, notes=''):
                     status=excluded.status, notes=excluded.notes, metric=excluded.metric,
                     entry_date=excluded.entry_date, emp_code=excluded.emp_code,
                     mp_ref=excluded.mp_ref, cp_ref=excluded.cp_ref, mp_id=excluded.mp_id, source=excluded.source,
-                    achievement_pct=excluded.achievement_pct, score_pct=excluded.score_pct""",
+                    achievement_pct=excluded.achievement_pct, score_pct=excluded.score_pct,
+                    status_override=excluded.status_override""",
                (pid, fy, month, cal.QUARTER[month], emp['id'], emp['emp_code'] or '', w['mp_ref'], cp['ref'],
                 w['metric'], total, compliant, nc, pct_c, pct_nc, w['tgt_val'], actual_val, w['unit'], status,
                 note_txt, entry_date or (existing['entry_date'] if existing else ''), cp['id'], w['mp_id'], pkey,
-                w.get('source', 'manual'), scored['achievement_pct'], scored['score_pct']))
+                w.get('source', 'manual'), scored['achievement_pct'], scored['score_pct'],
+                status_override))
     result = {'id': pid, 'fy': fy, 'bs_month': month, 'quarter': cal.QUARTER[month], 'period_key': pkey,
               'emp_code': emp['emp_code'], 'emp_id': emp['id'], 'mp_ref': w['mp_ref'], 'cp_ref': cp['ref'],
               'metric': w['metric'], 'total': total, 'compliant': compliant, 'non_compliant': nc,
               'pct_compliant': pct_c, 'pct_nc': pct_nc, 'status': status, 'unit': w['unit'],
               'achievement_pct': scored['achievement_pct'], 'score_pct': scored['score_pct'],
+              'status_override': status_override,
               'not_scored': scored['reason'] if scored['score_pct'] is None else None,
               'notes': note_txt, 'loc': '', 'accumulated': accumulated, 'mode': mode,
               'previous_total': old['total'] if old else 0, 'replaced': bool(old) and mode == 'replace'}

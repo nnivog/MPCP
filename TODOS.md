@@ -126,17 +126,17 @@ The design-system item above (DESIGN.md via /design-consultation) also covers th
 
 ## Scoring (deferred out of Phase 2)
 
-### A browser pass over the Phase 2 screens
+### A design pass over the Phase 2 screens
 
-**What:** Open the rewritten Dashboard, Reports, Locations, Sectors and entry screens in a real browser.
+**What:** Look at the rewritten screens with a designer's eye, and check the staff and master-admin views and the print styles.
 
-**Why:** Phase 2 rewrote every figure-producing screen. `tools/render_check.mjs` proves all 13 render from real payloads and show one figure per entity, but it stubs Chart.js and knows nothing about layout — so chart rendering and styling are unverified. The last browser pass was 2026-11-11, before any of it.
+**Why:** `tools/browser_check.py` now drives all 12 screens in a real browser and proves they work — no JavaScript errors, no broken figures, every chart painted, one figure per entity. It says nothing about whether they *look* right, and it signs in as a department admin only.
 
-**Context:** Recorded in `docs/browser-checks.md` under *Screen checks (Phase 2)*. Worth doing before the pilot.
+**Context:** The functional browser pass is done and recorded in `docs/browser-checks.md`. What is left is judgement, not automation.
 
 **Effort:** S
-**Priority:** P1
-**Depends on:** Phase 2b/2c
+**Priority:** P2
+**Depends on:** Phase 2
 
 ### Cross-row weight validation in the CP Excel import
 

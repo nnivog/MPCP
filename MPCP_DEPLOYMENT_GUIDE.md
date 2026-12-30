@@ -75,6 +75,22 @@ waiting for exist. Roll back by restoring the `pre-rescore` backup, which rotati
 The dashboard's "Scores are provisional" banner says which of the two is outstanding, and
 disappears once every tolerance is set and every stored result has been scored.
 
+A status a person set through *Correct total (replace)* is recorded in `perf.status_override`
+(m0009) and the rescore keeps it; the raw-entries screen marks it with a pencil. Results written
+**before** that migration carry no marker, so the dry run lists any whose stored verdict it
+cannot vouch for and leaves the call to you.
+
+## Checking the screens
+
+```bash
+python tools/browser_check.py               # real headless Chromium against a throwaway app
+python tools/render_fixture.py && node tools/render_check.mjs    # stub DOM, no browser, ~1s
+```
+
+Neither touches live data: both build their own data directory from the demo seed.
+`browser_check.py` needs a Chromium — `python -m playwright install chromium`, or point
+`MPCP_CHROMIUM` at an existing `chrome.exe`. Results are recorded in `docs/browser-checks.md`.
+
 ## Accounts
 
 ```bash

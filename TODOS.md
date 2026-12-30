@@ -124,4 +124,30 @@ Deferred by the /autoplan review of `MPCP_DATA_MANAGEMENT_PLAN.md` (2026-11-15).
 
 The design-system item above (DESIGN.md via /design-consultation) also covers the new Data Manager sub-tabs (F.7).
 
+## Scoring (deferred out of Phase 2)
+
+### A browser pass over the Phase 2 screens
+
+**What:** Open the rewritten Dashboard, Reports, Locations, Sectors and entry screens in a real browser.
+
+**Why:** Phase 2 rewrote every figure-producing screen. `tools/render_check.mjs` proves all 13 render from real payloads and show one figure per entity, but it stubs Chart.js and knows nothing about layout — so chart rendering and styling are unverified. The last browser pass was 2026-11-11, before any of it.
+
+**Context:** Recorded in `docs/browser-checks.md` under *Screen checks (Phase 2)*. Worth doing before the pilot.
+
+**Effort:** S
+**Priority:** P1
+**Depends on:** Phase 2b/2c
+
+### Cross-row weight validation in the CP Excel import
+
+**What:** Refuse an import that leaves an MP's CP weights off 100.
+
+**Why:** The CP import validates direction and tolerance per row, but weights are an invariant *across* the rows of one MP and `master_import`'s engine is row-at-a-time. An import can leave an MP unscoreable.
+
+**Context:** Deliberately left in 2c. It fails visibly — `resolve_weights` refuses to half-guess the split, so the MP reports no score and the CP list shows which CPs carry a weight — but the import does not refuse it. The fix is a post-apply check per touched MP in the import engine, which is a change to that engine rather than to the policy.
+
+**Effort:** M
+**Priority:** P2
+**Depends on:** Phase 2c
+
 ## Completed

@@ -72,6 +72,23 @@ and as a toast for background actions.
 ## invalid_date
 400. The date is not in YYYY-MM-DD form.
 
+## tolerance_required
+400. A checking point cannot be saved without a tolerance. There is no default and no fallback
+anywhere in the code (scoring policy 3.2, OD-S1 c): a CP with no tolerance records results but
+produces no score at all, so saving one would be saving a CP that silently reports nothing.
+Enter `0` if the target itself is the threshold — that is a real answer, not a blank.
+
+## direction_required
+400. A checking point cannot be saved without saying whether a higher or a lower actual is
+better (`higher_better`, `lower_better` or `range`). The score cannot be computed without it.
+It used to be guessed from the unit string, which is the guess the scoring policy deleted.
+
+## weights_invalid
+400. The weights of every CP under one managing point must total 100 (scoring policy 3.4,
+OD-S3 a). The message names the actual sum and lists each CP's weight. They are never rescaled
+for you: silently turning 60/60 into 50/50 would move two people's figures without telling
+anyone. Leave every CP under the MP blank for an equal split, or give them all a weight.
+
 ## override_requires_replace
 400. A C/NC/NA status override can only be set through "Correct total (replace)", which needs perf.edit.
 

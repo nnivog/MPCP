@@ -72,6 +72,10 @@ sandbox.__tree = fx.tree.tree || fx.tree
 sandbox.__eid = fx.employees.find(e => e.emp_code === 'A-002').id
 
 const screens = [
+  // renderDashboard is the wrapped one: it picks a layout and adds the
+  // provisional-scores banner. The stub DOM cannot prove the banner appears, only
+  // that the path runs; the banner's own logic is server-side and tested there.
+  ['renderDashboard', 'renderDashboard()'],
   ['renderDefaultDashboard', 'renderDefaultDashboard()'],
   ['renderOverviewReport', 'renderOverviewReport()'],
   ['renderYoYReport', 'renderYoYReport()'],

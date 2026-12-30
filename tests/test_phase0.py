@@ -106,6 +106,21 @@ def test_find_backup_refuses_a_path_outside_the_backup_dir(env):
             backup.find_backup(A.CFG, bad)
 
 
+def test_hf_sync_ships_only_the_files_the_space_needs():
+    """Step 0.8: no database, key or personal file can reach the Space, and the app still runs there."""
+    sys.path.insert(0, ROOT)
+    import sync_to_hf
+    files = sync_to_hf.ship(sync_to_hf.tracked_files(ROOT))
+    for needed in ('app.py', 'config.py', 'index.html', 'Dockerfile', 'requirements.txt', 'README.md',
+                   'docs/errors.md', 'Sample_Employees.xlsx', 'services/import_engine.py',
+                   'database/migrations/m0001_baseline.py'):
+        assert needed in files, needed
+    assert not [p_ for p_ in files if p_.lower().endswith(sync_to_hf.FORBIDDEN)]
+    assert not [p_ for p_ in files if p_.startswith(('tests/', '.github/'))]
+    assert not [p_ for p_ in files if p_.endswith('.md') and p_ not in sync_to_hf.KEEP_MD]
+    assert 'requirements-dev.txt' not in files
+
+
 def test_session_cookie_flags(env):
     c = A.app.test_client()
     r = c.post('/login', data={'username': 'heada', 'password': 'DemoHeadA-2083'})

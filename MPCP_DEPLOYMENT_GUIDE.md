@@ -69,7 +69,30 @@ A master_admin can also clear locks in the admin panel ("Locked until" → Clear
 `GET /api/health` (master_admin): data directory, persistence check, migration version, per-table row
 counts, schema diff, last backup age, key source (never the key), restore status.
 
-## Hosted deployment (deferred)
+## Hosted deployment (HuggingFace Space)
 
-The HuggingFace Space sync and data cutover (plan steps 0.8 and the HF cutover) are not done yet; they
-wait for owner decision OD3. Do not push this branch or run the sync workflow until then.
+`.github/workflows/sync_hf.yml` runs `sync_to_hf.py` on every push to `main`, and on demand from the
+Actions tab. The script uploads **only git-tracked files**, so the databases, `secret.key`, backups and
+the personal spreadsheets cannot reach the Space: they are untracked. Internal plans, the audit
+documents, `tests/` and the CI files are left out too; `README.md` (the Space card) and `docs/errors.md`
+(served at `/docs/errors.md`) are kept. Files already in the Space that are not in the upload set are
+deleted, so the Space mirrors `main`.
+
+Check what would be sent, without uploading anything:
+
+```bash
+python sync_to_hf.py --dry-run
+```
+
+Two settings are needed before the workflow can deploy. Until they exist it exits 2 with the reason and
+nothing is pushed:
+
+| Where | Name | Value |
+|---|---|---|
+| Repository **secret** | `HF_TOKEN` | A HuggingFace write token for the Space |
+| Repository **variable** | `HF_SPACE_ID` | The Space repo id, `owner/name` |
+
+The owner also sets these in the Space settings (OD3): persistent storage on, `MPCP_DATA_DIR=/data`,
+`MPCP_SECURE_COOKIES=1`, `MPCP_COOKIE_SAMESITE=None`, `MPCP_TRUSTED_PROXIES=1` and `SECRET_KEY`.
+After the first sync, confirm `GET /api/health` reports `persistent: true` with the row counts intact,
+and sign in through both the `huggingface.co/spaces/...` page and the direct `*.hf.space` URL.

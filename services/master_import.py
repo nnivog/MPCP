@@ -71,7 +71,15 @@ SPECS = {
         ('Title', 'title', 'text', True, ('checking point',)), ('Target', 'target', 'text', False, ('sla',)),
         ('Frequency', 'freq', 'lookup:frequency', False, ('freq',)),
         ('Source', 'source', 'lookup:cp_source', False, ('report source',)),
-        ('MP_Ref', 'mp_id', 'ref:mps', False, ('mp ref',)), ('Status', 'status', 'status', False, ())],
+        ('MP_Ref', 'mp_id', 'ref:mps', False, ('mp ref',)), ('Status', 'status', 'status', False, ()),
+        ('Direction', 'direction', 'choice:higher_better|lower_better|range', True, ('better',)),
+        ('Target_Val', 'target_val', 'num', False, ('target value',)),
+        ('Min_Val', 'min_val', 'num', False, ('minimum',)),
+        ('Max_Val', 'max_val', 'num', False, ('maximum',)),
+        ('Unit', 'unit', 'text', False, ('uom',)),
+        ('Tolerance_Pct', 'tolerance_pct', 'num', True, ('tolerance',)),
+        ('Weight', 'weight', 'num', False, ()),
+        ('Metric_Type', 'metric_type', 'choice:percentage|count|duration|ratio', False, ('metric',))],
         'owners': ('Owner_Codes', ('owners',)),
         'defaults': {'target': '', 'freq': 'Daily', 'source': '', 'mp_id': '', 'status': 'active'},
         'audit': 'CP_IMPORT', 'undo': ('deleted_at', 'now'), 'versions': 'cp'},
@@ -236,6 +244,15 @@ def _value(kind, col_kind, raw, ctx, file_keys):
             return str(int(float(raw))), None
         except ValueError:
             return None, f"must be a number, got '{raw}'"
+    if col_kind == 'num':
+        try:
+            return str(float(raw)), None
+        except ValueError:
+            return None, f"must be a number, got '{raw}'"
+    if col_kind.startswith('choice:'):
+        allowed = col_kind.split(':', 1)[1].split('|')
+        v = raw.strip().lower().replace(' ', '_')
+        return (v, None) if v in allowed else (None, f"must be one of {', '.join(allowed)}, got '{raw}'")
     if col_kind == 'bool':
         v = raw.strip().upper()
         if v in ('1', 'Y', 'YES', 'TRUE', 'ACTIVE'):

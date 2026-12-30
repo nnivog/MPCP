@@ -940,11 +940,36 @@ const missingNote = f => (f && f.missing)
   ? `<span class="cc-nc" title="Expected results that were never submitted (policy 3.3)">&#8856; ${f.missing} missing</span>`
   : ''
 
+// MPCP_SCORING_POLICY.md 3.2 asks for this sentence in place of a figure, so it
+// lives in one place: a CP with no tolerance produces no score at all, and the
+// screens say which rule is missing rather than showing a bare dash.
+const DIRECTION_LABEL = {higher_better:'higher is better', lower_better:'lower is better', range:'within a band'}
+function scoringRuleHtml(cp) {
+  if (!cp) return ''
+  if (cp.tolerance_pct == null)
+    return '<strong style="color:var(--amber)">&#9888; Tolerance not set — set it in Master Setup.</strong> '
+         + 'Results are recorded but produce no score until it is.'
+  if (!cp.direction) return '<strong style="color:var(--amber)">&#9888; Direction not set — set it in Master Setup.</strong>'
+  const u = cp.unit ? ' ' + esc(cp.unit) : ''
+  const band = cp.direction === 'range'
+    ? `between <strong>${cp.min_val}</strong> and <strong>${cp.max_val}</strong>${u}`
+    : `target <strong>${cp.target_val}</strong>${u}`
+  return `Scored on ${band}, ${DIRECTION_LABEL[cp.direction] || esc(cp.direction)}, `
+       + `tolerance <strong>&plusmn;${cp.tolerance_pct}%</strong>`
+}
+
 function pctBadge(p) {
   if (p==null) return '<span class="text-muted text-xs">—</span>'
   return `<span class="badge badge-pct-${ragBand(p)}">${p}%</span>`
 }
-function statusBadge(s) { return s==='C'?'<span class="badge badge-c">✓ C</span>':'<span class="badge badge-nc">✗ NC</span>' }
+// A result that cannot be scored is not non-compliant: its CP's rule is missing,
+// which is the policy's gap and not the employee's (policy 3.2).
+function statusBadge(s) {
+  if (s === 'C') return '<span class="badge badge-c">✓ C</span>'
+  if (s === 'NC') return '<span class="badge badge-nc">✗ NC</span>'
+  if (s === 'NA') return '<span class="badge badge-gray">n/a</span>'
+  return `<span class="badge badge-amber" title="Recorded, but this CP has no scoring rule yet (policy 3.2)">&#9888; not scored</span>`
+}
 function deptBadge(d) { return `<span class="dept-badge" style="background:${dc(d)}">${d}</span>` }
 function ownerChips(ids) { return (ids||[]).map(id=>{const e=getEmp(id);if(!e)return '';return `<span class="owner-chip" style="background:${dc(e.dept)}" onclick="openProfile('${e.id}',event)">${e.name.split(' ')[0]}</span>`}).join('') }
 function getEmp(id) { return S.employees.find(e=>e.id===id) }
@@ -1915,7 +1940,7 @@ function renderCPs() {
     <button class="btn btn-ghost btn-sm" onclick="toggleCPBulk(false)">Cancel</button>
   </div>
   <div class="tbl-wrap"><table>
-    <thead><tr><th id="cp-cb-header"></th><th>CP Ref</th><th>Checking Point</th><th>Linked MP</th><th>Target</th><th>Freq</th><th>Source</th><th>Owners</th><th></th></tr></thead>
+    <thead><tr><th id="cp-cb-header"></th><th>CP Ref</th><th>Checking Point</th><th>Linked MP</th><th>Scored on</th><th>Weight</th><th>Freq</th><th>Source</th><th>Owners</th><th></th></tr></thead>
     <tbody id="cp-tbody">`
   S.cps.forEach(cp=>{
     const mp=S.mps.find(m=>m.id===cp.mp_id)
@@ -1925,7 +1950,8 @@ function renderCPs() {
       <td><span class="ref-badge ref-badge-blue">${esc(cp.ref)}</span></td>
       <td style="max-width:240px"><p class="font-bold text-sm" style="line-height:1.4">${esc(cp.title)}</p></td>
       <td>${mp?`<span class="ref-badge">${esc(mp.ref)}</span>`:'<span style="color:var(--red);font-size:10px">Unlinked</span>'}</td>
-      <td class="text-muted">${esc(cp.target)}</td>
+      <td class="text-xs">${scoringRuleHtml(cp)}</td>
+      <td class="text-muted text-xs">${cp.weight!=null?cp.weight:'<span title="No weight set: the CPs under this MP share their MP equally (policy 3.4)">equal share</span>'}</td>
       <td class="text-muted">${esc(cp.freq)}</td>
       <td>${cp.source?`<span class="badge" style="background:#d1fae5;color:#065f46">${esc(cp.source)}</span>`:''}</td>
       <td>${owners.map(o=>`<span class="owner-chip" style="background:${dc(o.dept)}">${o.name.split(' ')[0]}</span>`).join('')}</td>
@@ -1960,16 +1986,68 @@ function openCPForm(id){
         <option value="">— Select MP to link this CP under —</option>
         ${S.mps.map(m=>`<option value="${m.id}" ${cp?.mp_id===m.id?'selected':''}>${esc(m.ref)}: ${esc(m.title.slice(0,55))}</option>`).join('')}
       </select></div>
-    <div class="form-group"><label class="form-label">Responsible Owners</label>${buildOwnerPicker('cf-owners',cp?.owner_ids||[])}</div>`,
+    <div class="form-group"><label class="form-label">Responsible Owners</label>${buildOwnerPicker('cf-owners',cp?.owner_ids||[])}</div>
+
+    <div style="border-top:1px solid var(--border);margin:14px 0 12px;padding-top:12px">
+      <p class="text-xxs text-muted font-bold" style="text-transform:uppercase;letter-spacing:.6px">How this CP is scored</p>
+      <p class="text-xxs text-muted" style="margin-top:4px">MPCP_SCORING_POLICY.md 3.1–3.4. Without a direction and a
+      tolerance this CP produces no score, so both are required. A tolerance of <strong>0</strong> means the target
+      itself is the threshold — it is a real answer, not a blank.</p>
+    </div>
+    <div class="form-grid-2">
+      <div class="form-group"><label class="form-label" for="cf-direction">Direction *</label>
+        <select class="form-select" id="cf-direction" onchange="cpFormToggleRange()">
+          ${[['','— Choose —'],['higher_better','Higher is better'],['lower_better','Lower is better'],['range','Within a band']]
+            .map(([v,l])=>`<option value="${v}" ${cp?.direction===v?'selected':''}>${l}</option>`).join('')}
+        </select></div>
+      <div class="form-group"><label class="form-label" for="cf-tolerance">Tolerance % *</label>
+        <input class="form-input" type="number" step="any" min="0" id="cf-tolerance"
+          value="${cp?.tolerance_pct!=null?cp.tolerance_pct:''}" placeholder="no default — enter a value"></div>
+    </div>
+    <div class="form-grid-2" id="cf-target-row">
+      <div class="form-group"><label class="form-label" for="cf-target-val">Numeric target *</label>
+        <input class="form-input" type="number" step="any" id="cf-target-val" value="${cp?.target_val!=null?cp.target_val:''}"></div>
+      <div class="form-group"><label class="form-label" for="cf-unit">Unit</label>
+        <select class="form-select" id="cf-unit">
+          ${['','%','Days','Hours','Count','Nos','Trips','Tons'].map(u=>`<option value="${u}" ${(cp?.unit||'')===u?'selected':''}>${u||'— None —'}</option>`).join('')}
+        </select></div>
+    </div>
+    <div class="form-grid-2 hidden" id="cf-range-row">
+      <div class="form-group"><label class="form-label" for="cf-min">Minimum *</label>
+        <input class="form-input" type="number" step="any" id="cf-min" value="${cp?.min_val!=null?cp.min_val:''}"></div>
+      <div class="form-group"><label class="form-label" for="cf-max">Maximum *</label>
+        <input class="form-input" type="number" step="any" id="cf-max" value="${cp?.max_val!=null?cp.max_val:''}"></div>
+    </div>
+    <div class="form-grid-2">
+      <div class="form-group"><label class="form-label" for="cf-weight">Weight in its MP</label>
+        <input class="form-input" type="number" step="any" min="0" id="cf-weight" value="${cp?.weight!=null?cp.weight:''}"
+          placeholder="leave blank for an equal share"></div>
+      <div class="form-group"><label class="form-label" for="cf-metric-type">Metric type</label>
+        <select class="form-select" id="cf-metric-type">
+          ${['','percentage','count','duration','ratio'].map(m=>`<option value="${m}" ${(cp?.metric_type||'')===m?'selected':''}>${m||'— None —'}</option>`).join('')}
+        </select></div>
+    </div>
+    <p class="text-xxs text-muted">The weights of every CP under one MP must total 100. Leave them all blank for an
+    equal split; once one carries a weight they all need one.</p>`,
     [{label:cp?'Save Changes':'Create CP',cls:'btn-primary',fn:async()=>{
+      const num = id => { const v=q(id).value.trim(); return v===''?null:+v }
       const d={ref:q('#cf-ref').value,title:q('#cf-title').value,target:q('#cf-target').value,
         freq:q('#cf-freq').value,source:q('#cf-source').value,mp_id:q('#cf-mp').value,
-        owner_ids:getOwnerPicked('cf-owners')}
+        owner_ids:getOwnerPicked('cf-owners'),
+        direction:q('#cf-direction').value, tolerance_pct:num('#cf-tolerance'),
+        target_val:num('#cf-target-val'), min_val:num('#cf-min'), max_val:num('#cf-max'),
+        unit:q('#cf-unit').value, weight:num('#cf-weight'), metric_type:q('#cf-metric-type').value}
       if(!d.ref||!d.title){toast('Ref and title required','error');return}
       if(cp){d.id=cp.id;await api.put(`/api/cps/${cp.id}`,d)}else await api.post('/api/cps',d)
       toast(cp?'CP updated':'CP created','ok');closeModal();await loadAll()
     }}],true
   )
+  cpFormToggleRange()
+}
+function cpFormToggleRange(){
+  const isRange = q('#cf-direction')?.value === 'range'
+  q('#cf-range-row')?.classList.toggle('hidden', !isRange)
+  q('#cf-target-row')?.classList.toggle('hidden', isRange)
 }
 async function delCP(id){if(!confirm('Delete this Checking Point? Its past results are kept and an admin can Restore it.'))return;try{await api.del(`/api/cps/${id}`);toast('Deleted (can be restored)');await loadAll()}catch(e){showErr(e)}}
 async function uploadCPExcel(input){
@@ -2934,8 +3012,11 @@ function openPerfForm(id){
       <p class="text-xs text-muted">Percentages auto-calculated: <span id="pct-c-preview" style="color:var(--green);font-weight:700"></span> compliant · <span id="pct-nc-preview" style="color:var(--red)"></span> NC</p>
     </div>
     <div class="form-grid-3">
-      <div class="form-group"><label class="form-label">Target Value</label><input class="form-input" type="number" step="0.1" id="pf-tgt-in" value="${rec?.target_val||0}"></div>
-      <div class="form-group"><label class="form-label">Actual Value</label><input class="form-input" type="number" step="0.1" id="pf-act-in" value="${rec?.actual_val||0}"></div>
+      <div class="form-group"><label class="form-label">Target (from the CP)</label>
+        <input class="form-input" id="pf-tgt-in" readonly style="background:var(--bg-2)"
+          value="${rec?.target_val!=null?rec.target_val:''}"
+          title="The target belongs to the CP, not to one record. Change it in Master Setup."></div>
+      <div class="form-group"><label class="form-label">Actual Value</label><input class="form-input" type="number" step="any" id="pf-act-in" value="${rec?.actual_val!=null?rec.actual_val:''}" placeholder="blank = not measured"></div>
       <div class="form-group"><label class="form-label">Unit</label>
         <select class="form-select" id="pf-unit-in">${UNITS.map(u=>`<option ${rec?.unit===u?'selected':''}>${u}</option>`).join('')}</select></div>
     </div>
@@ -2967,7 +3048,9 @@ function openPerfForm(id){
       const d={fy:q('#pf-fy-in').value, bs_month:q('#pf-mo-in').value,
         emp_code:ec, mp_ref:q('#pf-mp-in').value, cp_ref:q('#pf-cp-in').value,
         metric:q('#pf-metric-in').value, total:tot, compliant:comp, non_compliant:nc,
-        target_val:+q('#pf-tgt-in').value, actual_val:+q('#pf-act-in').value,
+        // no target_val: the CP owns the target, and sending one per record was a
+        // second place it could differ from the CP it is scored against
+        actual_val: q('#pf-act-in').value===''?null:+q('#pf-act-in').value,
         unit:q('#pf-unit-in').value, notes:q('#pf-notes-in').value,
         sector_code:  q('#pf-sec-in')?.value  || autoSec2,
         location_code:q('#pf-loc-in')?.value  || autoLoc2}
@@ -3018,8 +3101,10 @@ async function uploadPerfSimple(input) {
 
 
 // ── QUICK PERF ENTRY (dual-mode) ─────────────────────────────────────────
-let _qMode = 'count'; // 'count' | 'percent'
-let _qFY = ''; let _qMonth = '';
+// One period for both entry forms. The inline panel kept its own copy on
+// `window` while the modal used these, so the two save paths could disagree
+// about which month was being filed (N3).
+let _qFY = '', _qMonth = '', _qQ = '';
 
 // ── INLINE QUICK ENTRY TAB ───────────────────────────────────────────────
 // Renders a persistent inline form (not modal) for daily perf entry.
@@ -3031,11 +3116,7 @@ function renderQuickEntryTab(){
   const today = typeof todayISO==='function' ? todayISO() : new Date().toISOString().slice(0,10)
   if(typeof fyFromDate==='function'){
     fyFromDate(today).then(function(fyData){
-      if(fyData){
-        window._qFY=fyData.fy; window._qMonth=fyData.bs_month; window._qQ=fyData.quarter||''
-        var s=function(id,v){var el=document.getElementById(id);if(el)el.value=v}
-        s('qe-fy',window._qFY); s('qe-month',window._qMonth)
-      }
+      if(fyData) qeSetPeriod(fyData)
     })
   }
 }
@@ -3146,7 +3227,7 @@ function renderQuickEntry(){
     + '<select id="qe-mp" class="form-select" onchange="qeInlineFilterCPs()">'
     + '<option value="">— All MPs —</option>'+mpOpts+'</select></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">Checking Point *</label>'
-    + '<select id="qe-cp" class="form-select" onchange="qeInlineLoadTarget();qePreview()">'
+    + '<select id="qe-cp" class="form-select" onchange="qeShowTarget();qePreview()">'
     + '<option value="">— Select CP —</option>'+cpOpts+'</select></div>'
     + '</div>'
 
@@ -3163,16 +3244,23 @@ function renderQuickEntry(){
     + '<select id="qe-unit" class="form-select">'+unitOpts+'</select></div>'
     + '</div>'
 
+    // The value the score is measured from. This form used to send none, so every
+    // entry made here was scored against nothing (D1).
+    + '<div style="display:grid;grid-template-columns:1fr 2fr;gap:12px;margin-bottom:14px">'
+    + '<div class="form-group" style="margin:0"><label class="form-label">Actual value *</label>'
+    + '<input type="number" step="any" id="qe-actual" class="form-input" placeholder="e.g. 96.5"></div>'
+    + '<div class="form-group" style="margin:0"><label class="form-label">How this is scored</label>'
+    + '<input type="text" id="qe-status" class="form-input" readonly style="font-weight:700;background:#F8F8F8;color:#666"></div>'
+    + '</div>'
+
     // Row 5: Auto-calc
-    + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:12px;margin-bottom:14px">'
+    + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:14px">'
     + '<div class="form-group" style="margin:0"><label class="form-label">% Compliant</label>'
     + '<input type="text" id="qe-pct-c" class="form-input" readonly style="background:#f0fdf4;color:#16a34a;font-weight:700;text-align:center"></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">&#10007; Non-Compliant</label>'
     + '<input type="text" id="qe-nc" class="form-input" readonly style="background:#fff0f0;color:#ed1c24;text-align:center"></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">% NC</label>'
     + '<input type="text" id="qe-pct-nc" class="form-input" readonly style="background:#fff0f0;color:#ed1c24;text-align:center"></div>'
-    + '<div class="form-group" style="margin:0"><label class="form-label">Status</label>'
-    + '<input type="text" id="qe-status" class="form-input" readonly style="font-weight:700;text-align:center"></div>'
     + '</div>'
 
     // Row 6: Metric + Notes
@@ -3187,7 +3275,7 @@ function renderQuickEntry(){
     + '<div id="qe-lock" class="info-box hidden" role="status" style="margin-bottom:12px;border-color:#fcd34d;background:#fffbeb;color:#78350f;font-weight:600"></div>'
     + '<div id="qe-preview" aria-live="polite" style="font-size:12px;font-weight:700;margin-bottom:12px;color:var(--text)"></div>'
     + '<div style="display:flex;gap:10px;align-items:center">'
-    + '<button class="btn btn-primary" id="qe-save-btn"'+saveDisabled+' onclick="qeInlineSave()">&#128190; Add entry</button>'
+    + '<button class="btn btn-primary" id="qe-save-btn"'+saveDisabled+' onclick="qeSubmit(false)">&#128190; Add entry</button>'
     + (hasCap('perf.edit') ? '<button class="btn btn-ghost" onclick="qeInlineReplace()">&#9998; Correct total (replace)</button>' : '')
     + '<button class="btn btn-ghost btn-sm" onclick="qeInlineClear()">&#10005; Clear Form</button>'
     + '<div id="qe-inline-msg" style="font-size:12px;font-weight:700;margin-left:8px"></div>'
@@ -3233,86 +3321,91 @@ function qeInlineFilterCPs(){
     }).join('')
 }
 
-function qeInlineLoadTarget(){
+// Both entry forms had their own copy of this, each showing only the free-text
+// target. It now shows the rule the score is actually computed from (policy 3.1)
+// and says so plainly when the CP has no tolerance, because then there is no
+// score at all (3.2) and the person filing deserves to know before they file.
+function qeShowTarget(){
   const ref = q('#qe-cp')?.value
   const cp  = (S.cps||[]).find(function(c){ return c.ref===ref })
   const box = q('#qe-target-info')
   if(!box) return
-  if(cp && cp.target){
-    box.classList.remove('hidden')
-    box.innerHTML = `Target for <strong>${esc(ref)}</strong>: <strong style="color:#ED1C24">${esc(cp.target)}</strong>`
-  } else {
-    box.classList.add('hidden')
-  }
+  if(!cp){ box.classList.add('hidden'); return }
+  box.classList.remove('hidden')
+  const unitEl = q('#qe-unit')
+  if(unitEl && cp.unit) unitEl.value = cp.unit
+  box.innerHTML = `<p>${scoringRuleHtml(cp)}${cp.target?` <span class="text-xxs text-muted">(as written: ${esc(cp.target)})</span>`:''}</p>`
 }
 
 function qeInlineClear(){
-  const ids = ['qe-total','qe-valb','qe-nc','qe-pct-c','qe-pct-nc','qe-status','qe-metric','qe-notes']
+  const ids = ['qe-total','qe-valb','qe-actual','qe-nc','qe-pct-c','qe-pct-nc','qe-status','qe-metric','qe-notes']
   ids.forEach(function(id){ const el=q('#'+id); if(el) el.value='' })
   const box = q('#qe-target-info'); if(box) box.classList.add('hidden')
   const msg = q('#qe-inline-msg'); if(msg) msg.textContent=''
 }
 
-async function qeInlineSave(){
-  const dateEl   = document.getElementById('qe-date')
-  const empEl    = document.getElementById('qe-emp')
-  const cpEl     = document.getElementById('qe-cp')
-  const mpEl     = document.getElementById('qe-mp')
-  const totalEl  = document.getElementById('qe-total')
-  const valbEl   = document.getElementById('qe-valb')
-  const unitEl   = document.getElementById('qe-unit')
-  const metricEl = document.getElementById('qe-metric')
-  const notesEl  = document.getElementById('qe-notes')
-  const msgEl    = document.getElementById('qe-inline-msg')
+// N3: one save path. There were two, reading overlapping element ids and
+// sending different payloads — the inline panel sent no actual value at all, so
+// every entry it made was scored against nothing (D1, the UI side of it).
+async function qeSubmit(overwrite) {
+  const val = id => { const el = document.getElementById(id); return el ? el.value : '' }
+  const date = val('qe-date'), empCode = val('qe-emp'), cpRef = val('qe-cp')
+  const msgEl = document.getElementById('qe-inline-msg')
+  const say = (text, colour) => { if (msgEl) { msgEl.textContent = text; msgEl.style.color = colour } }
 
-  const date     = dateEl  ? dateEl.value  : ''
-  const empCode  = empEl   ? empEl.value   : ''
-  const cpRef    = cpEl    ? cpEl.value    : ''
-  const mpRef    = mpEl    ? mpEl.value    : ''
-  const unit     = unitEl  ? unitEl.value  : '%'
-  const metric   = metricEl? metricEl.value: ''
-  const notes    = notesEl ? notesEl.value : ''
-  const total    = parseInt(totalEl ? totalEl.value : 0) || 0
-  const compliant= parseInt(valbEl  ? valbEl.value  : 0) || 0
+  if (!date || !empCode || !cpRef) { toast('Fill Date, Employee and CP', 'err'); return }
+  const total = parseInt(val('qe-total')) || 0
+  if (total <= 0) { toast('Total must be greater than 0', 'err'); return }
 
-  if(!date||!empCode||!cpRef){ toast('Fill Date, Employee and CP','err'); return }
-  if(total<=0){ toast('Total must be > 0','err'); return }
+  // The actual is what the CP is scored against (policy 3.1); without it the
+  // result is stored as submitted but unscored, so the form asks for it.
+  const actualRaw = val('qe-actual')
+  if (actualRaw === '') { toast('Enter the actual value achieved — it is what the score is measured from', 'err'); return }
+  const actual_val = parseFloat(actualRaw)
+  if (isNaN(actual_val)) { toast('Actual value must be a number', 'err'); return }
 
-  // If FY not yet detected, auto-detect now before saving
-  if(!window._qFY && date){
-    try {
-      const fyData = await fyFromDate(date)
-      if(fyData){ window._qFY=fyData.fy; window._qMonth=fyData.bs_month }
-    } catch(e){}
+  if (!_qFY && date) { const d = await fyFromDate(date); if (d) qeSetPeriod(d) }
+  if (!_qFY) { toast('FY not detected — check the date', 'err'); return }
+
+  const status_override = val('qe-status-override')
+  if (status_override && !hasCap('perf.edit')) {
+    toast('A C/NC/NA override is a correction. ' + needs('perf.edit'), 'err'); return
   }
-  if(!window._qFY){ toast('FY not detected — check date','err'); return }
-
-  const pct_c = total>0 ? +(compliant/total*100).toFixed(1) : 0
-  const body = {
-    date, emp_code:empCode, cp_ref:cpRef, mp_ref:mpRef,
-    total, compliant, pct_achieved:pct_c, unit, metric, notes,
-    mode:'count', overwrite: !!window._qReplace, reason: window._qReason||''
+  if (status_override) overwrite = true
+  let reason = window._qReason || ''
+  if (overwrite && !reason) {
+    reason = prompt('Reason for this correction (required):') || ''
+    if (!reason.trim()) { toast('A reason is required for a correction', 'err'); return }
   }
   window._qReplace = false; window._qReason = ''
 
-  if(msgEl){ msgEl.textContent='Saving…'; msgEl.style.color='var(--muted)' }
+  const compliant = parseInt(val('qe-valb')) || 0
+  const body = {
+    date, emp_code: empCode, cp_ref: cpRef, mp_ref: val('qe-mp'),
+    total, compliant, mode: 'count',
+    pct_achieved: total > 0 ? +(compliant / total * 100).toFixed(1) : 0,
+    actual_val, unit: val('qe-unit'), metric: val('qe-metric'), notes: val('qe-notes'),
+    status_override, overwrite: !!overwrite, reason
+  }
 
+  say('Saving…', 'var(--muted)')
   try {
-    const r    = await apiFetch('/api/perf/quick',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
-    const data = await r.json()
-    if(data.error){ toast(data.error,'err'); if(msgEl){msgEl.textContent='⚠ '+data.error;msgEl.style.color='var(--red)'} return }
-    const msg = (data.replaced ? '✓ Corrected — ' : data.accumulated ? '✓ Added — month total now '+data.total+' — ' : '✓ Saved — ')
-      + data.bs_month+' '+data.fy+' | '+data.pct_compliant+'% compliant'
-    toast(msg,'ok')
-    if(msgEl){ msgEl.textContent=msg; msgEl.style.color='var(--green)' }
+    const data = await api.post('/api/perf/quick', body)
+    const scored = data.score_pct != null ? `scored ${data.score_pct}%`
+      : data.not_scored === 'tolerance_unset' ? 'not scored — this CP has no tolerance set'
+      : data.not_scored ? `not scored (${data.not_scored})` : 'not scored'
+    const msg = (data.replaced ? '✓ Corrected' : data.accumulated ? `✓ Added — month total now ${data.total}`
+                 : '✓ Saved') + ` — ${data.bs_month} ${data.fy} · ${data.status} · ${scored}`
+    toast(msg, 'ok')
+    say(msg, data.score_pct != null ? 'var(--green)' : 'var(--amber)')
     qeInlineClear()
+    closeModal()
     await loadAll()
-    // Re-render into the correct container based on current tab
-    if(S.currentTab==='entry') renderQuickEntryTab()
-    else { S.dataSub='quickentry'; renderData() }
-  } catch(e){
-    toast('Save failed: '+e.message,'err')
-    if(msgEl){ msgEl.textContent='⚠ '+e.message; msgEl.style.color='var(--red)' }
+    if (S.currentTab === 'entry') renderQuickEntryTab()
+    else if (S.currentTab === 'data') { S.dataSub = 'quickentry'; renderData() }
+  } catch (e) {
+    toast(e.message, 'err')
+    say('⚠ ' + e.message, 'var(--red)')
   }
 }
 
@@ -3376,7 +3469,7 @@ async function openQuickEntry() {
       </div>
       <div class="form-group">
         <label class="form-label">Checking Point (CP) *</label>
-        <select id="qe-cp" class="form-select" onchange="qeLoadTarget()">
+        <select id="qe-cp" class="form-select" onchange="qeShowTarget()">
           <option value="">— Select CP —</option>${cpOpts}
         </select>
       </div>
@@ -3418,9 +3511,13 @@ async function openQuickEntry() {
       </div>
     </div>
 
-    <div style="display:grid;grid-template-columns:1fr 2fr;gap:10px;margin-bottom:6px">
+    <div style="display:grid;grid-template-columns:1fr 1fr 2fr;gap:10px;margin-bottom:6px">
       <div class="form-group">
-        <label class="form-label">Status (Auto)</label>
+        <label class="form-label">Actual value *</label>
+        <input type="number" step="any" id="qe-actual" class="form-input" placeholder="e.g. 96.5">
+      </div>
+      <div class="form-group">
+        <label class="form-label">How this is scored</label>
         <input type="text" id="qe-status" class="form-input" readonly style="background:#F8F8F8;font-weight:700;text-align:center">
       </div>
       <div class="form-group">
@@ -3429,31 +3526,10 @@ async function openQuickEntry() {
       </div>
     </div>
   `, [
-    {label:'💾 Save Entry', cls:'btn-primary', fn: ()=>qeSave()},
+    {label:'💾 Save Entry', cls:'btn-primary', fn: ()=>qeSubmit(false)},
   ], true);
 }
 
-
-function qeSetMode(mode) {
-  _qMode = mode;
-  const isCount = mode === 'count';
-  $('qe-btn-count').className = isCount ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm';
-  $('qe-btn-pct').className   = isCount ? 'btn btn-ghost btn-sm'   : 'btn btn-primary btn-sm';
-  $('qe-lbl-b').textContent   = isCount ? 'Compliant / On-Time *'  : '% Achieved (0–100) *';
-  $('qe-valb').placeholder    = isCount ? 'e.g. 240'               : 'e.g. 96.5';
-  $('qe-mode-hint').textContent = isCount
-    ? 'Count Mode: enter total done + how many were on-time/compliant'
-    : 'Percent Mode: enter total done + overall % achieved';
-  qeAutoCalc();
-}
-
-async function qeUpdateFY(dateVal) {
-  const d = await fyFromDate(dateVal);
-  if (d) {
-    _qFY = d.fy; _qMonth = d.bs_month;
-    $('qe-fy-pill').textContent = `FY: ${d.fy} | ${d.bs_month} | ${d.quarter}`;
-  }
-}
 
 function qeFilterMPs() {
   document.getElementById("qe-cp") && (document.getElementById("qe-cp").value = "");
@@ -3475,28 +3551,19 @@ function qeFilterCPs() {
   window._qPayload = null;
 }
 
-function qeLoadTarget() {
-  const ref = $('qe-cp').value;
-  const cp  = S.cps.find(c => c.ref === ref);
-  const box = $('qe-target-info');
-  if (cp && cp.target) {
-    box.classList.remove('hidden');
-    box.innerHTML = `<p>Target for <strong>${esc(ref)}</strong>: 
-      <strong style="color:#ED1C24">${esc(cp.target)}</strong> — enter the actual value achieved</p>`;
-  } else {
-    box.classList.add('hidden');
-  }
+// N4: qeUpdateFY was defined twice and the second definition silently replaced
+// the first, so whichever fields the other one filled were never updated.
+function qeSetPeriod(d) {
+  _qFY = d.fy; _qMonth = d.bs_month; _qQ = d.quarter || ''
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v }
+  set('qe-fy', _qFY); set('qe-month', _qMonth); set('qe-q', _qQ)
+  const pill = document.getElementById('qe-fy-pill')
+  if (pill) pill.textContent = `FY: ${_qFY} | ${_qMonth} | ${_qQ}`
 }
 
 async function qeUpdateFY(dateStr) {
-  const fyData = await fyFromDate(dateStr)
-  if (fyData) {
-    _qFY = fyData.fy; _qMonth = fyData.bs_month; _qQ = fyData.quarter || ''
-    const setVal = (id, v) => { const el = document.getElementById(id); if(el) el.value = v }
-    setVal('qe-fy',    _qFY)
-    setVal('qe-month', _qMonth)
-    setVal('qe-q',     _qQ)
-  }
+  const d = await fyFromDate(dateStr)
+  if (d) qeSetPeriod(d)
 }
 
 function qeAutoCalc() {
@@ -3511,104 +3578,20 @@ function qeAutoCalc() {
   setVal('qe-pct-c',  pctC  ? pctC  + '%' : '')
   setVal('qe-pct-nc', pctNC ? pctNC + '%' : '')
 
-  // The counts above are arithmetic on what was typed. The status is not: it is the
-  // scoring policy's to decide, from the CP's own direction, target and tolerance,
-  // and a CP with no tolerance set has no status at all (MPCP_SCORING_POLICY.md 3.2).
-  // The browser used to guess it with a hardcoded >= 95. It no longer guesses.
-  setVal('qe-status', '')
+  // The counts above are arithmetic on what was typed. The status is not: the CP's
+  // own direction, target and tolerance decide it (policy 3.1), and a CP with no
+  // tolerance has no status at all (3.2). The browser used to guess it with a
+  // hardcoded >= 95 and a direction read off the unit string; it no longer guesses,
+  // it states the rule the server will apply.
+  const cp = (S.cps||[]).find(c => c.ref === (document.getElementById('qe-cp')||{}).value)
   const sEl = document.getElementById('qe-status')
   if (sEl) {
-    sEl.placeholder = total > 0 ? 'set when saved' : ''
-    sEl.style.background = '#F8F8F8'
-    sEl.style.color = '#666'
+    sEl.value = !cp ? '' : cp.tolerance_pct == null ? 'no tolerance set — will not be scored'
+      : `${DIRECTION_LABEL[cp.direction]||'?'} vs ${cp.target_val}${cp.unit||''} ±${cp.tolerance_pct}%`
   }
 }
 
 
-async function qeSave(overwrite = false) {
-  const date            = q('#qe-date')?.value;
-  const empCode         = q('#qe-emp')?.value;
-  const cpRef           = q('#qe-cp')?.value;
-  const mp_ref          = q('#qe-mp')?.value          || '';
-  const metric          = q('#qe-metric')?.value       || '';
-  const status_override = q('#qe-status-override')?.value || '';
-  const actual_val      = parseFloat(q('#qe-actual')?.value || 0);
-  const target_val      = parseFloat(q('#qe-tgt')?.value    || 0);
-  const unit            = q('#qe-unit')?.value         || '%';
-  const notes           = q('#qe-notes')?.value        || '';
-  if (!date || !empCode || !cpRef) { toast('Fill Date, Employee and CP', 'err'); return; }
-  if (!_qFY)                       { toast('FY not detected — check date', 'err'); return; }
-  // Compute payload from fields directly if not set
-  const _total    = parseInt(document.getElementById('qe-total')?.value || 0)
-  const _compliant= parseInt(document.getElementById('qe-valb')?.value  || 0)
-  if (_total <= 0) { toast('Enter Total count (must be > 0)', 'err'); return; }
-  if (!window._qPayload) {
-    window._qPayload = { total: _total, compliant: _compliant, pct_c: _total > 0 ? +(_compliant/_total*100).toFixed(1) : 0 }
-  }
-  const { total, compliant, pct_c } = window._qPayload;
-  if (status_override && !overwrite) {
-    if (!hasCap('perf.edit')) { toast('A C/NC/NA override is a correction. ' + needs('perf.edit'), 'err'); return; }
-    overwrite = true;
-  }
-  let reason = '';
-  if (overwrite) { reason = prompt('Reason for this correction (required):') || ''; if (!reason.trim()) { toast('A reason is required for a correction', 'err'); return; } }
-  const body = {
-    date, emp_code: empCode, cp_ref: cpRef, mp_ref,
-    total, compliant, mode: _qMode, pct_achieved: pct_c,
-    actual_val, target_val, unit, metric, status_override,
-    notes, overwrite, reason
-  };
-
-  const r    = await apiFetch('/api/perf/quick', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-  const data = await r.json();
-  if (data.error) { toast(data.error, 'err'); return; }
-  const _msg = data.accumulated
-    ? `✓ Accumulated — ${data.bs_month} ${data.fy} | Total: ${data.total} | ${data.compliant} compliant (${data.pct_compliant}%)`
-    : `✓ Saved — ${data.bs_month} ${data.fy} | ${data.pct_compliant}% compliant`
-  toast(_msg, 'ok');
-  closeModal();
-  if (data.accumulated) {
-    const idx = S.perf.findIndex(p => p.id === data.id);
-    if (idx !== -1) S.perf[idx] = data; else S.perf.push(data);
-  } else {
-    S.perf.push(data);
-  }
-  await loadAll();
-}
-
-function qeUpdateTarget() {
-  const sel = q('#qe-cp'); if (!sel) return
-  const opt = sel.options[sel.selectedIndex]
-  const tgt = opt ? opt.dataset.target : ''
-  const hint = q('#qe-target-hint')
-  if (tgt) {
-    hint.style.display = ''
-    hint.innerHTML = `Target for this CP: <strong>${esc(tgt)}</strong> — enter the actual value achieved`
-  } else { hint.style.display = 'none' }
-  qeUpdateStatus()
-}
-
-function qeUpdateStatus() {
-  const cp_ref = q('#qe-cp')?.value
-  const actual = parseFloat(q('#qe-actual')?.value)
-  const cp = S.cps.find(c => c.ref === cp_ref)
-  const prev = q('#qe-status-preview'); if (!prev) return
-  if (!cp || isNaN(actual)) { prev.textContent = '—'; prev.style.background = '#f1f5f9'; return }
-  const tgt_str = cp.target || ''
-  const tgt = parseFloat(tgt_str)
-  const is_lower_better = /day|hour|hr/i.test(tgt_str)
-  let status = 'NC'
-  if (!isNaN(tgt)) {
-    status = (is_lower_better ? actual <= tgt * 1.05 : actual >= tgt * 0.95) ? 'C' : 'NC'
-  }
-  prev.textContent = status === 'C' ? '✓ Compliant' : '✗ Non-Compliant'
-  prev.style.background = status === 'C' ? '#dcfce7' : '#fee2e2'
-  prev.style.color = status === 'C' ? '#15803d' : '#b91c1c'
-}
 async function uploadPerf(input){
   const fd=new FormData();fd.append('file',input.files[0])
   const msg=q('#upload-msg');msg.className='mb-16';msg.style.cssText='padding:12px 16px;border-radius:10px;font-size:12px;font-weight:600;background:#dbeafe;color:#1e40af;margin-bottom:16px'
@@ -3896,16 +3879,16 @@ async function loadExceptions() {
   body.innerHTML = '<p class="text-xs text-muted">Loading…</p>'
   try {
     const r = await api.get('/api/perf/exceptions?fy='+encodeURIComponent(S.currentFY))
-    if (!r.total_nc) { body.innerHTML = '<p class="text-xs text-muted italic" style="color:var(--green)">✅ No exceptions found for FY '+esc(S.currentFY)+'</p>'; return }
+    if (!r.exceptions.length) { body.innerHTML = '<p class="text-xs text-muted italic" style="color:var(--green)">✅ Nothing non-compliant and nothing unfiled for FY '+esc(S.currentFY)+'</p>'; return }
     const repeats = Object.entries(r.repeat_failures||{}).sort((a,b)=>b[1]-a[1])
     let html = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px">
       <div style="background:#fee2e2;border-radius:10px;padding:14px">
         <div style="font-size:28px;font-weight:900;font-family:'Syne',sans-serif;color:var(--red)">${r.total_nc}</div>
-        <div class="text-xs text-muted">Non-compliant records this FY</div>
+        <div class="text-xs text-muted">Non-compliant results this FY</div>
       </div>
       <div style="background:#fef3c7;border-radius:10px;padding:14px">
-        <div style="font-size:28px;font-weight:900;font-family:'Syne',sans-serif;color:var(--amber)">${repeats.length}</div>
-        <div class="text-xs text-muted">CPs with repeat failures</div>
+        <div style="font-size:28px;font-weight:900;font-family:'Syne',sans-serif;color:var(--amber)">${r.total_missing}</div>
+        <div class="text-xs text-muted" title="Expected results that were never submitted (policy 3.3)">Months never filed</div>
       </div>
     </div>`
     if(repeats.length) {
@@ -3915,23 +3898,27 @@ async function loadExceptions() {
       </div>`
     }
     html += `<div class="tbl-wrap"><table>
-      <thead><tr><th>Date</th><th>Employee</th><th>CP Ref</th><th>Target</th><th>Actual</th><th>Gap</th><th>Remarks</th></tr></thead>
+      <thead><tr><th>Month</th><th>Employee</th><th>CP Ref</th><th>Target</th><th>Actual</th><th>Gap</th><th>Score</th></tr></thead>
       <tbody>${r.exceptions.slice(0,30).map(e=>{
-        const gap = e.target_val ? (e.actual_val - e.target_val).toFixed(2) : '—'
-        const is_lb = /day|hour/i.test(e.unit||'')
-        const gapColor = is_lb ? (parseFloat(gap)>0?'var(--red)':'var(--green)') : (parseFloat(gap)<0?'var(--red)':'var(--green)')
-        return `<tr>
-          <td class="text-xs text-muted">${esc(e.recorded_date||e.bs_month)}</td>
+        // the gap's sign is read against the CP's own direction, not guessed from
+        // the unit string the way this screen used to (policy 3.1)
+        const gap = (e.target_val!=null && e.actual_val!=null) ? +(e.actual_val - e.target_val).toFixed(2) : null
+        const gapColor = gap==null ? 'var(--muted)'
+          : e.direction==='lower_better' ? (gap>0?'var(--red)':'var(--green)')
+          : (gap<0?'var(--red)':'var(--green)')
+        const missing = e.status==='MISSING'
+        return `<tr${missing?' style="background:#fffbeb"':''}>
+          <td class="text-xs text-muted">${esc(e.bs_month||'')}</td>
           <td class="font-bold">${esc(e.emp_name||e.emp_code)}</td>
           <td><span class="ref-badge ref-badge-blue">${esc(e.cp_ref)}</span></td>
-          <td class="text-xs">${e.target_val||'—'} ${esc(e.unit||'')}</td>
-          <td style="font-weight:700;color:var(--red)">${e.actual_val}</td>
-          <td style="color:${gapColor};font-weight:700">${gap}</td>
-          <td class="text-xs text-muted">${esc(e.remarks||'—')}</td>
+          <td class="text-xs">${e.target_val!=null?e.target_val:'—'} ${esc(e.unit||'')}</td>
+          <td style="font-weight:700;color:var(--red)">${missing?'<span class="text-xs text-muted">never filed</span>':(e.actual_val!=null?e.actual_val:'—')}</td>
+          <td style="color:${gapColor};font-weight:700">${gap!=null?gap:'—'}</td>
+          <td>${missing?'<span class="badge badge-amber text-xxs">&#8856; missing</span>':pctBadge(e.score_pct)}</td>
         </tr>`
       }).join('')}
       </tbody></table></div>
-    ${r.total_nc>30?`<p class="text-xs text-muted mt-8">Showing 30 of ${r.total_nc} exceptions.</p>`:''}`
+    ${r.exceptions.length>30?`<p class="text-xs text-muted mt-8">Showing 30 of ${r.exceptions.length}.</p>`:''}`
     body.innerHTML = html
   } catch(err) {
     body.innerHTML = '<p class="text-xs text-muted">Could not load exceptions: '+err.message+'</p>'
@@ -5858,10 +5845,13 @@ function _renderCreatorNodes(nodes, path, depth){
     if(n.kind==='cp'){
       const hasTarget = n.targetVal && String(n.targetVal).trim()
       const hasOwner  = n.ownerCode && n.ownerCode.trim()
-      const ready = hasTarget && hasOwner
-      perfBadge = `<span class="perf-badge" title="Perf ready: target + owner set" style="font-size:9px;padding:1px 5px;border-radius:4px;
+      // scoreable means publishable: without a direction and a tolerance the CP
+      // would be created and then report nothing at all (policy 3.2)
+      const scoreable = !!n.direction && n.tolerance !== undefined && n.tolerance !== null && n.tolerance !== ''
+      const ready = hasTarget && hasOwner && scoreable
+      perfBadge = `<span class="perf-badge" title="Ready to publish: numeric target, owner, direction and tolerance" style="font-size:9px;padding:1px 5px;border-radius:4px;
         background:${ready?'#dcfce7':'#fef9c3'};color:${ready?'#15803d':'#854d0e'}">
-        ${ready ? '✓ Perf Ready' : '⚠ Incomplete'}</span>`
+        ${ready ? '✓ Perf Ready' : (scoreable ? '⚠ Incomplete' : '⚠ Not scoreable')}</span>`
     }
 
     html += `<div style="margin-left:${indent}px;border-left:2px solid ${kindColor}22;${closed?'opacity:.5':''}background:${bgColor}" class="creator-row" data-id="${n.id}">`
@@ -5896,6 +5886,21 @@ function _renderCreatorNodes(nodes, path, depth){
       // Report source
       html += `<input class="form-input" style="width:90px;height:28px;font-size:11px" placeholder="Report source"
         value="${esc(n.source||'')}" onchange="creatorSet('${n.id}','source',this.value)">`
+      // A published CP must be scoreable: direction and tolerance, per policy 3.1/3.2
+      html += `<select class="form-select" style="width:95px;height:28px;font-size:11px"
+        title="Which way is better? A CP cannot be scored without this."
+        onchange="creatorSet('${n.id}','direction',this.value)">`
+      html += [['','Direction…'],['higher_better','Higher ↑'],['lower_better','Lower ↓'],['range','In band']]
+        .map(function(o){ return '<option value="'+o[0]+'"'+(o[0]===(n.direction||'')?' selected':'')+'>'+o[1]+'</option>' }).join('')
+      html += `</select>`
+      html += `<input class="form-input" style="width:70px;height:28px;font-size:11px" type="number" step="any" min="0"
+        title="Tolerance %. There is no default; 0 means the target itself is the threshold."
+        placeholder="Tol %" value="${n.tolerance!=null?esc(String(n.tolerance)):''}"
+        onchange="creatorSet('${n.id}','tolerance',this.value)">`
+      html += `<input class="form-input" style="width:65px;height:28px;font-size:11px" type="number" step="any" min="0"
+        title="Weight in its MP. Blank means an equal share; the CPs under one MP must total 100."
+        placeholder="Weight" value="${n.weight!=null?esc(String(n.weight)):''}"
+        onchange="creatorSet('${n.id}','weight',this.value)">`
       // HOD Delegation: show 'Delegate to' employee picker only for HOD (level=1)
       const isHOD = S.authUser && (S.authUser.level===1 || S.authUser.level==='1')
       if(isHOD){
@@ -5985,9 +5990,12 @@ function _flattenCreatorTree(){
                    children:n.children})
         walk(n.children, p, roleId, ref)
       } else if(n.kind==='cp'){
+        const num = v => (v === '' || v == null) ? null : +v
         flat.push({kind:'cp', ref:ref, text:n.text, uom:n.uom||'', target:target, freq:n.freq, status:n.status,
                    parent_mp_ref:parentMpRef, owner_code:n.ownerCode, owner_name:n.ownerName, source:n.source||'',
-               delegate_id:n.delegateId||'', delegate_name:n.delegateName||''})
+                   delegate_id:n.delegateId||'', delegate_name:n.delegateName||'',
+                   direction:n.direction||'', tolerance_pct:num(n.tolerance),
+                   target_val:num(n.targetVal), unit:n.unit||'', weight:num(n.weight)})
       }
     })
   }
@@ -6015,7 +6023,8 @@ function publishCreatorTree(){
   api.post('/api/mpcp/publish', {nodes: flat}).then(function(res){
     const c = res.created || {}
     toast('Published '+(c.mps||0)+' MP(s), '+(c.cps||0)+' CP(s) — check MPs / CPs tabs', 'ok')
-    if(res.errors && res.errors.length) console.warn('Publish warnings:', res.errors)
+    // a node the server refused is reported per node; showing it beats a console line
+    if(res.errors && res.errors.length) toast(res.errors.length+' node(s) not published: '+res.errors[0], 'err')
     // If HOD (level=1), also create cascade delegation links for CPs with delegateId set
     const isHOD = S.authUser && (S.authUser.level===1 || S.authUser.level==='1')
     if(isHOD){
@@ -7197,7 +7206,7 @@ async function qeInlineReplace(){
     <div class="form-group"><label class="form-label" for="qe-reason">Reason (required)</label><input class="form-input" id="qe-reason"></div>`,
     [{label:'Replace total', cls:'btn-primary', fn: async()=>{
       const reason=q('#qe-reason').value.trim(); if(!reason){ toast('A reason is required','err'); return }
-      window._qReplace=true; window._qReason=reason; closeModal(); await qeInlineSave()
+      window._qReason=reason; closeModal(); await qeSubmit(true)
     }}])
 }
 

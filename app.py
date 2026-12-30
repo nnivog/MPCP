@@ -17,7 +17,7 @@ import config as _config
 from database import core as dbcore, runner as migrations, backup as backups
 from services import audit_service, calendar_service as cal, permission_service as perm
 from services import submission_service as subs, assignment_service as asg
-from services import aggregation_service as aggs
+from services import aggregation_service as aggs, scoring_service as score
 from services.errors import ApiError, problem, from_exc
 
 try:
@@ -132,9 +132,6 @@ def ad_date_to_fy_and_month(dt):
 
 def uid():
     return ''.join(random.choices(string.ascii_lowercase + string.digits, k=8))
-
-
-calc_status = subs.calc_status
 
 
 def _upd_cache(db, fy):
@@ -939,6 +936,90 @@ def enrich_cp(c, db):
     r['owner_ids'] = [x['emp_id'] for x in db.execute("SELECT emp_id FROM cp_owners WHERE cp_id=?", (r['id'],))]
     return r
 
+
+_DIRECTIONS = ('higher_better', 'lower_better', 'range')
+_METRIC_TYPES = ('percentage', 'count', 'duration', 'ratio')
+_DEFN_FIELDS = ('metric_type', 'direction', 'target_val', 'min_val', 'max_val', 'unit',
+                'tolerance_pct', 'weight')
+
+
+def _cp_definition(d, old=None):
+    """The scored part of a CP, validated (policy 3.1). Returns the column values.
+
+    A CP cannot be saved without a direction and a tolerance: without them it
+    produces no score at all (3.2), so accepting one would be accepting a CP that
+    silently reports nothing. There is no default tolerance anywhere — OD-S1 (c)
+    chose per-CP only — so this refuses rather than filling one in.
+
+    On an edit, `old` supplies whatever the request leaves out, so a PUT that
+    changes only a title keeps the CP's definition; a PUT that explicitly blanks
+    the tolerance is still refused, because the saved CP must always have one.
+    """
+    if old is not None:
+        # only what the request leaves out: a field sent as null is a request to
+        # clear it, and clearing the tolerance is refused below like any other
+        d = {**{k: old[k] for k in _DEFN_FIELDS},
+             **{k: v for k, v in d.items() if k in _DEFN_FIELDS}}
+    direction = (str(d.get('direction') or '')).strip()
+    if not direction:
+        raise ApiError('direction_required', 'Choose whether a higher or a lower actual is '
+                       'better for this CP; the score cannot be computed without it',
+                       field='direction', allowed=list(_DIRECTIONS))
+    if direction not in _DIRECTIONS:
+        raise ApiError('bad_request', f"direction must be one of {', '.join(_DIRECTIONS)}",
+                       field='direction')
+    if d.get('tolerance_pct') in (None, ''):
+        raise ApiError('tolerance_required', 'Set this CP\'s tolerance. There is no default: a CP '
+                       'with no tolerance produces no score (scoring policy 3.2). Enter 0 if the '
+                       'target itself is the threshold.', field='tolerance_pct')
+    tol = _num(d.get('tolerance_pct'))
+    if tol < 0:
+        raise ApiError('bad_request', 'Tolerance cannot be negative', field='tolerance_pct')
+    target_val = _num(d.get('target_val'), None)
+    lo, hi = _num(d.get('min_val'), None), _num(d.get('max_val'), None)
+    if direction == 'range':
+        if lo is None or hi is None:
+            raise ApiError('bad_request', 'A range CP needs both a minimum and a maximum',
+                           field='min_val')
+        if lo > hi:
+            raise ApiError('bad_request', f'Minimum ({lo:g}) cannot exceed maximum ({hi:g})',
+                           field='min_val')
+    elif target_val is None:
+        raise ApiError('bad_request', 'Enter the numeric target this CP is scored against',
+                       field='target_val')
+    metric_type = (d.get('metric_type') or '').strip() or None
+    if metric_type and metric_type not in _METRIC_TYPES:
+        raise ApiError('bad_request', f"metric_type must be one of {', '.join(_METRIC_TYPES)}",
+                       field='metric_type')
+    weight = _num(d.get('weight'), None)
+    if weight is not None and weight < 0:
+        raise ApiError('bad_request', 'Weight cannot be negative', field='weight')
+    return {'metric_type': metric_type, 'direction': direction, 'target_val': target_val,
+            'min_val': lo, 'max_val': hi, 'unit': (d.get('unit') or '').strip() or None,
+            'tolerance_pct': tol, 'weight': weight}
+
+
+def _assert_mp_weights(db, mp_id, cp_id, cp_ref, weight):
+    """Every CP in an MP must carry a weight, and they must total 100 (OD-S3 a).
+
+    Checked against what the MP would hold after this save. The sum is named in
+    the error and never rescaled: 3.4 rejects auto-normalising, because silently
+    turning 60/60 into 50/50 changes two people's figures without telling anyone.
+    """
+    if not mp_id:
+        return
+    cps = [{'id': r['id'], 'ref': r['ref'], 'weight': r['weight']} for r in db.execute(
+        'SELECT id, ref, weight FROM cps WHERE mp_id=? AND deleted_at IS NULL AND id<>?', (mp_id, cp_id))]
+    cps.append({'id': cp_id, 'ref': cp_ref, 'weight': weight})
+    try:
+        score.check_weights(cps)
+    except score.PolicyError as e:
+        raise ApiError('weights_invalid', f'{e}. The CPs under this MP are '
+                       + ', '.join(f"{c['ref']}: {c['weight'] if c['weight'] is not None else 'unset'}"
+                                   for c in cps)
+                       + '. Adjust them so they total 100 (scoring policy 3.4).',
+                       field='weight', mp_id=mp_id)
+
 @app.route('/api/cps', methods=['GET','POST'])
 def cps_api():
     db = get_db()
@@ -954,8 +1035,13 @@ def cps_api():
     if db.execute('SELECT 1 FROM cps WHERE id=?', (cid,)).fetchone():
         raise ApiError('duplicate_key', f'CP id {cid} already exists; use PUT to edit it')
     assert_unique(db, 'cps', 'ref', d['ref'].strip())
-    db.execute("INSERT INTO cps(id,ref,title,target,freq,source,mp_id) VALUES(?,?,?,?,?,?,?)",
-               (cid,d['ref'].strip(),d['title'],d.get('target',''),d.get('freq','Daily'),d.get('source',''),d.get('mp_id','')))
+    defn = _cp_definition(d)
+    _assert_mp_weights(db, d.get('mp_id'), cid, d['ref'].strip(), defn['weight'])
+    db.execute("INSERT INTO cps(id,ref,title,target,freq,source,mp_id,metric_type,direction,target_val,"
+               "min_val,max_val,unit,tolerance_pct,weight) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (cid,d['ref'].strip(),d['title'],d.get('target',''),d.get('freq','Daily'),d.get('source',''),
+                d.get('mp_id',''),defn['metric_type'],defn['direction'],defn['target_val'],defn['min_val'],
+                defn['max_val'],defn['unit'],defn['tolerance_pct'],defn['weight']))
     _save_owners(db, 'cp', cid, d.get('owner_ids'))
     asg.snapshot(db, 'cp', cid, (current_user() or {}).get('username', ''), 'created')
     db.commit()
@@ -977,13 +1063,20 @@ def cp_api(cid):
     missing = validate_required(d, 'ref', 'title')
     if missing: return json_error(f"Missing: {', '.join(missing)}")
     assert_unique(db, 'cps', 'ref', d['ref'].strip(), exclude_id=cid)
-    db.execute("UPDATE cps SET ref=?,title=?,target=?,freq=?,source=?,mp_id=? WHERE id=?",
-               (d['ref'].strip(),d['title'],d.get('target',''),d.get('freq','Daily'),d.get('source',''),d.get('mp_id',''),cid))
+    defn = _cp_definition(d, old=old)
+    _assert_mp_weights(db, d.get('mp_id'), cid, d['ref'].strip(), defn['weight'])
+    db.execute("UPDATE cps SET ref=?,title=?,target=?,freq=?,source=?,mp_id=?,metric_type=?,direction=?,"
+               "target_val=?,min_val=?,max_val=?,unit=?,tolerance_pct=?,weight=? WHERE id=?",
+               (d['ref'].strip(),d['title'],d.get('target',''),d.get('freq','Daily'),d.get('source',''),
+                d.get('mp_id',''),defn['metric_type'],defn['direction'],defn['target_val'],defn['min_val'],
+                defn['max_val'],defn['unit'],defn['tolerance_pct'],defn['weight'],cid))
     if 'owner_ids' in d:
         _save_owners(db, 'cp', cid, d.get('owner_ids'))
     asg.snapshot(db, 'cp', cid, (current_user() or {}).get('username', ''), d.get('reason', 'edited'), before=old)
     db.commit()
-    log_audit('CP_UPDATE', 'cp', cid, _diff(old, d, [('ref','Ref'),('title','Title'),('target','Target'),('freq','Frequency'),('mp_id','MP')]) or 'CP updated',
+    log_audit('CP_UPDATE', 'cp', cid, _diff(old, dict(d, **defn), [('ref','Ref'),('title','Title'),('target','Target'),
+              ('freq','Frequency'),('mp_id','MP'),('direction','Direction'),('target_val','Target value'),
+              ('tolerance_pct','Tolerance %'),('weight','Weight')]) or 'CP updated',
               old=old, new=d, reason=d.get('reason', ''))
     return jsonify({'ok': True})
 
@@ -1003,9 +1096,12 @@ def import_cps_excel():
 @app.route('/api/cps/template_excel')
 def cp_excel_template():
     wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Checking Points"
-    ws.append(["Ref","Title","Target","Frequency","Source","MP_Ref","Owner_Codes"])
-    ws.append(["LM-VEH-1","Tracking of New Vehicles till arrival at border","100%","Monthly","Manual","HODL-1","EMP-002"])
-    ws.append(["LM-VEH-2-B","On time custom clearance within 3 days of CC memo","3 Days","Daily","System","HODL-1","EMP-002"])
+    ws.append(["Ref","Title","Target","Frequency","Source","MP_Ref","Owner_Codes",
+               "Direction","Target_Val","Unit","Tolerance_Pct","Weight","Metric_Type"])
+    ws.append(["LM-VEH-1","Tracking of New Vehicles till arrival at border","100%","Monthly","Manual","HODL-1","EMP-002",
+               "higher_better",100,"%",5,60,"percentage"])
+    ws.append(["LM-VEH-2-B","On time custom clearance within 3 days of CC memo","3 Days","Daily","System","HODL-1","EMP-002",
+               "lower_better",3,"Days",0,40,"duration"])
     out = io.BytesIO(); wb.save(out); out.seek(0)
     return send_file(out, mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                      as_attachment=True, download_name='CP_Template.xlsx')
@@ -1281,7 +1377,7 @@ def perf_api():
         db, current_user(), emp_id=d.get('emp_id') or (existing['emp_id'] if existing else None),
         emp_code=d.get('emp_code'), cp_id=d.get('cp_id'), cp_ref=d.get('cp_ref') or (existing['cp_ref'] if existing else None),
         date=d.get('date') or d.get('entry_date') or None, fy=d.get('fy'), bs_month=d.get('bs_month'),
-        total=d.get('total', 0), compliant=d.get('compliant', 0), actual_val=_num(d.get('actual_val')),
+        total=d.get('total', 0), compliant=d.get('compliant', 0), actual_val=_num(d.get('actual_val'), None),
         unit=d.get('unit'), notes=d.get('notes', ''), status_override=d.get('status') if mode == 'replace' else None,
         mode=mode, metric=d.get('metric'), reason=d.get('reason', ''), idem_key=key, idem_body=body,
         master_path=MASTER_DB, source='perf_api')
@@ -1326,7 +1422,7 @@ def perf_quick():
     res = subs.write_result(
         db, current_user(), emp_code=str(d['emp_code']).strip(), cp_ref=d['cp_ref'], date=d['date'],
         fy=d.get('fy') or None, bs_month=d.get('bs_month') or None, total=total, compliant=compliant,
-        actual_val=_num(d.get('actual_val')), unit=d.get('unit'), notes=d.get('notes', ''),
+        actual_val=_num(d.get('actual_val'), None), unit=d.get('unit'), notes=d.get('notes', ''),
         status_override=override or None, mode=mode, metric=d.get('metric'), reason=d.get('reason', ''),
         idem_key=key, idem_body=body, master_path=MASTER_DB, source='quick')
     if mode == 'add' and not res.get('replayed'):
@@ -1369,18 +1465,30 @@ def cascade_mpcp():
 
 @app.route('/api/perf/exceptions')
 def perf_exceptions():
-    db  = get_db()
-    fy  = request.args.get('fy', '')
-    q2  = "SELECT p.*, e.name as emp_name FROM perf p LEFT JOIN employees e ON p.emp_id=e.id WHERE p.status='NC'"
-    args= []
-    if fy: q2 += " AND p.fy=?"; args.append(fy)
-    rows = R(db.execute(q2 + " ORDER BY p.fy DESC,p.bs_month", args).fetchall())
+    """The results the scoring policy calls non-compliant, and the months nobody
+    filed. Phase 2c: scored here rather than selected on the stored perf.status,
+    which a later change to a CP's tolerance left stale until the next rescore.
+    Each row carries its CP's direction, so the screen no longer has to guess it
+    from the unit string — the guess the policy deleted."""
+    db = get_db()
+    fy = request.args.get('fy', '')
+    names = _emp_attr(db, 'SELECT id, name FROM employees')
+    rows = _scored_rows(db, [fy] if fy else _all_fys(db))
+    out = []
+    for r in sorted(rows, key=lambda r: (r.get('period_key') or ''), reverse=True):
+        if r.get('status') not in (score.NC, score.MISSING):
+            continue
+        out.append({k: r.get(k) for k in (
+            'id', 'fy', 'bs_month', 'period_key', 'emp_code', 'cp_ref', 'mp_ref', 'unit',
+            'actual_val', 'target_val', 'direction', 'achievement_pct', 'score_pct',
+            'status', 'reason')} | {'emp_name': names.get(r.get('emp_id'), ('',))[0]})
     repeat = {}
-    for r in rows:
-        cp = r.get('cp_ref','')
-        if cp: repeat[cp] = repeat.get(cp,0)+1
-    return jsonify({'total_nc': len(rows), 'exceptions': rows[:50],
-                    'repeat_failures': {k:v for k,v in repeat.items() if v>1}})
+    for r in out:
+        if r['cp_ref']:
+            repeat[r['cp_ref']] = repeat.get(r['cp_ref'], 0) + 1
+    nc = sum(1 for r in out if r['status'] == score.NC)
+    return jsonify({'total_nc': nc, 'total_missing': len(out) - nc, 'exceptions': out[:50],
+                    'repeat_failures': {k: v for k, v in repeat.items() if v > 1}})
 
 # ── MPCP CREATOR (outline-builder publish) ──────────────────────────────────
 @app.route('/api/mpcp/publish', methods=['POST'])
@@ -1451,17 +1559,25 @@ def mpcp_publish():
             mp_ref = n.get('parent_mp_ref','')
             mp_row = db.execute("SELECT id FROM mps WHERE ref=? AND deleted_at IS NULL", (mp_ref,)).fetchone()
             mp_id = mp_ref_to_id.get(mp_ref) or (mp_row['id'] if mp_row else '')
+            defn = _cp_definition(n)
             ex = db.execute("SELECT id FROM cps WHERE ref=? AND deleted_at IS NULL", (ref,)).fetchone()
+            cid = ex['id'] if ex else uid()
+            _assert_mp_weights(db, mp_id, cid, ref, defn['weight'])
             if ex:
-                cid = ex['id']
-                db.execute("UPDATE cps SET title=?,target=?,freq=?,source=?,mp_id=?,status=? WHERE id=?",
+                db.execute("UPDATE cps SET title=?,target=?,freq=?,source=?,mp_id=?,status=?,metric_type=?,"
+                           "direction=?,target_val=?,min_val=?,max_val=?,unit=?,tolerance_pct=?,weight=? WHERE id=?",
                            (n.get('text',''), n.get('target',''), n.get('freq','Daily'),
-                            n.get('source',''), mp_id, n.get('status','active'), cid))
+                            n.get('source',''), mp_id, n.get('status','active'), defn['metric_type'],
+                            defn['direction'], defn['target_val'], defn['min_val'], defn['max_val'],
+                            defn['unit'], defn['tolerance_pct'], defn['weight'], cid))
             else:
-                cid = uid()
-                db.execute("INSERT INTO cps(id,ref,title,target,freq,source,mp_id,status) VALUES(?,?,?,?,?,?,?,?)",
+                db.execute("INSERT INTO cps(id,ref,title,target,freq,source,mp_id,status,metric_type,direction,"
+                           "target_val,min_val,max_val,unit,tolerance_pct,weight) "
+                           "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                            (cid, ref, n.get('text',''), n.get('target',''), n.get('freq','Daily'),
-                            n.get('source',''), mp_id, n.get('status','active')))
+                            n.get('source',''), mp_id, n.get('status','active'), defn['metric_type'],
+                            defn['direction'], defn['target_val'], defn['min_val'], defn['max_val'],
+                            defn['unit'], defn['tolerance_pct'], defn['weight']))
             asg.snapshot(db, 'cp', cid, (current_user() or {}).get('username', ''), 'MPCP Creator publish')
             db.execute("DELETE FROM cp_owners WHERE cp_id=?", (cid,))
             owner_code = n.get('owner_code','')
@@ -2417,7 +2533,7 @@ def import_perf():
                 w = subs.check_write(
                     db, u, emp_code=ec, cp_ref=cpr, fy=fy, bs_month=row.get('BS_Month','') or row.get('bs_month',''),
                     total=_num(row.get('Total')), compliant=_num(row.get('Compliant')),
-                    actual_val=_num(row.get('Actual_Val') or row.get('actual_val')), unit=row.get('Unit') or None,
+                    actual_val=_num(row.get('Actual_Val') or row.get('actual_val'), None), unit=row.get('Unit') or None,
                     metric=row.get('Metric') or None, mode='skip', source='import')
                 res, _ = subs._upsert_perf(db, w, str(row.get('Notes','') or ''))
                 if res.get('skipped'):
@@ -2473,9 +2589,16 @@ def perf_record(pid):
     if comp > tot: raise ApiError('bad_request', f'Compliant ({comp}) cannot exceed total ({tot})')
     nc = tot - comp
     pkey = cal.period_key(new_fy, month)
-    status = (d.get('status') or old['status'] or 'C').upper()
-    if status not in ('C', 'NC', 'NA'):
+    # Phase 2c: this route wrote the status and the target by hand, which made it a
+    # second scoring path. It carried the old row's status forward, so a row the
+    # policy had not scored could not be edited at all. An explicit C/NC/NA is still
+    # an override; everything else is the service's verdict on the actual.
+    override = (d.get('status') or '').strip().upper()
+    if override and override not in ('C', 'NC', 'NA'):
         raise ApiError('bad_request', 'Status must be C, NC or NA')
+    actual = _num(d.get('actual_val', old['actual_val']), None)
+    scored = score.score_row(actual, {k: cp[k] for k in score.CP_FIELDS})
+    status = override or scored['status']
     with atomic_with_master(db):
         for fy_ in {old['fy'], new_fy}:
             subs.assert_writable(db, fy_, current_user())
@@ -2486,12 +2609,13 @@ def perf_record(pid):
                            existing_id=clash['id'])
         db.execute("""UPDATE main.perf SET fy=?,bs_month=?,quarter=?,emp_id=?,emp_code=?,mp_ref=?,cp_ref=?,cp_id=?,
                       period_key=?,metric=?,total=?,compliant=?,non_compliant=?,pct_compliant=?,pct_nc=?,
-                      target_val=?,actual_val=?,unit=?,status=?,notes=?,source='manual' WHERE id=?""",
+                      target_val=?,actual_val=?,unit=?,status=?,notes=?,source='manual',
+                      achievement_pct=?,score_pct=? WHERE id=?""",
                    (new_fy, month, bs_q(month), emp['id'], emp['emp_code'] or '', d.get('mp_ref', old['mp_ref']),
                     cp['ref'], cp['id'], pkey, d.get('metric', old['metric']), tot, comp, nc,
                     round(comp / tot * 100, 2) if tot else 0, round(nc / tot * 100, 2) if tot else 0,
-                    _num(d.get('target_val', old['target_val'])), _num(d.get('actual_val', old['actual_val'])),
-                    d.get('unit', old['unit']), status, d.get('notes', old['notes']), pid))
+                    cp['target_val'], actual, cp['unit'] or d.get('unit', old['unit']), status,
+                    d.get('notes', old['notes']), scored['achievement_pct'], scored['score_pct'], pid))
         for fy_ in {old['fy'], new_fy}:
             subs.update_cache(db, fy_)
         new = dict(db.execute("SELECT * FROM main.perf WHERE id=?", (pid,)).fetchone())
@@ -3063,7 +3187,7 @@ def import_perf_simple():
                 if compliant > total:
                     raise ApiError('bad_request', f'Compliant ({compliant}) cannot exceed total ({total})')
                 w = subs.check_write(db, u, emp_code=ec, cp_ref=cpr, date=date_str, total=total,
-                                     compliant=compliant, actual_val=_num(row.get('actual_val')),
+                                     compliant=compliant, actual_val=_num(row.get('actual_val'), None),
                                      mode='replace' if can_replace else 'skip', source='import')
                 res, old = subs._upsert_perf(db, w, (row.get('notes') or '').strip())
                 if can_replace:

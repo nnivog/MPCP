@@ -196,3 +196,40 @@ a submission, per department, is needed before Phase 3 starts, not before Phase 
 | OD-S4 | Roll-up formula (3.7) | (a) weighted mean of per-CP score | **(a) accepted** |
 | OD-S5 | Reviewer and approver per department (3.8) | Deferred to Phase 3 | **Deferred** |
 | OD-S6 | Direction and target of every live CP (3.1) | Owner reviews the migration report | **Open — report due at checkpoint 2a** |
+| OD-S7 | Dataset-fed CPs (OD-DM5 a) | (a) the CP's own rule scores the record share | **Open — raised during 2c, due with the 2d dry run** |
+| OD-S8 | What a C/NC/NA override moves | (a) the stored status only | **Open — raised during 2c** |
+| OD-S9 | The actual of an accumulated month | (a) needs a decision; no rule was ever chosen | **Open — raised during 2c** |
+
+### OD-S7 — which rule governs a CP that a dataset fills
+
+`derivation.values()` implements OD-DM5 (a): a dataset-derived month gets
+`actual_val` = the share of counted records that were compliant, `target_val` = 95, and a
+status from that same 95 % share. Since 2b every **reported** figure is recomputed from the
+CP's own direction, target and tolerance, so for a dataset-fed CP the stored status and the
+reported figure can now disagree. Nothing in §3 decided this, so the code was left alone.
+
+- **(a) Recommended — the CP's own rule wins.** The record share stays as the *measurement*
+  (that part of OD-DM5 is a measurement rule, not a scoring rule) and is scored against the
+  CP's target, direction and tolerance like any other actual. `derivation` stops writing
+  `status` and `target_val = 95`.
+- **(b)** A dataset-fed CP keeps the flat 95 % rule and is exempt from §3. Then two scoring
+  rules exist by design, and a CP's figure depends on how it is filled.
+
+### OD-S8 — what a C/NC/NA override is allowed to move
+
+A `dept_admin` can override a result's status through *Correct total (replace)*. Before 2b the
+status-share roll-ups read `perf.status`, so an override moved those figures. Since 2b every
+figure is recomputed from the actual, so **an override now changes the stored status and no
+report figure at all**. This is a behaviour change 2b introduced; it was not decided.
+
+- **(a) Recommended — the stored status only.** An override records a human judgement beside a
+  measurement that stays as measured, and the audit log carries the reason.
+- **(b)** An override forces the figure too (C → 100 %, NC → 0 %, NA → excluded).
+
+### OD-S9 — the actual of a month that is filed more than once
+
+`mode = 'add'` accumulates counts into the month, and carries `actual_val` forward as
+`max(new, existing)`. No decision ever chose `max`: for a CP filed daily it means one good day
+sets the month. The counts accumulate correctly; only the actual is unresolved. Options are the
+latest value, the mean, the count-weighted mean, or requiring one actual per month. Until it is
+decided the code keeps `max`, which is what it has always done.

@@ -625,7 +625,8 @@ User enters actual values for each CP
 POST /api/perf/quick
          │
          ▼
-Backend calculates status (C/NC) per record
+Backend scores the record against its CP's direction, target
+and tolerance (scoring_service)
          │
          ▼
 INSERT OR IGNORE INTO perf (with loc auto-populated)
@@ -709,16 +710,24 @@ loadAll() → renderTeam()
 2. **Master → Sectors** → add sector/sub-department groupings
 3. **Team tab** → add employees (or use ⬆ Import Excel)
 4. **Master → MPs** → create Managing Points (or import from Excel template)
-5. **Master → CPs** → create Checking Points linked to MPs
+5. **Master → CPs** → create Checking Points linked to MPs. Each CP must say **how it is
+   scored**: whether a higher or a lower actual is better, the numeric target (or the band,
+   for a range CP), the unit, and the **tolerance %**. There is no default tolerance — a CP
+   without one records results but produces no score (`MPCP_SCORING_POLICY.md` 3.2), so the
+   form will not save without it. `0` is a valid answer: it means the target itself is the
+   threshold. A CP's **weight** is its share of its MP; leave every CP in an MP blank for an
+   equal split, or give them all a weight that totals 100.
 6. **Master → Roles** → create role templates bundling MPs+CPs
 7. **Org tab → Assignment** → assign roles to employees
 
 ### Recording Performance
 1. Go to **Data tab**
 2. Click **+ Quick Entry** to add a single record
-   - Select Employee, FY is auto-detected
-   - Enter actual vs target for each CP
-   - System auto-calculates Compliant/NC status
+   - Select Employee, FY is auto-detected from the BS date
+   - Enter the **Total**, how many were **Compliant**, and the **Actual value** achieved
+   - The actual is what the score is measured from, so it is required. The form shows the
+     CP's rule (target, direction, tolerance); the status itself is decided by the server
+     from that rule, not predicted in the browser
 3. For bulk entry: download the **Excel Template** → fill in data → **Upload**
 
 ### Reading Reports

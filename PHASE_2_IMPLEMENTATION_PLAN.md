@@ -94,26 +94,65 @@ sat under it as a footnote. All of them are gone.
 percentage formula survives in `app.py` or `index.html`; a test asserts the page calls no
 analytics route the app does not serve.
 
-## 2c — Entry, validation and import (D1, D9, D12, N3, N4)
+## 2c — Entry, validation and import (done) (D1, D11, D12, N3, N4)
 
-- `submission_service` validates against the structured CP: direction, target, bounds, unit.
-  `calc_status` and `parse_target` are deleted.
-- Creating or editing a CP requires `direction` and `tolerance_pct`; the API returns
-  `400 tolerance_required`. Weight validation per (employee, MP, FY) via `check_weights`,
-  naming the actual sum, never rescaling (OD-S3 a).
-- D9: corrections no longer accumulate — Phase 1 made `replace` explicit, Phase 2 makes it the
-  only correction path.
-- D12: `import_perf` reads the documented `Actual_Val` key, and the CSV path stops creating a
-  fresh `uid()` per row behind `INSERT OR IGNORE`.
-- N3: the two Quick Entry save implementations in `index.html` become one, sending one payload.
-  N4: the duplicate `qeUpdateFY` is removed.
-- The per-record `compliant/total` arithmetic in the entry forms (`autoCalcPct`,
-  `qeAutoCalc`, the Quick Entry payload) is the last division left in the browser. It is a
-  single record's own share, not a roll-up across entities, and it belongs with the entry
-  rewrite. (`qeAutoCalc` stopped predicting C/NC in 2b-1.)
+D9 and most of D12 turned out to be closed already: Phase 1 routed every write, including both
+file imports, through `check_write` + `_upsert_perf`, so corrections no longer accumulate, the
+`INSERT OR IGNORE` + fresh `uid()` duplication is gone and `import_perf` already read
+`Actual_Val`. What 2c adds is the policy itself.
 
-**Gate:** CALC and IMP tests pass; a CP without a tolerance cannot be saved; weights that do
-not total 100 are refused with the sum named.
+- `submission_service`: **`calc_status` and `parse_target` are deleted.** A result's status
+  comes from `scoring_service.score_row` against the CP's own `direction`, `target_val`,
+  bounds and `tolerance_pct`, and `perf.achievement_pct` / `perf.score_pct` are written with
+  it. The separate `>= 95 %` rule an *accumulated* row used is gone too — the same CP was
+  judged two different ways depending on how often it was filed.
+- D1, twice over: an omitted actual is stored as NULL and scored `PENDING_POLICY` with reason
+  `no_actual` instead of becoming a measured `0.0`, and the free-text `cps.target` is never
+  parsed again — the CP's structured unit and target are the source (D11).
+- A CP cannot be **saved** without a direction and a tolerance: `400 direction_required` /
+  `400 tolerance_required`, with no default anywhere (OD-S1 c). A tolerance of `0` is accepted
+  and stored as `0`. A `range` CP needs both bounds. An edit merges with what is stored, so a
+  PUT that changes a title keeps the definition and a PUT that blanks the tolerance is refused.
+- Weights are validated per MP through `check_weights`, naming the actual sum and never
+  rescaling (OD-S3 a). A CP joining an MP whose weights are already set must state its share.
+- **All four CP creation paths** enforce it, not just the form: the API, the Excel import
+  (`Direction` and `Tolerance_Pct` required on insert, with `num` and `choice:` column kinds
+  added to `master_import`), the MPCP Creator canvas (which gained direction, tolerance and
+  weight controls and whose "Perf Ready" badge now means scoreable), and the demo seed.
+- `/api/perf/exceptions` is scored through the service rather than selected on the stored
+  `perf.status`, which a later change to a CP's tolerance left stale; it also lists the months
+  that were never filed, and each row carries its CP's direction so the screen stops reading
+  the direction off the unit string.
+- N3: the two Quick Entry save paths became one `qeSubmit()`. They read overlapping element
+  ids, tracked the period in two different variables, and the inline panel **sent no actual
+  value at all** — so every result entered there was scored against nothing. Both forms now
+  collect the actual, which is the field the score is measured from.
+- N4: `qeUpdateFY` was defined twice and the second definition silently replaced the first.
+  One `qeSetPeriod` now fills whichever fields are on screen.
+- The browser's own copy of `calc_status` — `qeUpdateStatus` and `qeUpdateTarget`, which
+  digit-parsed the target, guessed the direction from `day|hour|hr` and applied ±5 % — was
+  unreachable dead code and is deleted. The entry forms state the CP's rule instead of
+  predicting a verdict, and say "tolerance not set" where the policy asks for it (3.2).
+- `statusBadge` stops rendering an unscored result as NC: the rule is missing, not the
+  submission.
+
+**Gate: passed.** A CP without a tolerance cannot be saved; weights that do not total 100 are
+refused with the sum named; CALC and IMP tests pass.
+
+**One validation gap, deliberately left:** the Excel import checks direction and tolerance per
+row, but weights are an invariant *across* the rows of one MP and the import engine is
+row-at-a-time, so an import can leave an MP's weights not totalling 100. It fails visibly
+rather than silently — `resolve_weights` refuses to half-guess the split, so the MP reports no
+score at all and the CP list shows which CPs carry a weight and which do not — but the import
+does not refuse it. Wiring a cross-row invariant into the declarative engine is a change to
+that engine, not to the policy, so it waits for the 2d dry run, which lists every CP's values
+for the owner anyway.
+
+**Three decisions 2c could not make** are recorded in `MPCP_SCORING_POLICY.md` §5 as OD-S7
+(which rule governs a dataset-fed CP), OD-S8 (what a C/NC/NA override is allowed to move, which
+2b quietly changed) and OD-S9 (the actual of a month filed more than once, where `max` was
+never chosen by anyone). None is invented in code; each is left as it was and listed for the
+owner with the 2d dry run.
 
 ## 2d — Recompute and the gate
 

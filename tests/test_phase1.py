@@ -412,7 +412,8 @@ def test_md01_cp_delete_keeps_history_and_restore(env):
     assert 'cpA1' not in {c['id'] for c in h.get('/api/cps').get_json()}
     assert 'cpA1' in {c['id'] for c in h.get('/api/cps?include_deleted=1').get_json()}
     assert h.get('/api/cps?deleted_refs=1').get_json()[0]['ref'] == 'A-CP-1'
-    assert h.post('/api/cps', json={'ref': 'A-CP-1', 'title': 'reuse'}).status_code == 200  # ref reusable
+    assert h.post('/api/cps', json={'ref': 'A-CP-1', 'title': 'reuse', 'direction': 'higher_better',
+                                    'target_val': 95, 'tolerance_pct': 5}).status_code == 200  # ref reusable
     r = h.post('/api/cps/cpA1/restore', json={})
     assert r.status_code == 409  # the ref is taken by the new CP
     hard = h.delete('/api/cps/cpA2?hard=1')
@@ -434,7 +435,11 @@ def test_restore_is_audited(env):
 
 def test_md02_md03_creator_publish(env):
     h = login('heada')
-    r = h.post('/api/mpcp/publish', json={'nodes': [{'kind': 'cp', 'ref': 'A-CP-9', 'text': 'new', 'parent_mp_ref': 'A-MP-1'}]})
+    # A-MP-1 already weights cpA1 60 and cpA2 40, so a third CP needs a weight that
+    # keeps the MP at 100 (policy 3.4); 0 is explicit and leaves the other two alone.
+    r = h.post('/api/mpcp/publish', json={'nodes': [{'kind': 'cp', 'ref': 'A-CP-9', 'text': 'new',
+                                                     'parent_mp_ref': 'A-MP-1', 'direction': 'higher_better',
+                                                     'target_val': 95, 'tolerance_pct': 5, 'weight': 0}]})
     j = r.get_json()
     assert r.status_code == 200 and j['created']['cps'] == 1 and not j['errors']
     cp = [c for c in h.get('/api/cps').get_json() if c['ref'] == 'A-CP-9'][0]

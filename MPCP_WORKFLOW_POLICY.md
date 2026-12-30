@@ -42,6 +42,10 @@ column would recreate exactly the ambiguity that `perf.status_override` had to b
 
 ## 2. What the code does today
 
+*As it stood at the gate, 2026-12-30. Checkpoints 3a and 3b have since built the lifecycle, the
+review queue and its transitions; this table is kept as the record of what the decisions below
+were taken against.*
+
 | Rule | Where | Behaviour |
 |---|---|---|
 | Lifecycle | — | **There is none.** A result is final the moment it is written. |
@@ -96,6 +100,16 @@ from the verdict, and the verdict can change after submission — when a CP's to
 is edited, or when `tools/rescore.py --apply` runs. The review queue is therefore computed from
 the **current** verdict, never frozen at submission: a result that becomes non-compliant appears
 in the queue, and one that becomes compliant leaves it with its review history intact.
+
+**The limit of that, found building 3b and stated here rather than hidden.** A result that is
+*rewritten* after approval returns to **submitted** and so comes back to the queue — the number
+changed, so the sign-off no longer describes it. A change to the **CP's rule** after an approval
+does not reopen it. Telling "this failure is not the one that was signed off" apart from "the
+same failure, measured against a rule that has since moved" would mean storing the verdict as it
+stood at approval, which is precisely the freezing this section forbids. The audit trail records
+both the approval and the CP edit, with their times, so the question is answerable; the queue
+does not answer it automatically. If the owner wants a rescore to invalidate existing approvals,
+that is a decision to take, and it is not taken here.
 
 ### 3.2 Who reviews and who approves — **OD-W1 (this is OD-S5, deferred here)**
 
@@ -181,6 +195,34 @@ screen — *my drafts and rejections* for staff, *waiting for me* for a reviewer
 approval and this month's progress* for a head. These follow the decisions above and are built
 last.
 
+### 3.9 What a reviewer may read — **OD-W8** (raised by 3b)
+
+OD-W1 (a) makes a team lead the reviewer of their reports, and a team lead is often a **staff**
+user. OD6 gives a staff connection a view of `perf` holding only their own rows, so without a
+widening a lead's review queue would be empty: nobody can review what they cannot see.
+
+3b widened it as narrowly as the decision entails — **the review queue, and only for the exact
+employees `reviewed_by` names.** Everywhere else a staff user still sees only their own results:
+their reports' months do not appear in their reports, their exports or their dashboards.
+
+- **(a) SHIPPED — the queue only.** The least that OD-W1 (a) requires. A lead sees a report's
+  failure when it is waiting on them and not otherwise, so they cannot browse the team's history.
+- **(b) A reviewer reads their reports' results everywhere.** Arguably what a manager is, and it
+  would make the Team and Reports screens useful to a lead. It is a real change to OD6's read
+  scope and must be decided, not assumed.
+
+### 3.10 A locked year and a review in flight — **OD-W9** (raised by 3b)
+
+A transition writes to `perf`, so 3b made it respect `perf_cache.locked` as every other write
+does. The consequence: locking a fiscal year can strand a result in **under_review** until the
+year is unlocked.
+
+- **(a) SHIPPED — the lock stops transitions.** Consistent with every other write path, and the
+  lock is the owner's to lift.
+- **(b) The lock stops values, not sign-offs.** Defensible, since a transition moves no figure
+  (OD-W3 b), and it means closing a year never strands a review. It makes the lock mean two
+  different things depending on which column is written.
+
 ---
 
 ## 4. What approving this document causes
@@ -207,7 +249,9 @@ last.
 | OD-W5 | When a result is due (3.6) | (a) a department-wide window | **Open — needed before 3c** |
 | OD-W6 | Evidence (3.7) | (a) optional, a reviewer may demand it | **Open — needed before 3c** |
 | OD-W7 | What state existing results start in | **submitted**, not approved: under OD-W2 (b) only a non-compliant result is ever approved, and claiming a year of history was reviewed when nobody reviewed it would be a lie the audit trail cannot support | **Open — needed before the migration in 3a** |
+| OD-W8 | What a reviewer may read (3.9) | the review queue only, which is what OD-W1 (a) entails and no more | **Open — raised by 3b, which shipped the narrow reading** |
+| OD-W9 | Whether a locked fiscal year stops a review transition (3.10) | **yes**, as it stops every other write to `perf` | **Open — raised by 3b, which shipped the lock** |
 
 OD-W1 to OD-W4 are answered, which is everything the table shape, the permissions and the
-reports depend on, so checkpoints 3a and 3b can be built. OD-W5 to OD-W7 are small and are
-raised again at the checkpoint that needs each.
+reports depend on, so checkpoints 3a and 3b are built. OD-W5 to OD-W9 are small and are raised
+again at the checkpoint that needs each; none of them blocks 3d.

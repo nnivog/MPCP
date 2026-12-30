@@ -39,8 +39,8 @@ decisions about real checking points and a write to real results:
 
 The provisional-scores banner clears itself when step 3 finishes, and this row closes with it.
 
-| **Workflow gate** | Owner approves `MPCP_WORKFLOW_POLICY.md` (who reviews and approves, what needs review, what unapproved results count for, amendments, deadlines, evidence) | — | Signed-off policy document | **Drafted 2026-12-30 — awaiting OD-W1…OD-W7** |
-| **3. Workflow** | Draft → Submitted → Under Review → Approved / Rejected → Resubmitted; evidence; amendments to approved data; expected-submission calendar per frequency; full audit trail; role-specific dashboards | Missing features | One department completes 2 monthly cycles in the pilot | 3–4 weeks |
+| **Workflow gate** | Owner approves `MPCP_WORKFLOW_POLICY.md` (who reviews and approves, what needs review, what unapproved results count for, amendments, deadlines, evidence) | — | Signed-off policy document | **OD-W1…OD-W4 decided 2026-12-30. OD-W5…OD-W9 open; none blocks 3d** |
+| **3. Workflow** | Draft → Submitted → Under Review → Approved / Rejected → Resubmitted; evidence; amendments to approved data; expected-submission calendar per frequency; full audit trail; role-specific dashboards | Missing features | One department completes 2 monthly cycles in the pilot | **3a and 3b merged; 3c needs OD-W5 and OD-W6; then 3d** |
 | **4. Improvement loop** | CAPA module with verification of effectiveness; repeat-deviation detection and escalation; management dashboard; production hardening (WSGI server, pinned deps) | Missing features, N8 | **PRODUCTION READY** review: security review, UAT, 2 cycles in production | 3–4 weeks |
 
 Effort figures assume one developer working with Claude Code and are planning estimates, not commitments.
@@ -86,7 +86,7 @@ Collected in `PHASE_0_AND_PHASE_1_IMPLEMENTATION_PLAN.md` §Owner decisions. The
 Still open:
 
 - **Phase 2's gate** — OD-S6 (direction, target and tolerance of every live CP), plus OD-S7, OD-S8 and OD-S9 raised during 2c. Run `python tools/rescore.py --review`, then `--dry-run`, then `--apply`. The code is merged; this is the last thing between here and PILOT READY.
-- **Phase 3's gate** — OD-W1 to OD-W7 in `MPCP_WORKFLOW_POLICY.md`. OD-W1 to OD-W4 decide the table shape, the permissions and what the reports count, so nothing is built until they are answered.
+- **Phase 3's gate** — OD-W1 to OD-W4 are answered, and 3a (the lifecycle) and 3b (the review queue and its transitions) are built on them. Still open: **OD-W5** (what makes a submission late) and **OD-W6** (whether evidence is required), both needed before 3c; **OD-W7** (the state existing results start in) is shipped as drafted; **OD-W8** (whether a reviewer reads their reports' results outside the queue) and **OD-W9** (whether a locked year stops a review) were raised by 3b, which shipped the narrow reading of each.
 
 ## 7. Readiness definitions
 

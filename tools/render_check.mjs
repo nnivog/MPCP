@@ -89,6 +89,13 @@ const screens = [
   ['renderLocations', 'renderLocations()'],
   ['renderTreeNodes', 'renderTreeNodes(__tree, 0)'],
   ['openProfile', 'openProfile(__eid)'],
+  // renderReview() fetches, so what is checked here is the part that formats the
+  // rows: a failure waiting on a reviewer, with the actions the server allowed.
+  ['wfTable', `wfTable([{id:'p1', bs_month:'Shrawan', fy:'2083-84', emp_code:'A-002',
+     emp_name:'Staff A', cp_ref:'A-CP-1', cp_title:'Demo checking point', target_val:95,
+     unit:'%', actual_val:60, score_pct:63.16, status:'NC', wf_state:'under_review',
+     wf_actor:'Head A', wf_at:'2026-12-30T09:15:00', wf_reason:'the memo says 70',
+     age_days:9, actions:['approve','reject']}], true, 'nothing')`],
 ]
 const BROKEN = /undefined%|NaN|\[object Object\]|>undefined</
 let bad = 0

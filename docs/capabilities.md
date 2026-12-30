@@ -18,6 +18,19 @@ Staff hold `perf.review` because a team lead is often a staff user; for someone 
 the relationship check refuses every result. Only a **non-compliant** result is reviewed at all
 (OD-W2 b), and that is read from the current verdict, so it changes when a CP's rule changes.
 
+`GET /api/workflow/queue` and `POST /api/workflow/<id>/<action>` are opened by `perf.submit.own`,
+the weakest of the five transitions' capabilities. Which capability a given transition needs is
+`workflow_service.TRANSITIONS` — `perf.submit.own` to submit, `perf.review` to take or reject,
+`perf.approve` to approve, `perf.edit` to amend — and `assert_can` enforces it there together with
+the relationship. The route table holds one entry per route, so stating the per-action rule in both
+places would mean maintaining it twice.
+
+**The one widening of OD6's staff read scope.** A reviewer's queue reads the results of the
+employees `workflow_service.reviewed_by` names, which for a staff team lead means rows the staff
+view would otherwise hide: nobody can review what they cannot see. It is the queue and nothing
+else — a lead's reports do not appear in their reports, exports or dashboards. `MPCP_WORKFLOW_POLICY.md`
+3.9 (OD-W8) puts the broader question to the owner.
+
 Business responsibilities (CP owner) come from `cp_assignments`, not from the role. A staff user must be
 linked to an employee record (`users.employee_id`) to submit results.
 

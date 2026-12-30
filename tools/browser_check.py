@@ -65,13 +65,15 @@ demo.seed(cfg, runner.migrate_all)
 d = sqlite3.connect(os.path.join(cfg.DATA_DIR, 'demo_a.db'))
 def perf(pid, emp, code, cp, ref, pk, actual, unit='%', total=10, comp=9):
     m = cal.BS_MONTHS[int(pk.split('/M')[1]) - 1]
+    # entry_date is what the review queue ages a pre-workflow row from, so the
+    # screen shows a real waiting time rather than a dash
     d.execute("INSERT INTO perf(id,fy,bs_month,quarter,emp_id,emp_code,mp_id,mp_ref,cp_id,cp_ref,"
               "actual_val,unit,total,compliant,non_compliant,pct_compliant,pct_nc,"
-              "status,period_key,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              "status,period_key,source,entry_date) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
               (pid, pk.split('/')[0], m, cal.QUARTER[m], emp, code, 'mpA1', 'A-MP-1', cp, ref,
                actual, unit, total, comp, total - comp,
                round(comp / total * 100, 2), round((total - comp) / total * 100, 2),
-               'C', pk, 'manual'))
+               'C', pk, 'manual', '2026-11-10'))
 perf('b1', 'A2', 'A-002', 'cpA1', 'A-CP-1', '2083-84/M01', 91.2)
 perf('b2', 'A2', 'A-002', 'cpA2', 'A-CP-2', '2083-84/M01', 3.0, 'Days')
 perf('b3', 'A2', 'A-002', 'cpA1', 'A-CP-1', '2083-84/M02', 95.0)
@@ -97,6 +99,9 @@ SCREENS = [
     ('reports-location', ['#tab-reports .sub-tab:has-text("By Location")'], '#report-content .card'),
     ('data-perf', ['button.nav-tab[onclick*="data"]'], '#data-content table'),
     ('entry', ['button.nav-tab[onclick*="entry"]'], '#entry-content #qe-actual'),
+    # the seed leaves A-003 at 76 against a 95 target, so the queue has a real
+    # failure in it and the table proves the rows render, not just the shell
+    ('review', ['button.nav-tab[onclick*="review"]'], '#review-content table'),
     ('mpcp-mps', ['button.nav-tab[onclick*="mpcp"]'], '#mpcp-content .card'),
     ('mpcp-cps', ['#mpcp-tabs .sub-tab:has-text("Checking Points")'], '#mpcp-content table'),
     ('mpcp-creator', ['#mpcp-tabs .sub-tab:has-text("Creator")'], '#mpcp-content'),

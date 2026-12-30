@@ -48,16 +48,32 @@ Phase 3 lands as four checkpoints, each with its own test gate and merge, as Pha
 refusal; the verdict and the lifecycle never touch; and **no reported figure changes** — the
 summary endpoint is asserted byte-identical across all five lifecycle states.
 
-## 3b — The review queue
+## 3b — The review queue (done)
 
 - `GET /api/workflow/queue`: what is waiting for me, derived from the **current** verdict rather
   than frozen at submission, because a CP's tolerance may change or `tools/rescore.py` may run
-  and a result can become non-compliant — or stop being so — after it was filed.
-- The transitions as routes: submit, take, approve, reject (reason required), amend.
-- The reviewer's screen, and the owner's "sent back to me" list.
+  and a result can become non-compliant — or stop being so — after it was filed. A row is in the
+  queue when this actor may actually make a transition on it, which is asked of
+  `workflow_service.assert_can` rather than re-derived, so the queue and the routes cannot drift.
+- `POST /api/workflow/<id>/<action>`: the five transitions, each audited as `WF_<ACTION>` with
+  its reason, in one transaction with the write.
+- `aggregation_service.load` carries the lifecycle columns and filters on state, so the queue
+  scores and lists in one pass. The reviewer's rows are read from `main.perf` for exactly the
+  employees `reviewed_by` names: OD6 hides a staff lead's reports from them, and nobody can
+  review what they cannot see. Raised as **OD-W8**; the narrow reading shipped.
+- The Review tab: failures waiting on you with the queue's depth and age, and *yours to act on* —
+  what was sent back, and drafts, which nothing else surfaced. The buttons on a row are the
+  server's `actions`, so one that appears is one that works.
+- A transition respects the FY lock as every other write to `perf` does, which can strand a
+  result mid-review in a locked year. Raised as **OD-W9**; the lock shipped.
 
-**Gate:** a rejection round-trip works end to end; a result that becomes compliant leaves the
-queue with its history intact; a result that becomes non-compliant after approval reappears.
+**Gate: passed.** The rejection round-trip is tested end to end over HTTP; a result that becomes
+compliant leaves the queue and keeps its review history, and resumes where it was left when it
+fails again; a result rewritten after approval returns to the queue. `reviewed_by` is asserted to
+be the exact inverse of `reviewers_for` over every employee, because a disagreement either way
+means a result nobody can act on. The one limit found and recorded rather than papered over: a
+change to a CP's **rule** does not reopen an existing approval — see
+`MPCP_WORKFLOW_POLICY.md` 3.1.
 
 ## 3c — Evidence and the calendar (needs OD-W5 and OD-W6)
 

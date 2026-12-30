@@ -32,6 +32,7 @@ import string
 from database import core
 from services import audit_service, calendar_service as cal, permission_service as perm
 from services import scoring_service as sc
+from services import workflow_service as wf
 from services.errors import ApiError
 
 
@@ -127,7 +128,7 @@ def assert_not_dataset_fed(db, cp_id=None, row=None):
 
 def check_write(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None, date=None, fy=None,
                 bs_month=None, total=0, compliant=0, actual_val=0, unit=None, metric=None,
-                status_override=None, mode='add', source='manual'):
+                status_override=None, mode='add', source='manual', draft=False):
     """Every check of a performance write, in the fixed order: capability ->
     user/employee link -> CP -> ownership -> FY lock -> values. Writes nothing.
     Returns the prepared write for _upsert_perf. Raises ApiError on the first failure.
@@ -211,7 +212,7 @@ def check_write(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None
     return {'user': user, 'emp': emp, 'cp': cp, 'fy': fy, 'month': month, 'entry_date': entry_date,
             'pkey': cal.period_key(fy, month), 'total': total, 'compliant': compliant, 'actual_val': actual_val,
             'unit': unit, 'metric': metric, 'tgt_val': cp['target_val'], 'mp_ref': mp_ref, 'mp_id': mp_id,
-            'override': override, 'mode': mode, 'source': source}
+            'override': override, 'mode': mode, 'source': source, 'draft': bool(draft)}
 
 
 def _upsert_perf(db, w, notes=''):
@@ -267,11 +268,17 @@ def _upsert_perf(db, w, notes=''):
     # existing override survives a later 'add' that carries no override of its own.
     status_override = override or (existing['status_override'] if existing else None)
     status = status_override or scored['status']
+    # Any write resets the lifecycle: the number changed, so a prior sign-off is
+    # stale, and an amendment to an approved result starts a new cycle (OD-W4 a).
+    # Writing is submitting, because OD-W3 (b) scores a submitted result at once;
+    # a caller that is not finished asks for a draft explicitly.
+    wf_state = wf.DRAFT if w.get('draft') else wf.DEFAULT_STATE
     pid = existing['id'] if existing else uid()
     db.execute("""INSERT INTO main.perf(id,fy,bs_month,quarter,emp_id,emp_code,mp_ref,cp_ref,metric,total,
                     compliant,non_compliant,pct_compliant,pct_nc,target_val,actual_val,unit,status,notes,
-                    entry_date,cp_id,mp_id,period_key,source,achievement_pct,score_pct,status_override)
-                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    entry_date,cp_id,mp_id,period_key,source,achievement_pct,score_pct,status_override,
+                    wf_state,wf_actor,wf_at,wf_reason)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                   ON CONFLICT(emp_id, cp_id, period_key) DO UPDATE SET
                     total=excluded.total, compliant=excluded.compliant, non_compliant=excluded.non_compliant,
                     pct_compliant=excluded.pct_compliant, pct_nc=excluded.pct_nc,
@@ -280,18 +287,19 @@ def _upsert_perf(db, w, notes=''):
                     entry_date=excluded.entry_date, emp_code=excluded.emp_code,
                     mp_ref=excluded.mp_ref, cp_ref=excluded.cp_ref, mp_id=excluded.mp_id, source=excluded.source,
                     achievement_pct=excluded.achievement_pct, score_pct=excluded.score_pct,
-                    status_override=excluded.status_override""",
+                    status_override=excluded.status_override, wf_state=excluded.wf_state,
+                    wf_actor=excluded.wf_actor, wf_at=excluded.wf_at, wf_reason=excluded.wf_reason""",
                (pid, fy, month, cal.QUARTER[month], emp['id'], emp['emp_code'] or '', w['mp_ref'], cp['ref'],
                 w['metric'], total, compliant, nc, pct_c, pct_nc, w['tgt_val'], actual_val, w['unit'], status,
                 note_txt, entry_date or (existing['entry_date'] if existing else ''), cp['id'], w['mp_id'], pkey,
                 w.get('source', 'manual'), scored['achievement_pct'], scored['score_pct'],
-                status_override))
+                status_override, wf_state, (w['user'] or {}).get('username', ''), stamp, ''))
     result = {'id': pid, 'fy': fy, 'bs_month': month, 'quarter': cal.QUARTER[month], 'period_key': pkey,
               'emp_code': emp['emp_code'], 'emp_id': emp['id'], 'mp_ref': w['mp_ref'], 'cp_ref': cp['ref'],
               'metric': w['metric'], 'total': total, 'compliant': compliant, 'non_compliant': nc,
               'pct_compliant': pct_c, 'pct_nc': pct_nc, 'status': status, 'unit': w['unit'],
               'achievement_pct': scored['achievement_pct'], 'score_pct': scored['score_pct'],
-              'status_override': status_override,
+              'status_override': status_override, 'wf_state': wf_state,
               'not_scored': scored['reason'] if scored['score_pct'] is None else None,
               'notes': note_txt, 'loc': '', 'accumulated': accumulated, 'mode': mode,
               'previous_total': old['total'] if old else 0, 'replaced': bool(old) and mode == 'replace'}
@@ -301,10 +309,10 @@ def _upsert_perf(db, w, notes=''):
 def write_result(db, user, *, emp_id=None, emp_code=None, cp_id=None, cp_ref=None, date=None, fy=None,
                  bs_month=None, total=0, compliant=0, actual_val=0, unit=None, notes='',
                  status_override=None, mode='add', metric=None, reason='', idem_key=None, idem_body=None,
-                 master_path=None, source='api'):
+                 master_path=None, source='api', draft=False):
     w = check_write(db, user, emp_id=emp_id, emp_code=emp_code, cp_id=cp_id, cp_ref=cp_ref, date=date, fy=fy,
                     bs_month=bs_month, total=total, compliant=compliant, actual_val=actual_val, unit=unit,
-                    metric=metric, status_override=status_override, mode=mode)
+                    metric=metric, status_override=status_override, mode=mode, draft=draft)
     atomic_audit = mode == 'replace'
     if atomic_audit and master_path:
         core.attach(db, master_path, 'master')

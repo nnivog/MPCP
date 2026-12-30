@@ -20,26 +20,33 @@ are waiting, and how long they have waited) are a deliverable, not a nicety.
 
 Phase 3 lands as four checkpoints, each with its own test gate and merge, as Phase 2 did.
 
-## 3a — The lifecycle (the engine and the state)
+## 3a — The lifecycle (done)
 
-- A migration adds the lifecycle to `perf`: `wf_state`, and the fields a transition needs —
-  who moved it, when, and the reason. Additive only. Existing rows start in the state OD-W7
-  chooses; the draft recommends **submitted**, because under OD-W2 (b) only a non-compliant
-  result is ever approved and claiming a year of history was reviewed would be a lie the audit
-  trail cannot support.
-- `services/workflow_service.py`: the legal transitions, who may make each, and nothing else.
-  One place, the way `scoring_service` is one place for a figure.
-- `submission_service` calls it. Every transition goes through the single write path Phase 1
-  built, is audited with its reason through `audit_service`, and is refused when the actor may
-  not make it. **No one may approve their own result** — not a decision, a rule.
-- `perm.ROLE_CAPS` gains `perf.review` and `perf.approve`. No existing role silently gains
-  them; the capability doc is updated in the same change.
-- OD-W1 (a) resolves "who" from `employees.manager_id` and level 1 — the same tree `/api/org/tree`
-  already walks, so no new master data.
+- `m0010_workflow`: `perf.wf_state`, `wf_actor`, `wf_at`, `wf_reason`. Additive only. Existing
+  rows become **submitted** (OD-W7 as drafted): under OD-W2 (b) only a non-compliant result is
+  ever approved, so marking a year of history `approved` would claim a review that never
+  happened. `submitted` is exactly true — the work was filed and counted, and nobody has signed
+  off the failures.
+- `services/workflow_service.py`: the states, the legal transitions, and who may make each.
+  One place, the way `scoring_service` is one place for a figure. It runs no SQL that touches
+  `status`, `score_pct` or `achievement_pct`, and a test reads its AST to keep it that way.
+- `needs_review()` is derived from the **current** verdict, never stored: editing a CP's
+  tolerance or running `tools/rescore.py` can make a filed result non-compliant, or stop it
+  being so, long after it was filed.
+- `reviewers_for()` / `approvers_for()` resolve OD-W1 (a) from `employees.manager_id` and
+  level 1 — the tree `/api/org/tree` already walks, so no new master data. Someone with no
+  manager is reviewed by the other heads, because **nobody reviews their own work** and the
+  alternative is a result that can never leave the queue.
+- `submission_service` sets the state on every write, and **any write resets it to submitted**:
+  the number changed, so a prior sign-off is stale, which is also how OD-W4 (a) falls out. A
+  caller that is not finished passes `draft: true`.
+- `perm.ROLE_CAPS` gains `perf.review` (staff, dept_head, dept_admin) and `perf.approve`
+  (dept_head, dept_admin). The capability opens the route; the relationship decides the result.
+  `docs/capabilities.md` and `docs/errors.md` updated in the same change.
 
-**Gate:** the transition table is tested exhaustively, including every refusal; a result's
-verdict and its lifecycle state never touch each other; the full suite stays green and **no
-reported figure changes** — asserted, not assumed.
+**Gate: passed.** The transition table is tested exhaustively from every state, including every
+refusal; the verdict and the lifecycle never touch; and **no reported figure changes** — the
+summary endpoint is asserted byte-identical across all five lifecycle states.
 
 ## 3b — The review queue
 

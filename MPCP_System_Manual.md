@@ -335,8 +335,7 @@ def get_db(dept_override=None):
 ### Analytics
 | Method | Endpoint | Description |
 |---|---|---|
-| GET | `/api/analytics/summary` | Overall compliance summary |
-| GET | `/api/analytics/summary_yoy` | Year-over-Year comparison data |
+| GET | `/api/analytics/summary` | Every screen's figures: by FY, month, MP, CP, employee, employee x MP, location and sector |
 | GET | `/api/analytics/widget` | Dashboard widget data |
 | GET | `/api/analytics/by_location` | Compliance grouped by location |
 | GET | `/api/analytics/by_sector` | Compliance grouped by sector/dept |
@@ -544,9 +543,11 @@ Layouts are saved per user in `dashboard_layouts` table.
 - Compare two FYs side-by-side with delta indicators (▲▼)
 
 ### Year-over-Year (YoY) Report
-- Side-by-side compliance % for each FY
+- Side-by-side score for each FY, with the submission rate beside it
 - Trend direction per MP/CP
-- Data sourced from `/api/analytics/summary_yoy`
+- Data sourced from `/api/analytics/summary`, which groups by FY (the separate
+  `summary_yoy` endpoint computed the same figures a second time and was removed
+  in Phase 2b)
 
 ### Employee MPCP Report
 - Per-employee compliance table showing each CP, target, actual, status

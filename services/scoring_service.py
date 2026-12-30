@@ -166,8 +166,14 @@ def check_weights(cps):
 
 # ── roll-up (policy 3.7, OD-S4 a) ───────────────────────────────────────────
 
+#: `scored`, `pending` and `missing` count results, and `expected` is their sum,
+#: so every counter a screen prints is in the same unit. `compliant` and
+#: `non_compliant` split the scored results by outcome: they are counts of what
+#: happened, never the numerator of a percentage — dividing them was the volume
+#: formula the gate rejected, and the browser held four more copies of it (D10).
 Rolled = collections.namedtuple(
-    'Rolled', 'score_pct rag scored missing pending expected submission_pct')
+    'Rolled', 'score_pct rag scored missing pending expected submission_pct '
+              'compliant non_compliant')
 
 
 def roll_up(items):
@@ -184,7 +190,7 @@ def roll_up(items):
     submitted — an unset tolerance is the policy's gap, not the employee's.
     """
     num = den = 0.0
-    scored = missing = pending = 0
+    scored = missing = pending = compliant = non_compliant = 0
     for it in items:
         w = float(it.get('weight') or 0.0)
         st = it.get('status')
@@ -195,6 +201,10 @@ def roll_up(items):
             pending += 1
             continue
         scored += 1
+        if st == C:
+            compliant += 1
+        elif st == NC:
+            non_compliant += 1
         num += float(it['score_pct']) * w
         den += w
     expected = scored + pending + missing
@@ -202,4 +212,5 @@ def roll_up(items):
     return Rolled(score_pct=score, rag=rag(score), scored=scored, missing=missing,
                   pending=pending, expected=expected,
                   submission_pct=round((scored + pending) / expected * 100.0, 2)
-                  if expected else None)
+                  if expected else None,
+                  compliant=compliant, non_compliant=non_compliant)

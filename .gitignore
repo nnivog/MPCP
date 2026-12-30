@@ -28,3 +28,4 @@ demo-data/
 demo-browse/
 reports-junit.xml
 *.xml.tmp
+tools/.render_fixture.json

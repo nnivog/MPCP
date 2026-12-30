@@ -96,10 +96,21 @@ work; Phase 2 derives expectation from the effective-dated assignment and the CP
 
 No weights exist today. The Phase 2 gate requires "weight validation works".
 
-- **(a) CHOSEN — per-CP `weight`, equal by default, validated to sum to 100 within each
-  (employee, MP, FY).** The default reproduces today's equal treatment exactly, so approving
-  the policy changes no figure until someone sets a weight. A sum other than 100 is a
-  validation error on save, named in the UI, never silently normalised.
+- **(a) CHOSEN — per-CP `weight`, equal by default, validated to sum to 100 within each MP.**
+  The default reproduces today's equal treatment exactly, so approving the policy changes no
+  figure until someone sets a weight. A sum other than 100 is a validation error on save,
+  named in the UI, never silently normalised.
+
+  *Wording corrected 2026-12-29, during 2b, not a new decision.* The draft said "within each
+  (employee, MP, FY)". A weight lives on the CP — 3.1 calls it "the CP's share of its MP's
+  score" — so it cannot differ per employee, and the two sentences contradicted each other.
+  The scope is the MP. Where employees own different subsets of an MP's CPs, each person is
+  scored on the weighted mean of the CPs they actually own: employee A owning only CP-1 (50)
+  and CP-2 (30) scores `(CP1×50 + CP2×30) / 80`. Dividing by the weights actually present is
+  the weighted mean, not the auto-normalising that (c) rejects — (c) is about rescaling
+  *configured* weights so a forgotten CP still looks like a valid setup. If per-person
+  weighting is wanted instead, it belongs on `cp_assignments`, needs its own migration and UI,
+  and is a new decision rather than this one.
 - (b) Equal weights only; no weight field. Less to build, but the gate item disappears and an
   important CP cannot be made to matter more than a trivial one.
 - (c) Weights normalised automatically to whatever they sum to. Rejected in this draft: it
@@ -166,7 +177,13 @@ a submission, per department, is needed before Phase 3 starts, not before Phase 
    service on a dry run first, with the before/after difference reported to the owner **before**
    anything is written. No score silently changes.
 4. The provisional-scores banner (Phase 1 step 1.12) is removed.
-5. D1, D9, D10, D11, D12, D19, D20, N3 and N4 close, each with the regression test that
+5. **Nothing else on any screen may present itself as an entity's figure.** Recorded during
+   2b-2, not a new rule: the MP master carries owner-typed `kpi_c` / `kpi_nc` / `kpi_total`
+   counts, from which `enrich_mp` derived a percentage shown as an MP's headline number while
+   the scored figure sat beneath it as a footnote. The typed counts are kept and still
+   editable — they are master data, and ground rule 5 does not let the code reinterpret them —
+   but no percentage is derived from them. An MP's figure is the scored one.
+6. D1, D9, D10, D11, D12, D19, D20, N3 and N4 close, each with the regression test that
    reproduced it.
 
 ## 5. Owner decisions

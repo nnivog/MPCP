@@ -232,6 +232,11 @@ ALLOWED_PERF_WRITERS = {
     ('services/submission_service.py', '_upsert_perf'),
     ('services/derivation.py', 'derive'), ('services/derivation.py', '_write'),
     ('services/derivation.py', 'resolve_conflict'),
+    # Phase 3: writes only the wf_* columns, never a value, so OD-DM7 does not
+    # apply — reviewing a failure a dataset produced is exactly what should
+    # happen. test_phase3 asserts it touches no value column, which is what
+    # makes this exemption safe rather than convenient.
+    ('services/workflow_service.py', 'apply'),
 }
 WRITE_RE = re.compile(r'\b(INSERT\s+(OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM)\s+(main\.)?perf\b(?!_)', re.I)
 

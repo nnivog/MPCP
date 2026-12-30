@@ -1424,7 +1424,8 @@ def perf_quick():
         fy=d.get('fy') or None, bs_month=d.get('bs_month') or None, total=total, compliant=compliant,
         actual_val=_num(d.get('actual_val'), None), unit=d.get('unit'), notes=d.get('notes', ''),
         status_override=override or None, mode=mode, metric=d.get('metric'), reason=d.get('reason', ''),
-        idem_key=key, idem_body=body, master_path=MASTER_DB, source='quick')
+        idem_key=key, idem_body=body, master_path=MASTER_DB, source='quick',
+        draft=bool(d.get('draft')))
     if mode == 'add' and not res.get('replayed'):
         log_audit('PERF_ADD', 'perf', res['id'], f"{res['cp_ref']} {res['period_key']} +{total}",
                   dept_code=g.dept_code, new=res)

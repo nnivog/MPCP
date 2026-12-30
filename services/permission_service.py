@@ -24,14 +24,18 @@ SYSTEM_ROLES = ['master_admin', 'dept_admin', 'dept_head', 'management_viewer', 
 ASSIGNABLE_ROLES = ['master_admin', 'dept_admin', 'moderator', 'management_viewer', 'user']
 
 _BASE = {'data.read', 'reports.view', 'layouts.own'}
+# perf.review opens the review route; `employees.manager_id` decides which results
+# (workflow policy 3.2, OD-W1 a). Staff hold it because a team lead is often a staff
+# user, and the relationship check refuses every result to someone who manages nobody.
 ROLE_CAPS = {
-    'staff': _BASE | {'perf.submit.own'},
+    'staff': _BASE | {'perf.submit.own', 'perf.review'},
     'management_viewer': set(_BASE),
     'dept_head': _BASE | {'perf.submit.own', 'perf.submit.any', 'perf.edit', 'perf.import',
-                          'mpcp.edit', 'assign.manage'},
+                          'mpcp.edit', 'assign.manage', 'perf.review', 'perf.approve'},
     'dept_admin': _BASE | {'perf.submit.own', 'perf.submit.any', 'perf.edit', 'perf.delete',
                            'perf.import', 'mpcp.edit', 'assign.manage', 'fy.manage',
-                           'users.manage', 'history.restore', 'datasets.manage', 'masters.import'},
+                           'users.manage', 'history.restore', 'datasets.manage', 'masters.import',
+                           'perf.review', 'perf.approve'},
 }
 ROLE_CAPS['master_admin'] = set().union(*ROLE_CAPS.values()) | {
     'fy.lock', 'fy.delete', 'departments.manage', 'masters.manage', 'audit.view',
@@ -45,6 +49,7 @@ GRANTED_BY = {
     'users.manage': 'dept_admin', 'history.restore': 'dept_admin', 'hard.delete': 'master_admin',
     'departments.manage': 'master_admin', 'masters.manage': 'master_admin',
     'audit.view': 'master_admin', 'system.admin': 'master_admin',
+    'perf.review': 'the owner\'s manager', 'perf.approve': 'the department head',
     'employees.transfer': 'master_admin', 'perf.submit.own': 'staff', 'datasets.manage': 'dept_admin', 'masters.import': 'dept_admin',
 }
 

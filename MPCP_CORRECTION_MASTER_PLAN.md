@@ -39,6 +39,7 @@ decisions about real checking points and a write to real results:
 
 The provisional-scores banner clears itself when step 3 finishes, and this row closes with it.
 
+| **Workflow gate** | Owner approves `MPCP_WORKFLOW_POLICY.md` (who reviews and approves, what needs review, what unapproved results count for, amendments, deadlines, evidence) | — | Signed-off policy document | **Drafted 2026-12-30 — awaiting OD-W1…OD-W7** |
 | **3. Workflow** | Draft → Submitted → Under Review → Approved / Rejected → Resubmitted; evidence; amendments to approved data; expected-submission calendar per frequency; full audit trail; role-specific dashboards | Missing features | One department completes 2 monthly cycles in the pilot | 3–4 weeks |
 | **4. Improvement loop** | CAPA module with verification of effectiveness; repeat-deviation detection and escalation; management dashboard; production hardening (WSGI server, pinned deps) | Missing features, N8 | **PRODUCTION READY** review: security review, UAT, 2 cycles in production | 3–4 weeks |
 
@@ -72,6 +73,8 @@ Phase 1 creates `config.py`, `database/`, the Phase 1 services and `tests/`. Rou
 | `MPCP_DATABASE_MIGRATION_PLAN.md` | Start of Phase 1 (from the risk doc) | Every migration |
 | `MPCP_SCORING_POLICY.md` | Drafted and **approved 2026-12-28** | Policy changes |
 | `PHASE_2_IMPLEMENTATION_PLAN.md` | At the Policy gate, 2026-12-28 | Each checkpoint |
+| `MPCP_WORKFLOW_POLICY.md` | Drafted 2026-12-30, **awaiting the owner's decisions** | Policy changes |
+| `PHASE_3_IMPLEMENTATION_PLAN.md` | At the Workflow gate | Each checkpoint |
 | `MPCP_TEST_RESULTS.md` | Phase 0 | Every test run that closes a defect |
 | `MPCP_CHANGELOG.md` | Phase 0 | Every change |
 | `MPCP_DEPLOYMENT_GUIDE.md` | Phase 0 | Deployment changes |
@@ -79,6 +82,11 @@ Phase 1 creates `config.py`, `database/`, the Phase 1 services and `tests/`. Rou
 ## 6. Decisions only the owner can make
 
 Collected in `PHASE_0_AND_PHASE_1_IMPLEMENTATION_PLAN.md` §Owner decisions. The scoring-policy questions (tolerance, weightage method, missing-month treatment, overachievement, RAG bands, reviewer and approver per department) block Phase 2, not Phase 0 or 1.
+
+Still open:
+
+- **Phase 2's gate** — OD-S6 (direction, target and tolerance of every live CP), plus OD-S7, OD-S8 and OD-S9 raised during 2c. Run `python tools/rescore.py --review`, then `--dry-run`, then `--apply`. The code is merged; this is the last thing between here and PILOT READY.
+- **Phase 3's gate** — OD-W1 to OD-W7 in `MPCP_WORKFLOW_POLICY.md`. OD-W1 to OD-W4 decide the table shape, the permissions and what the reports count, so nothing is built until they are answered.
 
 ## 7. Readiness definitions
 

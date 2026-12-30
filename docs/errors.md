@@ -72,6 +72,29 @@ and as a toast for background actions.
 ## invalid_date
 400. The date is not in YYYY-MM-DD form.
 
+## wf_bad_transition
+409. The result is not in a state this step can be made from — approving something nobody has
+taken for review, or submitting something already submitted. The body names the current state and
+the states the step is legal from (`MPCP_WORKFLOW_POLICY.md` 3.1).
+
+## wf_no_review_needed
+409. Only a **non-compliant** result goes through review (OD-W2 b). This is read from the result's
+current verdict, so it changes if a CP's tolerance or target is edited, or after
+`tools/rescore.py --apply`: a result that becomes compliant leaves the review queue, and one that
+becomes non-compliant joins it.
+
+## wf_not_reviewer
+403. A result is reviewed by its owner's manager (OD-W1 a), taken from `employees.manager_id` —
+not by whoever holds `perf.review`. Someone with no manager is reviewed by the department heads.
+
+## wf_not_approver
+403. A department head approves, and **nobody approves their own result**. That second part is not
+configurable.
+
+## reason_required
+400. Rejecting a result, or amending an approved one, needs a reason: it is what the owner reads
+when the result comes back, and what the audit log keeps.
+
 ## tolerance_required
 400. A checking point cannot be saved without a tolerance. There is no default and no fallback
 anywhere in the code (scoring policy 3.2, OD-S1 c): a CP with no tolerance records results but

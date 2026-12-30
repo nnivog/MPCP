@@ -75,13 +75,50 @@ means a result nobody can act on. The one limit found and recorded rather than p
 change to a CP's **rule** does not reopen an existing approval — see
 `MPCP_WORKFLOW_POLICY.md` 3.1.
 
-## 3c — Evidence and the calendar (needs OD-W5 and OD-W6)
+## 3c-1 — The submission calendar (done)
 
-- Evidence on a result, stored under the department's data directory, never in the database and
-  never in git, inside the limits the deployment guide already sets, and covered by the backup
-  `database/backup.py` already takes.
-- The expected-submission calendar: `aggregation_service.expected_periods` already derives
-  *what* is owed per frequency. This adds *when*, which is what makes "late" mean anything.
+OD-W5 **(a)**, decided 2026-12-30: a department-wide window, defaulting to **10 days** to submit
+and **10 days** to review.
+
+- `m0011_submission_window`: one typed row per department holding the two numbers. A key/value
+  settings table would take any future setting without a migration, which is what ground rule 3
+  asks us not to have.
+- `calendar_service.month_end_ad` / `period_end_ad`: the one place the two calendars meet. A
+  deadline is counted in AD days from the end of a **BS** period, whose length comes from the
+  pinned conversion table — Shrawan is not July and the lengths differ year to year.
+- `aggregation_service.schedule`: every expected **bucket** with the result that satisfies it.
+  `with_missing` answers *was it filed?*; this answers *which window was it due in?*, which
+  differs only because a quarterly CP is owed once for three months. The anchor is the bucket's
+  **last** owed month: nothing can be late before its period is over.
+- `GET /api/workflow/calendar`, and `GET`/`PUT /api/workflow/window` for the two numbers
+  (`fy.manage`, audited as `WF_WINDOW`).
+- The Review tab gained *what is owed*, and the dashboard band's owner card now reads **overdue**
+  — the actionable half of "never filed" — with the whole-year count beside it so the two are
+  plainly the same thing measured at two moments.
+
+**Late is derived, never stored.** Widening the window changes what is late and rewrites no
+result; a test asserts the row is byte-identical afterwards. A result filed **before** the
+lifecycle existed carries no filing stamp, so it comes back as `filed_undated` rather than as a
+guess — what is *overdue*, by contrast, is derivable for every row of history, because it is
+precisely what is not there.
+
+**Gate: passed.** Seven tests over the BS month-end conversion, the bucket anchoring for a
+quarterly CP, on-time versus late on the day itself, the window's validation and capability, and
+a staff user seeing only their own 24 buckets. Checked in a browser as an admin (36 buckets: 11
+overdue, 21 not yet due, 4 filed undated) and as staff (24: 7 overdue, 14 not yet due, 3 undated).
+
+## 3c-2 — Evidence (OD-W6 a, next)
+
+OD-W6 **(a)**, decided 2026-12-30: optional on any result, required on none; a reviewer who
+wants evidence sends the result back asking for it.
+
+- A file on a result, stored under the department's data directory, never in the database and
+  never in git, inside the limits the deployment guide already sets.
+- **`database/backup.py` copies the SQLite files and nothing else**, so "covered by the backup"
+  is not true today and is the real work in this checkpoint: the manifest, the staging and the
+  all-or-nothing restore all have to learn about a directory tree. That is a change to the one
+  module whose failure mode is losing data, which is why it is split from the calendar rather
+  than bundled with it.
 
 ## 3d — Role-specific dashboards (done)
 

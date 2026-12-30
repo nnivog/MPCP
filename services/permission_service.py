@@ -150,6 +150,11 @@ POLICY = {
     # here without being written down twice (workflow policy 3.2).
     'workflow_queue': {'GET': 'perf.submit.own'},
     'workflow_transition': {'POST': 'perf.submit.own'},
+    # the calendar shows what the reader is owed, scoped like every other report;
+    # the window is a department's own policy number, so whoever manages its
+    # periods sets it (workflow policy 3.6, OD-W5 a)
+    'workflow_calendar': {'GET': RV},
+    'workflow_window': {'GET': R, 'PUT': 'fy.manage'},
 
     # analytics, dashboards, exports
     'analytics_summary': {'GET': RV}, 'analytics_widget': {'GET': RV}, 'employee_trend': {'GET': RV},

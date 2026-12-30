@@ -190,6 +190,38 @@ def with_missing(db, scored, fys, emp_ids=None, cp_ids=None):
     return rows
 
 
+def schedule(db, fys, rows, emp_ids=None, cp_ids=None):
+    """Every expected bucket, with the result that satisfies it if there is one.
+
+    `with_missing` answers *was it filed?* This answers *which window was it due
+    in?*, which is a different question only because a quarterly CP is owed once
+    for three months (policy 3.3): a deadline attaches to the **bucket**, not to
+    each month in it (workflow policy 3.6, OD-W5 a). The anchor is the bucket's
+    **last** owed month, because nothing can be late before its period is over.
+
+    No date arithmetic happens here. What a bucket owes is an expectation, and
+    when it is due is a calendar question the caller asks `calendar_service`.
+    """
+    have = {}
+    for r in rows:
+        have.setdefault((r.get('emp_id'), r.get('cp_id')), {})[r.get('period_key')] = r
+    out = []
+    for ident, owed_keys in assignments(db, fys, emp_ids, cp_ids).items():
+        emp_id, cp_id, mp_id, freq, emp_code, cp_ref, mp_ref, _weight = ident
+        owed, mine = set(owed_keys), have.get((emp_id, cp_id), {})
+        for fy in fys:
+            for bucket, keys in expected_periods(fy, freq):
+                in_fy = [k for k in keys if k in owed]
+                if not in_fy:
+                    continue
+                out.append({
+                    'emp_id': emp_id, 'emp_code': emp_code, 'cp_id': cp_id, 'cp_ref': cp_ref,
+                    'mp_id': mp_id, 'mp_ref': mp_ref, 'fy': fy, 'freq': freq, 'bucket': bucket,
+                    'period_key': in_fy[-1], 'bs_month': _month_of(in_fy[-1]),
+                    'result': next((mine[k] for k in in_fy if k in mine), None)})
+    return out
+
+
 # ── roll-up (policy 3.7) ────────────────────────────────────────────────────
 
 def _cell_of(row):

@@ -1,10 +1,11 @@
 # MPCP workflow policy
 
-Status: **APPROVED in part by the owner on 2026-12-30.** Decisions taken: OD-W1 **(a)** manager
-reviews / head approves, OD-W2 **(b)** only non-compliant results are reviewed, OD-W3 **(b)**
-submitted results are scored immediately and approval is a separate flag, OD-W4 **(a)** an
-amendment reopens the result into a new review cycle. OD-W5, OD-W6 and OD-W7 are open and do not
-block the first checkpoints.
+Status: **APPROVED by the owner on 2026-12-30.** Decisions taken: OD-W1 **(a)** manager reviews /
+head approves, OD-W2 **(b)** only non-compliant results are reviewed, OD-W3 **(b)** submitted
+results are scored immediately and approval is a separate flag, OD-W4 **(a)** an amendment
+reopens the result into a new review cycle, OD-W5 **(a)** a department-wide submission window of
+10 days and 10 days, OD-W6 **(a)** evidence optional and never required. OD-W7 shipped as
+drafted; OD-W8 and OD-W9 were raised by 3b and ship with the narrow reading of each.
 
 **What those choices make this.** OD-W2 (b) and OD-W3 (b) together mean the workflow is **not a
 gate on the figures**: every submitted result is scored and reported exactly as it is today, and
@@ -168,17 +169,24 @@ This one touches the approved scoring policy, so it needs care. Policy 3.3 alrea
 The expectation side already knows *what* is owed (`expected_periods`). It does not know *when*.
 A deadline is needed before "late" means anything, and before any reminder can be sent.
 
-- **(a) Recommended — a department-wide submission window: results for a BS month are due N days
+- **(a) CHOSEN — a department-wide submission window: results for a BS month are due N days
   after that month ends, and review M days after that.** Two numbers per department, editable,
-  with sensible defaults. Simple to explain and to administer.
+  defaulting to **10 and 10**. Simple to explain and to administer, and one place to change it.
 - **(b) Per-frequency deadlines** (monthly N days, quarterly M days, annual K days).
 - **(c) Per-CP deadlines.** Most accurate, most upkeep, and the owner is already reviewing a
   tolerance for every CP in Phase 2.
 
+A quarterly or annual CP is due the same number of days after **its own** bucket ends, not after
+each month: `expected_periods` already says which bucket a result satisfies, so the window is
+applied to the bucket rather than invented per frequency. Nothing is called late before its
+window closes, and a result filed inside the window is simply on time — "late" is a fact about
+the date it was filed, never about its score.
+
 ### 3.7 Evidence — **OD-W6**
 
-- **(a) Recommended — optional on any result, required on none to begin with; a reviewer may
-  reject asking for it.** Starts light, and the rejection reason is the lever.
+- **(a) CHOSEN — optional on any result, required on none; a reviewer may reject asking for it.**
+  Starts light, costs nothing when unused, and the rejection reason is the lever that already
+  exists. Nothing is ever blocked for want of a file.
 - **(b) Required for every result.** Thorough and heavy; at 36 results per department per year
   that is 36 files nobody may ever open.
 - **(c) Required only where a reviewer asks.** Same as (a) in practice but with a flag; it adds a
@@ -246,12 +254,14 @@ year is unlocked.
 | OD-W2 | What needs review (3.3) | (a) every result | **(b) only non-compliant results** |
 | OD-W3 | What unapproved results count for (3.4) | (a) submitted but not scored | **(b) scored immediately; approval is a separate flag** |
 | OD-W4 | Amending approved data (3.5) | (a) reopen with a new review cycle | **(a) accepted** |
-| OD-W5 | When a result is due (3.6) | (a) a department-wide window | **Open — needed before 3c** |
-| OD-W6 | Evidence (3.7) | (a) optional, a reviewer may demand it | **Open — needed before 3c** |
+| OD-W5 | When a result is due (3.6) | (a) a department-wide window | **(a) accepted, defaults 10 and 10** |
+| OD-W6 | Evidence (3.7) | (a) optional, a reviewer may demand it | **(a) accepted — optional, never required** |
 | OD-W7 | What state existing results start in | **submitted**, not approved: under OD-W2 (b) only a non-compliant result is ever approved, and claiming a year of history was reviewed when nobody reviewed it would be a lie the audit trail cannot support | **Open — needed before the migration in 3a** |
 | OD-W8 | What a reviewer may read (3.9) | the review queue only, which is what OD-W1 (a) entails and no more | **Open — raised by 3b, which shipped the narrow reading** |
 | OD-W9 | Whether a locked fiscal year stops a review transition (3.10) | **yes**, as it stops every other write to `perf` | **Open — raised by 3b, which shipped the lock** |
 
-OD-W1 to OD-W4 are answered, which is everything the table shape, the permissions and the
-reports depend on, so checkpoints 3a and 3b are built. OD-W5 to OD-W9 are small and are raised
-again at the checkpoint that needs each; none of them blocks 3d.
+Every decision Phase 3 builds on is now taken. OD-W1 to OD-W4 settled the table shape, the
+permissions and what the reports count, and 3a, 3b and 3d are built on them; OD-W5 and OD-W6
+settle the submission calendar and evidence, which is 3c. OD-W8 and OD-W9 remain open as
+*questions about behaviour that already ships*, not as blockers: each can be changed later
+without a migration.

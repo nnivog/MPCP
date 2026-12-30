@@ -729,7 +729,8 @@ tbody tr:hover .row-actions{opacity:1}
     <div class="section-head">
       <div><h2>Review</h2>
         <p>Non-compliant results waiting on you, oldest first, and anything sent back to you.
-           A review records that a named person looked at a failure; it moves no figure.</p></div>
+           A review records that a named person looked at a failure; it moves no figure.
+           Below them: what is owed, when it was due, and what is past its window.</p></div>
       <div class="flex gap-8"><button class="btn btn-ghost btn-sm" onclick="renderReview()">&#8635; Refresh</button></div>
     </div>
     <div id="review-content"><div class="spinner"></div></div>
@@ -4033,6 +4034,73 @@ function wfTable(rows, showOwner, empty) {
     <tbody>${rows.map(r=>wfRow(r, showOwner)).join('')}</tbody></table></div>`
 }
 
+// ── THE SUBMISSION CALENDAR (Phase 3c, MPCP_WORKFLOW_POLICY.md 3.6) ─────────
+// A deadline hangs off the BS period's end, so a quarterly CP is due after its
+// quarter, not after each of its months. "Filed, undated" is not a hedge: a
+// result written before the lifecycle existed carries no filing stamp, and
+// calling it on time or late would be a claim the data cannot support.
+const CAL_LABEL = {overdue:'Overdue', due:'Not yet due', late:'Filed late',
+                   on_time:'Filed on time', filed_undated:'Filed, undated'}
+const CAL_CLASS = {overdue:'badge-nc', due:'badge-gray', late:'badge-pct-amber',
+                   on_time:'badge-c', filed_undated:'badge-blue'}
+const calBadge = st => `<span class="badge ${CAL_CLASS[st]||'badge-gray'}">${esc(CAL_LABEL[st]||st)}</span>`
+const windowLine = w => `Due <strong>${w.submit_days}</strong> day${w.submit_days===1?'':'s'} after the `
+  + `period ends, reviewed <strong>${w.review_days}</strong> day${w.review_days===1?'':'s'} after that.`
+
+function calWindowForm() {
+  const w = (S.calendar && S.calendar.window) || {submit_days:10, review_days:10}
+  openModal('Submission window', `
+    <p class="text-xs text-muted" style="margin-bottom:10px">Two numbers for the whole department.
+      Changing them rewrites no result: whether something was late is worked out from the window
+      every time it is asked, so what was late yesterday can be on time today.</p>
+    <div class="form-group"><label class="form-label">Days to submit, after the period ends *</label>
+      <input class="form-input" id="w-submit" type="number" min="0" max="365" value="${w.submit_days}"></div>
+    <div class="form-group"><label class="form-label">Days to review, after that *</label>
+      <input class="form-input" id="w-review" type="number" min="0" max="365" value="${w.review_days}"></div>`,
+    [{label:'Save', cls:'btn-primary', fn:async function(){
+      try {
+        await api.put('/api/workflow/window', {submit_days:+q('#w-submit').value,
+                                               review_days:+q('#w-review').value})
+        closeModal(); toast('Submission window saved','ok'); await renderReview()
+      } catch(e) { showErr(e) }
+    }}])
+}
+
+function calTable(rows) {
+  if(!rows.length) return '<p class="text-xs text-muted italic">Nothing is owed and overdue.</p>'
+  return `<div class="tbl-wrap"><table>
+    <thead><tr><th>Period</th><th>Employee</th><th>CP</th><th>Due</th>
+      <th title="Days past the due date; negative means it is not due yet">By</th>
+      <th>State</th><th>Verdict</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr>
+      <td class="text-xs text-muted">${esc(r.bs_month||'')} <span class="text-xxs">${esc(r.freq||'')}</span></td>
+      <td class="font-bold">${esc(r.emp_name||r.emp_code||'')}</td>
+      <td><span class="ref-badge ref-badge-blue">${esc(r.cp_ref||'')}</span></td>
+      <td class="text-xs">${esc(r.due)}</td>
+      <td class="text-xs" style="font-weight:700;color:${r.days>0?'var(--red)':'var(--muted)'}">${r.days!=null?(r.days>0?'+':'')+r.days+' d':'—'}</td>
+      <td>${calBadge(r.state)}</td>
+      <td>${r.status?statusBadge(r.status):'<span class="text-xxs text-muted">—</span>'}</td>
+    </tr>`).join('')}</tbody></table></div>`
+}
+
+function calCard(c) {
+  if(!c || !c.fy) return ''
+  const n = c.counts || {}
+  const owing = (c.rows||[]).filter(r=>r.state==='overdue')
+  const chip = (st,v) => `<span class="badge ${CAL_CLASS[st]}" style="margin-right:6px">${esc(CAL_LABEL[st])} ${v||0}</span>`
+  const mayEdit = ((S.authUser||{}).capabilities||[]).indexOf('fy.manage') >= 0
+  return `<div class="card mb-20"><div class="card-head">
+      <p>&#128197; What is owed — FY ${esc(c.fy)}</p>
+      ${mayEdit?'<button class="btn btn-ghost btn-sm" style="margin-left:auto" onclick="calWindowForm()">Window</button>':''}
+    </div>
+    <div class="card-body">
+      <p class="text-xs text-muted" style="margin-bottom:10px">${windowLine(c.window)}</p>
+      <div style="margin-bottom:12px">${['overdue','due','late','on_time','filed_undated'].map(k=>chip(k,n[k])).join('')}</div>
+      ${calTable(owing.slice(0,30))}
+      ${owing.length>30?`<p class="text-xs text-muted mt-8">Showing 30 of ${owing.length} overdue.</p>`:''}
+    </div></div>`
+}
+
 // ── YOUR WORK (Phase 3d, PHASE_3_IMPLEMENTATION_PLAN.md) ────────────────────
 // One band, not three dashboards. Each card appears when it applies to the
 // person looking — two for a staff member, three for a team lead, four for a
@@ -4053,18 +4121,27 @@ async function renderWorkBand() {
   const u = S.authUser || {}
   const caps = u.capabilities || []
   if (caps.indexOf('perf.submit.own') < 0) { host.innerHTML = ''; return }
+  const fyq = encodeURIComponent(S.currentFY||'')
   let r
-  try { r = await api.get('/api/workflow/queue?fy='+encodeURIComponent(S.currentFY||'')) }
+  try { r = await api.get('/api/workflow/queue?fy='+fyq) }
   catch(e) { host.innerHTML = ''; return }   // the dashboard still stands without it
+  // one number for "what you owe", and it is the actionable one: a bucket whose
+  // window has closed. The whole-FY count of what was never filed is beside it,
+  // so the two are plainly the same thing measured at two moments (OD-W5 a).
+  const owed = u.employee_id
+    ? await safeGet('/api/workflow/calendar?fy='+fyq+'&emp_id='+encodeURIComponent(u.employee_id), null)
+    : null
   const n = r.counts || {}, d = r.department
   const mine = u.emp_code ? fig('by_emp', S.currentFY, u.emp_code) : NO_FIG
+  const over = owed && owed.counts ? (owed.counts.overdue || 0) : null
   const cards = []
   // both of these are about results you own, which needs an employee record: a
   // login that is not linked to one files nothing and is owed nothing
   if (u.emp_code) cards.push(bandCard(
-    "switchTab('reports')", 'Never filed, yours', mine.missing,
-    mine.missing ? 'var(--amber)' : 'var(--green)', 'FY '+esc(S.currentFY)+' · '+esc(subNote(mine)),
-    'Results expected of you in this FY that were never submitted (policy 3.3). What makes one late is still open (OD-W5).'))
+    "switchTab('review')", 'Overdue, yours', over == null ? '—' : over,
+    over ? 'var(--red)' : 'var(--green)',
+    mine.missing + ' never filed of ' + mine.expected + ' this FY',
+    'Results of yours whose submission window has closed and that are still not filed (OD-W5 a). The note counts everything not filed yet, due or not.'))
   if (u.emp_code) cards.push(bandCard(
     "switchTab('review')", 'Sent back to you', n.sent_back || 0,
     (n.sent_back ? 'var(--red)' : 'var(--muted)'),
@@ -4087,9 +4164,13 @@ async function renderWorkBand() {
 async function renderReview() {
   const c = q('#review-content'); if(!c) return
   c.innerHTML = '<div class="spinner"></div>'
-  let r
+  let r, cl
   try { r = await api.get('/api/workflow/queue') }
   catch(e) { c.innerHTML = '<p class="text-xs text-muted">Could not load the review queue: '+esc(e.message)+'</p>'; return }
+  // the calendar is a separate question — what is owed, not what failed — so the
+  // queue still shows if it is unavailable
+  cl = await safeGet('/api/workflow/calendar?fy='+encodeURIComponent(S.currentFY||''), null)
+  S.calendar = cl
   const n = r.counts || {}
   const box = (v, lbl, color, tip) => `<div class="stat-box" title="${esc(tip||'')}">
       <div style="font-size:26px;font-weight:900;font-family:'Syne',sans-serif;color:${color}">${v==null?'—':v}</div>
@@ -4107,9 +4188,10 @@ async function renderReview() {
         r.can.review || r.can.approve
           ? 'Nothing is waiting on you. Only a non-compliant result goes through review (OD-W2 b).'
           : 'You do not review anyone\u2019s results. A reviewer is the owner\u2019s manager (OD-W1 a).')}</div></div>
-    <div class="card"><div class="card-head"><p>&#128228; Yours to act on</p></div>
+    <div class="card mb-20"><div class="card-head"><p>&#128228; Yours to act on</p></div>
       <div class="card-body">${wfTable(r.my_open||[], false,
-        'Nothing of yours is in draft or has been sent back.')}</div></div>`
+        'Nothing of yours is in draft or has been sent back.')}</div></div>
+    ${calCard(cl)}`
 }
 
 function renderYoYReport(){

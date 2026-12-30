@@ -1616,6 +1616,120 @@ def _dept_backlog(db, caps, fy=None):
             'oldest_days': max(ages) if ages else None}
 
 
+#: what a department settles once and every deadline is counted from (OD-W5 a)
+_WINDOW_FIELDS = ('submit_days', 'review_days')
+
+
+def window_of(db):
+    """The department's submission window, with the approved defaults behind it.
+
+    Migration 0011 writes the row for every department, so the fallback is only
+    for one deleted by hand: a department still has to answer "when was this
+    due?", and the defaults the owner approved are a better answer than a crash.
+    """
+    row = db.execute('SELECT submit_days, review_days FROM dept_settings WHERE id=1').fetchone()
+    return {k: int((row[k] if row and row[k] is not None else 10)) for k in _WINDOW_FIELDS}
+
+
+@app.route('/api/workflow/window', methods=['GET', 'PUT'])
+def workflow_window():
+    """Read or set the department's submission window (workflow policy 3.6).
+
+    Two numbers: a result is due `submit_days` after its period ends, and its
+    review `review_days` after that. Changing them moves no figure and rewrites
+    no result — what was late yesterday may be on time today, because "late" is
+    derived from the window every time it is asked, never stored.
+    """
+    db = get_db()
+    if request.method == 'GET':
+        return jsonify(window_of(db))
+    d = request.json or {}
+    old = window_of(db)
+    new = {}
+    for k in _WINDOW_FIELDS:
+        v = _num(d.get(k, old[k]), None)
+        if v is None or v != int(v) or not 0 <= v <= 365:
+            raise ApiError('bad_request', f'{k} must be a whole number of days from 0 to 365',
+                           field=k, value=d.get(k))
+        new[k] = int(v)
+    u = current_user() or {}
+    with atomic_with_master(db):
+        db.execute('INSERT OR IGNORE INTO dept_settings(id) VALUES(1)')
+        db.execute('UPDATE dept_settings SET submit_days=?, review_days=?, updated_at=?, '
+                   'updated_by=? WHERE id=1',
+                   (new['submit_days'], new['review_days'],
+                    datetime.datetime.now().isoformat(timespec='seconds'),
+                    u.get('full_name') or u.get('username') or ''))
+        log_audit('WF_WINDOW', 'dept_settings', g.dept_code,
+                  f"Submission window {old['submit_days']}/{old['review_days']} -> "
+                  f"{new['submit_days']}/{new['review_days']} days",
+                  conn=db, dept_code=g.dept_code, old=old, new=new,
+                  reason=(d.get('reason') or ''))
+    return jsonify(new)
+
+
+#: how a bucket stands against its window. `filed_undated` is not a hedge: a
+#: result written before the lifecycle existed has no filing stamp, and calling
+#: it on time or late would be a claim the data cannot support.
+ON_TIME, LATE, FILED_UNDATED, DUE, OVERDUE = (
+    'on_time', 'late', 'filed_undated', 'due', 'overdue')
+
+
+@app.route('/api/workflow/calendar')
+def workflow_calendar():
+    """What is owed, when it was due, and what that makes it (OD-W5 a).
+
+    Every expected bucket for the FY, not only the ones with a result: what is
+    *overdue* is precisely what is not there, and that is derivable for every
+    row of history. Whether a result that does exist was filed late needs the
+    moment it was filed, which only `wf_state`'s stamp records, so results that
+    predate the lifecycle come back as `filed_undated` rather than as a guess.
+
+    Staff see their own rows: `_scored_rows` and `assignments` are both scoped
+    (OD6), and the expectation side has to be scoped too or a report names
+    colleagues through their missing months.
+    """
+    db = get_db()
+    fy = request.args.get('fy') or (_all_fys(db) or [None])[-1]
+    if not fy:
+        return jsonify({'fy': None, 'window': window_of(db), 'rows': [], 'counts': {}})
+    win = window_of(db)
+    emp = request.args.get('emp_id') or None
+    scope = _read_scope()
+    emps = [emp] if emp else None
+    if scope is not None:
+        emps = [e for e in (emps or scope) if e in scope] or [_NO_EMPLOYEE]
+    rows = aggs.score(aggs.load(db, fys=[fy], emp_ids=emps))
+    names = _emp_attr(db, 'SELECT id, name FROM employees')
+    today = datetime.date.today()
+    out = []
+    for item in aggs.schedule(db, [fy], rows, emp_ids=emps):
+        due = cal.period_end_ad(item['period_key']) + datetime.timedelta(days=win['submit_days'])
+        res = item['result']
+        filed = (res or {}).get('wf_at')
+        filed_on = str(filed)[:10] if filed else None
+        if res is None:
+            state = OVERDUE if today > due else DUE
+        elif not filed_on:
+            state = FILED_UNDATED
+        else:
+            state = LATE if filed_on > due.isoformat() else ON_TIME
+        out.append({
+            'emp_code': item['emp_code'], 'emp_name': names.get(item['emp_id'], ('',))[0],
+            'cp_ref': item['cp_ref'], 'mp_ref': item['mp_ref'], 'freq': item['freq'],
+            'bucket': item['bucket'], 'bs_month': item['bs_month'], 'fy': item['fy'],
+            'due': due.isoformat(), 'filed_on': filed_on, 'state': state,
+            'days': (today - due).days if res is None else (
+                (datetime.date.fromisoformat(filed_on) - due).days if filed_on else None),
+            'id': (res or {}).get('id'), 'status': (res or {}).get('status'),
+            'review_due': (due + datetime.timedelta(days=win['review_days'])).isoformat()})
+    out.sort(key=lambda r: (r['due'], r['emp_code'] or '', r['cp_ref'] or ''))
+    counts = collections.Counter(r['state'] for r in out)
+    return jsonify({'fy': fy, 'window': win, 'rows': out,
+                    'counts': {k: counts.get(k, 0)
+                               for k in (OVERDUE, DUE, LATE, ON_TIME, FILED_UNDATED)}})
+
+
 @app.route('/api/workflow/<pid>/<action>', methods=['POST'])
 def workflow_transition(pid, action):
     """Make one lifecycle transition.

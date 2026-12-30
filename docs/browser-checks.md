@@ -52,6 +52,8 @@ a **staff** view gets looked at.
 | The dashboard's "Your work" band shows the head 1 failure waiting on them, 50 days old, and 1 of 1 open in the department | pass |
 | As **staff** (`--user staffa`, 5 screens): the band shows 21 never filed out of 24 expected, nothing sent back, and **no** department card | pass |
 | As **staff**: the Review tab opens and says they review nobody, rather than showing an empty queue | pass |
+| "What is owed" lists every expected bucket against its window: as admin 11 overdue, 21 not yet due, 4 filed-undated of 36; as staff 7, 14 and 3 of their own 24 | pass |
+| The submission window is shown in words and is editable only with `fy.manage` (no Window button as staff) | pass |
 
 **Two defects this found that no unit test did:** the exception panel counted months nobody had
 filed as "repeat failures" for a CP, and the CP upload banner still listed the old required

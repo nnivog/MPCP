@@ -83,14 +83,37 @@ change to a CP's **rule** does not reopen an existing approval — see
 - The expected-submission calendar: `aggregation_service.expected_periods` already derives
   *what* is owed per frequency. This adds *when*, which is what makes "late" mean anything.
 
-## 3d — Role-specific dashboards and the gate
+## 3d — Role-specific dashboards (done)
 
-- Staff: what was sent back to me, and what I still owe this month.
-- Reviewer: failures waiting for me, oldest first.
-- Head: how many failures are waiting and for how long — the number that matters most under
-  OD-W3 (b), because an approval moves no figure and the queue is the only signal that the
-  workflow is being used.
-- `MPCP_TEST_RESULTS.md` regenerated; the master plan's Phase 3 row closed after two cycles.
+**One band, not three dashboards.** Each card appears when it applies to the person looking, so
+a staff member sees three and a department head four, and there is one code path rather than one
+per role. It sits above the dashboard's own content, which now re-renders beneath it rather than
+replacing it — the provisional banner survives a layout render for the same reason.
+
+- **Staff** — what was sent back to you (and what you left in draft), and how many results you
+  were expected to file this year and never did. It is labelled *never filed*, not *late*:
+  what makes a submission late is **OD-W5**, which is open, and counting a month nobody filed is
+  a fact where calling it late would be a rule nobody has approved.
+- **Reviewer** — failures waiting on you and the age of the oldest; the Review tab lists them
+  oldest first. `can.review` is the **relationship**, not the capability: staff hold
+  `perf.review` because a team lead is often a staff user, so someone who manages nobody is told
+  that rather than shown an empty queue for ever.
+- **Head** — the department's open failures for the FY, out of its total, with the oldest age.
+  A head's own queue is not that number: a failure nobody picked up sits at `submitted` under
+  its team lead and is in no one else's queue. Under OD-W3 (b) an approval moves no figure, so
+  this is the only signal that the review is happening at all. Bounded to one FY, because
+  deriving it scores every row of that year.
+- `tools/browser_check.py --user` signs in as any demo user and visits the screens that user may
+  open, which is how the **staff** view of a screen gets looked at for the first time.
+- `MPCP_TEST_RESULTS.md` regenerated.
+
+**Gate: passed.** The department figure is refused to anyone without `perf.approve`, counts only
+non-compliant results, excludes the ones already signed off while still counting them as
+failures, and honours the FY asked for. Checked in a browser as a department admin (13 screens)
+and as a staff user (5 screens).
+
+The master plan's Phase 3 row closes when one department completes **two monthly cycles in the
+pilot** — that is the owner's, not the code's, and 3c is still ahead of it.
 
 ## Risks
 

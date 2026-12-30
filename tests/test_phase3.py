@@ -283,6 +283,7 @@ def test_the_queue_names_only_the_failures_this_reviewer_may_act_on(env):
     assert q['waiting_for_me'][0]['actions'] == ['take']
     assert q['counts'] == {'waiting': 1, 'my_open': 0, 'under_review': 0, 'sent_back': 0,
                            'oldest_days': q['waiting_for_me'][0]['age_days']}
+    assert q['can'] == {'review': True, 'approve': True}
     assert q['my_open'] == []
 
 
@@ -306,6 +307,7 @@ def test_a_staff_member_who_reviews_nobody_has_an_empty_queue(env):
     db.close()
     q = login('staffa').get('/api/workflow/queue').get_json()
     assert (q['waiting_for_me'], q['my_open']) == ([], [])
+    assert q['can']['review'] is False, 'they hold the capability and review nobody'
 
 
 def test_a_user_with_no_employee_link_reviews_nothing(env):
@@ -433,3 +435,44 @@ def test_a_locked_year_refuses_a_transition(env):
                     json={'reason': 'year end', 'locked': True}).get_json()['locked']
     r = login('heada').post(f'/api/workflow/{pid}/take')
     assert r.status_code == 403 and r.get_json()['code'] == 'fy_locked'
+
+
+# ── 3d: the role-specific dashboard band ────────────────────────────────────
+
+def test_only_an_approver_sees_the_department_backlog(env):
+    db = dept_db('demo_a')
+    _nc(db)
+    db.close()
+    assert login('staffa').get('/api/workflow/queue').get_json()['department'] is None
+
+
+def test_the_department_backlog_counts_this_year_s_unsigned_failures(env):
+    """A head's own queue is not this number: a failure nobody picked up sits
+    under its team lead and is in no one else's queue. OD-W3 (b) makes this the
+    only signal that the review is happening at all."""
+    db = dept_db('demo_a')
+    _nc(db)                                                             # a failure
+    _nc(db, 'A3', 'A-003', M2)                                          # and another
+    _nc(db, 'A2', 'A-002', '2082-83/M01')                               # one last year
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 3.0, unit='Days')    # and a pass
+    db.commit()
+    db.close()
+    head = login('heada')
+    d = head.get('/api/workflow/queue').get_json()['department']
+    assert d['fy'] == FY, 'the latest year, unless one is named'
+    assert (d['failures'], d['open'], d['under_review']) == (2, 2, 0)
+    assert d['oldest_days'] is None, 'a row with no stamp has no age to report'
+    assert head.get('/api/workflow/queue?fy=2082-83').get_json()['department']['open'] == 1
+
+
+def test_a_signed_off_failure_leaves_the_backlog_but_stays_a_failure(env):
+    db = dept_db('demo_a')
+    pid = _nc(db)
+    db.close()
+    head = login('heada')
+    head.post(f'/api/workflow/{pid}/take')
+    d = head.get('/api/workflow/queue').get_json()['department']
+    assert (d['open'], d['under_review'], d['oldest_days']) == (1, 1, 0)
+    head.post(f'/api/workflow/{pid}/approve')
+    d = head.get('/api/workflow/queue').get_json()['department']
+    assert (d['failures'], d['open']) == (1, 0), 'signed off, and still a failure'

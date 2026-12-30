@@ -17,20 +17,23 @@ Screenshots: `.gstack/browse-reports/2026-11-11-1037/screenshots/` (not committe
 Not checked in a browser: the HuggingFace iframe login (deferred with OD3) and the transfer dialog
 (covered by API tests only).
 
-## Browser checks (Phase 2, 2026-12-30)
+## Browser checks (Phase 2 and 3, 2026-12-30)
 
-Phase 2 rewrote every figure-producing screen, and `index.html` is one 7,000-line script. Two
-checks cover it, both in the repo and both runnable by anyone:
+Phase 2 rewrote every figure-producing screen and Phase 3 added two more, and `index.html` is one
+7,000-line script. Two checks cover it, both in the repo and both runnable by anyone:
 
 ```bash
 python tools/browser_check.py            # a real headless Chromium against the running app
+python tools/browser_check.py --user staffa      # the same, as a staff user
 python tools/render_fixture.py && node tools/render_check.mjs   # the stub-DOM harness
 ```
 
-`browser_check.py` starts the app on a throwaway data directory, signs in as a department
-admin, clicks through every screen Phase 2 touched, and fails on a JavaScript error, a failed
-request, a figure rendered as `undefined`/`NaN`/`[object Object]`, or **a chart canvas that
-drew nothing**. It writes a screenshot per screen.
+`browser_check.py` starts the app on a throwaway data directory, signs in, clicks through every
+screen, and fails on a JavaScript error, a failed request, a figure rendered as
+`undefined`/`NaN`/`[object Object]`, or **a chart canvas that drew nothing**. It writes a
+screenshot per screen. `--user NAME` picks the demo user: the default `heada` is a department
+admin and sees every screen; any other user visits only the screens they may open, which is how
+a **staff** view gets looked at.
 
 | Check | Result |
 |---|---|
@@ -46,6 +49,9 @@ drew nothing**. It writes a screenshot per screen.
 | Quick Entry shows the Actual value field and the CP's scoring rule | pass |
 | The CP list shows each CP's rule ("target 95 %, higher is better, tolerance ±5 %") and weight | pass |
 | The Review queue lists A-003's failure (76 against a 95 target) with its verdict, its stage and the one action the server allows | pass |
+| The dashboard's "Your work" band shows the head 1 failure waiting on them, 50 days old, and 1 of 1 open in the department | pass |
+| As **staff** (`--user staffa`, 5 screens): the band shows 21 never filed out of 24 expected, nothing sent back, and **no** department card | pass |
+| As **staff**: the Review tab opens and says they review nobody, rather than showing an empty queue | pass |
 
 **Two defects this found that no unit test did:** the exception panel counted months nobody had
 filed as "repeat failures" for a CP, and the CP upload banner still listed the old required
@@ -56,6 +62,6 @@ and is what to reach for while editing a screen; it renders 15 screens, stubs Ch
 cannot see a chart that fails to draw.
 
 Not checked: visual design and layout (nothing asserts that a screen *looks* right), responsive
-and print styles, and the staff and master-admin views — `browser_check.py` signs in as a
-department admin only. A browser pass over the
-Phase 2 screens is still worth doing before the pilot.
+and print styles, and the master-admin view. The staff view is now covered for the five screens
+a staff user can open; the rest of their experience, and a design pass over the Phase 2 screens,
+are still worth doing before the pilot.

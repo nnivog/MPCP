@@ -48,6 +48,9 @@ class Config:
         self.MIGRATE_LOCK = os.path.join(self.DATA_DIR, '.migrate.lock.db')
         self.SENTINEL = os.path.join(self.DATA_DIR, '.persist-sentinel')
         self.RESTORE_PENDING = os.path.join(self.DATA_DIR, 'restore-pending')
+        # evidence lives beside the databases, never inside one and never in git
+        # (MPCP_WORKFLOW_POLICY.md 3.7); database/backup.py archives this tree
+        self.EVIDENCE_DIR = os.path.join(self.DATA_DIR, 'evidence')
 
         self.SECURE_COOKIES = _bool('MPCP_SECURE_COOKIES')
         samesite = os.environ.get('MPCP_COOKIE_SAMESITE', 'Lax').strip().capitalize()
@@ -64,12 +67,14 @@ class Config:
         self.BUSY_TIMEOUT_MS = _int('MPCP_BUSY_TIMEOUT_MS', 5000)
         self.BACKUP_KEEP = _int('MPCP_BACKUP_KEEP', 30)
         self.RESTORE_MAX_MB = _int('MPCP_RESTORE_MAX_MB', 50)
+        self.EVIDENCE_MAX_MB = _int('MPCP_EVIDENCE_MAX_MB', 10)
         self.AUTO_MIGRATE = _bool('MPCP_AUTO_MIGRATE', '1')
         self.PORT = _int('MPCP_PORT', 7860)
         self.HOST = os.environ.get('MPCP_HOST', '127.0.0.1')
 
     def ensure_dirs(self):
-        for d in (self.DATA_DIR, self.BACKUP_DIR, self.REPORTS_DIR, self.LOG_DIR):
+        for d in (self.DATA_DIR, self.BACKUP_DIR, self.REPORTS_DIR, self.LOG_DIR,
+                  self.EVIDENCE_DIR):
             os.makedirs(d, exist_ok=True)
 
     def secret_key(self):

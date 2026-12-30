@@ -91,6 +91,12 @@ d.execute("INSERT INTO sectors(id,code,name,color,sort_order) VALUES('S1','WH','
 d.execute("INSERT INTO emp_locations(emp_id,loc_id,is_primary) VALUES('A2','L1',1)")
 d.execute("INSERT INTO emp_sectors(emp_id,sector_id,is_primary) VALUES('A2','S1',1)")
 d.execute("INSERT OR IGNORE INTO mp_owners(mp_id,emp_id) VALUES('mpA1','A2')")
+# a memo on the failure the review queue shows, so the paperclip carries a count
+os.makedirs(os.path.join(cfg.EVIDENCE_DIR, 'demo_a', 'b4'), exist_ok=True)
+open(os.path.join(cfg.EVIDENCE_DIR, 'demo_a', 'b4', 'abc123.pdf'), 'wb').write(b'%PDF-1.4 memo')
+d.execute("INSERT INTO evidence(id,perf_id,filename,stored,size,sha256,content_type,"
+          "uploaded_by,uploaded_at) VALUES('e1','b4','August memo.pdf','abc123.pdf',13,'',"
+          "'application/pdf','Staff A2','2026-12-01T09:00:00')")
 d.commit(); d.close()
 '''
 

@@ -1,7 +1,16 @@
 """Backup and all-or-nothing restore (plan 0.9).
 
 A backup is DATA_DIR/backups/<id>/ holding an online-backup copy of master.db
-and every department DB plus manifest.json (sha256 and size per file).
+and every department DB plus manifest.json (sha256 and size per file), and —
+since evidence (MPCP_WORKFLOW_POLICY.md 3.7) — evidence.zip, the whole evidence
+tree in one archive with its own checksum in the manifest.
+
+Evidence is a **directory**, which the all-or-nothing restore had to learn: it
+is staged by extracting beside the live tree, swapped in with the same rename
+that moves a database into place, and reversed the same way. A backup that
+carries no archive at all predates the feature and leaves the live tree alone —
+it cannot speak about evidence, and silently deleting files it never saw would
+be the opposite of a restore.
 Routine and manual backups rotate (keep MPCP_BACKUP_KEEP); pre-migration,
 pre-restore and pre-delete backups are pinned and never rotated out.
 
@@ -16,12 +25,18 @@ import json
 import os
 import shutil
 import sqlite3
+import zipfile
 
 #: kept through rotation: the only way back from a write that cannot be undone.
 #: pre-rescore belongs here for the same reason pre-migration does — it is taken
 #: immediately before every stored score is rewritten (tools/rescore.py --apply).
 PINNED_KINDS = ('pre-migration', 'pre-restore', 'pre-delete', 'pre-rescore')
 LOCK_FILES = ('.app.lock.db', '.migrate.lock.db')
+#: the evidence tree, archived whole. The manifest keeps it out of `files`,
+#: which means "SQLite databases to swap": it is neither, and a restore that
+#: ran integrity_check over a zip would simply refuse itself.
+EVIDENCE_ARCHIVE = 'evidence.zip'
+EVIDENCE_DIRNAME = 'evidence'
 SQLITE_HEADER = b'SQLite format 3\x00'
 
 
@@ -47,6 +62,72 @@ def db_files(data_dir):
             continue
         out.append(p)
     return out
+
+
+def evidence_dir(cfg):
+    return getattr(cfg, 'EVIDENCE_DIR', None) or os.path.join(cfg.DATA_DIR, EVIDENCE_DIRNAME)
+
+
+def archive_evidence(cfg, dst):
+    """Zip the evidence tree into dst; returns the file count, or None when there
+    is no tree at all.
+
+    An **empty** tree still produces an archive, because "this backup was taken
+    when nothing was attached" and "this backup predates evidence" must not look
+    the same to a restore: the first should empty the tree, the second must not
+    touch it.
+    """
+    root = evidence_dir(cfg)
+    if not os.path.isdir(root):
+        return None
+    names = []
+    for base, _dirs, files in os.walk(root):
+        for n in files:
+            full = os.path.join(base, n)
+            names.append((full, os.path.relpath(full, root).replace(os.sep, '/')))
+    names.sort(key=lambda t: t[1])
+    with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as z:
+        for full, name in names:
+            z.write(full, name)
+    return len(names)
+
+
+def _zip_members(z):
+    """The entries of an evidence archive, refusing any that is not a plain
+    relative path.
+
+    A staged restore is uploaded, so this archive is untrusted input: an entry
+    named `../../app.py` would otherwise be written wherever it asked. An unsafe
+    entry rejects the whole restore rather than being skipped — an archive that
+    cannot be trusted whole cannot be trusted in part.
+    """
+    out = []
+    for info in z.infolist():
+        if info.is_dir():
+            continue
+        parts = info.filename.replace('\\', '/').split('/')
+        if info.filename.startswith('/') or ':' in parts[0] or any(p in ('..', '') for p in parts):
+            raise BackupError('restore_rejected',
+                              f'{info.filename}: unsafe path in the evidence archive')
+        out.append(info)
+    return out
+
+
+def extract_evidence(src_zip, dest):
+    """Extract an evidence archive into a directory we chose, checked entry by
+    entry. The caller swaps `dest` into place; nothing is written live here."""
+    os.makedirs(dest, exist_ok=True)
+    with zipfile.ZipFile(src_zip) as z:
+        members = _zip_members(z)
+        bad = z.testzip()
+        if bad:
+            raise BackupError('restore_failed', f'{bad}: corrupt entry in the evidence archive')
+        for info in members:
+            target = os.path.join(dest, *info.filename.replace('\\', '/').split('/'))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(info) as sf, open(target, 'wb') as df:
+                shutil.copyfileobj(sf, df)
+    return dest
 
 
 def _now_id(kind):
@@ -79,6 +160,11 @@ def create_backup(cfg, kind='manual', note=''):
         manifest = {'id': bid, 'kind': kind, 'note': note, 'pinned': kind in PINNED_KINDS,
                     'created_at': datetime.datetime.now().isoformat(timespec='seconds'),
                     'files': files}
+        arc = os.path.join(tmp, EVIDENCE_ARCHIVE)
+        count = archive_evidence(cfg, arc)
+        if count is not None:
+            manifest['evidence'] = {'archive': EVIDENCE_ARCHIVE, 'files': count,
+                                    'sha256': sha256(arc), 'size': os.path.getsize(arc)}
         with open(os.path.join(tmp, 'manifest.json'), 'w') as f:
             json.dump(manifest, f, indent=2)
         os.replace(tmp, bdir)
@@ -128,6 +214,15 @@ def verify_dir(bdir, manifest=None):
             problems.append(f'{name}: checksum mismatch')
             continue
         problems += [f'{name}: {x}' for x in integrity(p)]
+    ev = m.get('evidence')
+    if ev:
+        # checksummed like everything else, but it is a zip: integrity() would
+        # reject it for not being an SQLite database, which it never claimed to be
+        p = os.path.join(bdir, ev['archive'])
+        if not os.path.exists(p):
+            problems.append(f"{ev['archive']}: missing")
+        elif sha256(p) != ev['sha256']:
+            problems.append(f"{ev['archive']}: checksum mismatch")
     return problems
 
 
@@ -171,6 +266,7 @@ def swap_in(cfg, src_dir, manifest, fault_at=None):
     fault_at = fault_at if fault_at is not None else int(os.environ.get('MPCP_TEST_FAULT_RESTORE_AT', '0') or 0)
     pre = create_backup(cfg, 'pre-restore', note=f'before restoring {manifest.get("id", "staged")}')
     pre_dir = os.path.join(cfg.BACKUP_DIR, pre['id'])
+    ev_tmp = None
     staged = []
     try:
         for name in names:
@@ -182,12 +278,20 @@ def swap_in(cfg, src_dir, manifest, fault_at=None):
             staged.append((name, tmp))
         for name, _ in staged:
             _remove_sidecars(os.path.join(cfg.DATA_DIR, name))
+        if manifest.get('evidence'):
+            # extracted beside the live tree, never over it: the swap below is
+            # what makes it visible, and it is reversible like every other one
+            ev_tmp = os.path.join(cfg.DATA_DIR, EVIDENCE_DIRNAME + '.restore-tmp')
+            shutil.rmtree(ev_tmp, ignore_errors=True)
+            extract_evidence(os.path.join(src_dir, manifest['evidence']['archive']), ev_tmp)
     except Exception:
         for _, tmp in staged:
             if os.path.exists(tmp):
                 os.remove(tmp)
+        if ev_tmp:
+            shutil.rmtree(ev_tmp, ignore_errors=True)
         raise
-    done = []  # (target, aside or None)
+    done = []  # (target, aside or None, is_dir)
     try:
         for i, (name, tmp) in enumerate(staged, 1):
             if fault_at and i == fault_at:
@@ -197,21 +301,36 @@ def swap_in(cfg, src_dir, manifest, fault_at=None):
             if os.path.exists(target):
                 aside = target + '.pre-restore'
                 os.replace(target, aside)
-            done.append((target, aside))
+            done.append((target, aside, False))
             os.replace(tmp, target)
+        if ev_tmp:
+            target = os.path.join(cfg.DATA_DIR, EVIDENCE_DIRNAME)
+            aside = None
+            if os.path.exists(target):
+                aside = target + '.pre-restore'
+                shutil.rmtree(aside, ignore_errors=True)
+                os.replace(target, aside)
+            done.append((target, aside, True))
+            os.replace(ev_tmp, target)
     except Exception:
-        for target, aside in reversed(done):  # reverse every rename already done, byte-exact
+        for target, aside, is_dir in reversed(done):  # reverse every rename already done
             if aside:
+                # a directory rename needs its destination clear; a file rename
+                # overwrites, which is why only this branch has to make room
+                if is_dir and os.path.exists(target):
+                    shutil.rmtree(target, ignore_errors=True)
                 os.replace(aside, target)
             elif os.path.exists(target):
-                os.remove(target)
+                shutil.rmtree(target, ignore_errors=True) if is_dir else os.remove(target)
         for _, tmp in staged:
             if os.path.exists(tmp):
                 os.remove(tmp)
+        if ev_tmp:
+            shutil.rmtree(ev_tmp, ignore_errors=True)
         raise
-    for _, aside in done:
+    for _, aside, is_dir in done:
         if aside and os.path.exists(aside):
-            os.remove(aside)
+            shutil.rmtree(aside, ignore_errors=True) if is_dir else os.remove(aside)
     return pre['id']
 
 
@@ -221,7 +340,10 @@ def restore(cfg, backup_id, dry_run=False):
     probs = verify_dir(bdir, m)
     if probs:
         raise BackupError('backup_invalid', 'backup failed verification', {'problems': probs})
-    plan = {'backup_id': backup_id, 'files': sorted(m['files']), 'dry_run': dry_run}
+    plan = {'backup_id': backup_id, 'files': sorted(m['files']), 'dry_run': dry_run,
+            # a restore replaces the evidence tree too, and an operator about to
+            # do something irreversible is told what it reaches
+            'evidence_files': (m.get('evidence') or {}).get('files')}
     if dry_run:
         return plan
     plan['pre_restore_backup'] = swap_in(cfg, bdir, m)
@@ -241,8 +363,17 @@ def stage_restore(cfg, uploads):
         files = m['files']
     except (ValueError, KeyError, UnicodeDecodeError):
         raise BackupError('restore_rejected', 'manifest.json is not a valid backup manifest')
+    ev = m.get('evidence') or {}
     for name, blob in uploads.items():
         if name == 'manifest.json':
+            continue
+        if name == ev.get('archive'):
+            if len(blob) > max_bytes:
+                raise BackupError('restore_rejected',
+                                  f'{name}: larger than {cfg.RESTORE_MAX_MB} MB')
+            if hashlib.sha256(blob).hexdigest() != ev['sha256']:
+                raise BackupError('restore_rejected',
+                                  f'{name}: checksum does not match the manifest')
             continue
         if os.path.basename(name) != name or not name.endswith('.db'):
             raise BackupError('restore_rejected', f'{name}: unexpected file name')
@@ -252,9 +383,10 @@ def stage_restore(cfg, uploads):
             raise BackupError('restore_rejected', f'{name}: not an SQLite database')
         if name not in files or hashlib.sha256(blob).hexdigest() != files[name]['sha256']:
             raise BackupError('restore_rejected', f'{name}: checksum does not match the manifest')
-    if set(files) - set(uploads):
+    want = set(files) | ({ev['archive']} if ev else set())
+    if want - set(uploads):
         raise BackupError('restore_rejected', 'manifest lists files that were not uploaded',
-                          {'missing': sorted(set(files) - set(uploads))})
+                          {'missing': sorted(want - set(uploads))})
     tmp = cfg.RESTORE_PENDING + '.partial'
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
@@ -263,7 +395,7 @@ def stage_restore(cfg, uploads):
             f.write(blob)
     shutil.rmtree(cfg.RESTORE_PENDING, ignore_errors=True)
     os.replace(tmp, cfg.RESTORE_PENDING)
-    return {'staged': sorted(files)}
+    return {'staged': sorted(want)}
 
 
 def apply_pending_restore(cfg):

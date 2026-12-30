@@ -36,6 +36,13 @@ buckets), and `PUT /api/workflow/window` needs `fy.manage` — the department's 
 is a period rule, so whoever manages its periods sets it. Changing it rewrites no result:
 whether something was late is derived from the window every time it is asked (OD-W5 a).
 
+Evidence (`/api/perf/<id>/evidence`, `/api/evidence/<id>`) needs `perf.submit.own` to attach or
+remove and `reports.view` to read, and the route then checks it is **your own** result unless you
+hold `perf.edit` or `perf.submit.any`: attaching a file to someone else's result is putting words
+in their mouth. Reading is scoped by the result itself, so a staff user cannot see a colleague's
+attachment because they cannot see the colleague's result (OD6). Files are always served as an
+attachment with `X-Content-Type-Options: nosniff`.
+
 **The one widening of OD6's staff read scope.** A reviewer's queue reads the results of the
 employees `workflow_service.reviewed_by` names, which for a staff team lead means rows the staff
 view would otherwise hide: nobody can review what they cannot see. It is the queue and nothing

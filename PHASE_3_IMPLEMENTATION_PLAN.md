@@ -107,18 +107,37 @@ quarterly CP, on-time versus late on the day itself, the window's validation and
 a staff user seeing only their own 24 buckets. Checked in a browser as an admin (36 buckets: 11
 overdue, 21 not yet due, 4 filed undated) and as staff (24: 7 overdue, 14 not yet due, 3 undated).
 
-## 3c-2 — Evidence (OD-W6 a, next)
+## 3c-2 — Evidence (done)
 
 OD-W6 **(a)**, decided 2026-12-30: optional on any result, required on none; a reviewer who
-wants evidence sends the result back asking for it.
+wants evidence sends the result back asking for it. Nothing here blocks a write.
 
-- A file on a result, stored under the department's data directory, never in the database and
-  never in git, inside the limits the deployment guide already sets.
-- **`database/backup.py` copies the SQLite files and nothing else**, so "covered by the backup"
-  is not true today and is the real work in this checkpoint: the manifest, the staging and the
-  all-or-nothing restore all have to learn about a directory tree. That is a change to the one
-  module whose failure mode is losing data, which is why it is split from the calendar rather
-  than bundled with it.
+- `m0012_evidence`: the row records what was uploaded, where it is and what it hashed to. The
+  file never goes in the database. A delete is soft — that a file was attached and then removed
+  is part of the record even when the bytes are gone.
+- `services/evidence_service.py` holds the three rules that would be dangerous in two copies:
+  **the file is never stored under the name a person gave it** (a path built from untrusted text
+  is a path that can traverse), **the extension is a whitelist and the bytes are always served as
+  an attachment with `nosniff`** (an uploaded `.svg` rendered inline is a scripting hole in an
+  internal tool), and **nothing is written to the database until the bytes are on disk and
+  hashed** (a row pointing at a file that is not there is worse than no row).
+- Routes on the result and on the file; the Review tab's rows carry a paperclip with a count,
+  and the modal is where an owner attaches the memo a reviewer asked for — the same screen they
+  resubmit from, which is the whole point of OD-W6 (a).
+- **The backup had to learn about a directory.** `database/backup.py` copied the SQLite files and
+  nothing else, so the policy's "covered by the backup" was not true. It now archives the tree as
+  `evidence.zip` with its own checksum in the manifest, stages it by extracting beside the live
+  tree, and swaps it in with the same reversible rename that moves a database into place. A
+  backup that carries **no** archive predates the feature and leaves the live tree alone: it
+  cannot speak about evidence, and deleting files it never saw would be the opposite of a
+  restore.
+
+**Gate: passed.** Twelve tests, most of them about the backup rather than the feature: the
+archive is checksummed and a corrupted one is caught; a restore puts the tree back and takes away
+what was attached after it; a pre-evidence backup leaves the tree alone; an archive entry that
+escapes its directory rejects the whole restore, because a staged restore is uploaded and so the
+archive is untrusted input. Refused uploads — wrong kind, too large, empty — leave no bytes
+behind, and a locked year refuses an attachment while never refusing a read.
 
 ## 3d — Role-specific dashboards (done)
 

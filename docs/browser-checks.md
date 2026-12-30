@@ -54,6 +54,7 @@ a **staff** view gets looked at.
 | As **staff**: the Review tab opens and says they review nobody, rather than showing an empty queue | pass |
 | "What is owed" lists every expected bucket against its window: as admin 11 overdue, 21 not yet due, 4 filed-undated of 36; as staff 7, 14 and 3 of their own 24 | pass |
 | The submission window is shown in words and is editable only with `fy.manage` (no Window button as staff) | pass |
+| A queue row carries a paperclip with the count of what is attached to that result | pass |
 
 **Two defects this found that no unit test did:** the exception panel counted months nobody had
 filed as "repeat failures" for a CP, and the CP upload banner still listed the old required

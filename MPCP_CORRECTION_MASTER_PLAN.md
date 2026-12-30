@@ -40,7 +40,7 @@ decisions about real checking points and a write to real results:
 The provisional-scores banner clears itself when step 3 finishes, and this row closes with it.
 
 | **Workflow gate** | Owner approves `MPCP_WORKFLOW_POLICY.md` (who reviews and approves, what needs review, what unapproved results count for, amendments, deadlines, evidence) | — | Signed-off policy document | **PASSED 2026-12-30 — OD-W1…OD-W6 decided. OD-W8 and OD-W9 are questions about behaviour that already ships** |
-| **3. Workflow** | Draft → Submitted → Under Review → Approved / Rejected → Resubmitted; evidence; amendments to approved data; expected-submission calendar per frequency; full audit trail; role-specific dashboards | Missing features | One department completes 2 monthly cycles in the pilot | **3a, 3b, 3d and the 3c calendar built; evidence (3c-2) is the last of the code** |
+| **3. Workflow** | Draft → Submitted → Under Review → Approved / Rejected → Resubmitted; evidence; amendments to approved data; expected-submission calendar per frequency; full audit trail; role-specific dashboards | Missing features | One department completes 2 monthly cycles in the pilot | **Code complete — 3a, 3b, 3c and 3d built. The row closes on two monthly cycles in the pilot** |
 | **4. Improvement loop** | CAPA module with verification of effectiveness; repeat-deviation detection and escalation; management dashboard; production hardening (WSGI server, pinned deps) | Missing features, N8 | **PRODUCTION READY** review: security review, UAT, 2 cycles in production | 3–4 weeks |
 
 Effort figures assume one developer working with Claude Code and are planning estimates, not commitments.
@@ -86,7 +86,7 @@ Collected in `PHASE_0_AND_PHASE_1_IMPLEMENTATION_PLAN.md` §Owner decisions. The
 Still open:
 
 - **Phase 2's gate** — OD-S6 (direction, target and tolerance of every live CP), plus OD-S7, OD-S8 and OD-S9 raised during 2c. Run `python tools/rescore.py --review`, then `--dry-run`, then `--apply`. The code is merged; this is the last thing between here and PILOT READY.
-- **Phase 3's gate is passed.** OD-W1 to OD-W6 are all decided, and the lifecycle (3a), the review queue (3b), the role-aware dashboard band (3d) and the submission calendar (3c-1) are built on them. What remains is evidence (3c-2) and then the pilot's two monthly cycles, which close the row. **OD-W8** (whether a reviewer reads their reports' results outside the review queue) and **OD-W9** (whether a locked year stops a review transition) stay open as questions about behaviour that already ships; either can change later without a migration.
+- **Phase 3's gate is passed.** OD-W1 to OD-W6 are all decided, and the lifecycle (3a), the review queue (3b), the role-aware dashboard band (3d) and the submission calendar (3c-1) are built on them. All four checkpoints are built; what remains is the pilot's two monthly cycles, which close the row. **OD-W8** (whether a reviewer reads their reports' results outside the review queue) and **OD-W9** (whether a locked year stops a review transition) stay open as questions about behaviour that already ships; either can change later without a migration.
 
 ## 7. Readiness definitions
 

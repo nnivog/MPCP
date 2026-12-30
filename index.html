@@ -681,7 +681,10 @@ tbody tr:hover .row-actions{opacity:1}
 </div>
 
 <div id="app">
-  <div id="tab-dashboard" class="tab-panel active"><div class="spinner"></div></div>
+  <div id="tab-dashboard" class="tab-panel active">
+    <div id="dash-band"></div>
+    <div id="dash-content"><div class="spinner"></div></div>
+  </div>
   <div id="tab-team" class="tab-panel">
     <div class="section-head">
       <div><h2>Team & Hierarchy</h2><p id="team-sub"></p></div>
@@ -4030,6 +4033,57 @@ function wfTable(rows, showOwner, empty) {
     <tbody>${rows.map(r=>wfRow(r, showOwner)).join('')}</tbody></table></div>`
 }
 
+// ── YOUR WORK (Phase 3d, PHASE_3_IMPLEMENTATION_PLAN.md) ────────────────────
+// One band, not three dashboards. Each card appears when it applies to the
+// person looking — two for a staff member, three for a team lead, four for a
+// department head — so there is one code path rather than one per role.
+//
+// "Never filed" is deliberately not called late or overdue: what makes a
+// submission late is OD-W5, and it is open. Counting a month nobody filed is a
+// fact; calling it late would be a rule nobody has approved.
+function bandCard(href, label, value, color, note, tip) {
+  return `<div class="stat-box" style="cursor:pointer" title="${esc(tip||'')}" onclick="${href}">
+    <div style="font-size:24px;font-weight:900;font-family:'Syne',sans-serif;color:${color}">${value}</div>
+    <div class="lbl">${esc(label)}</div>
+    <div class="sub">${esc(note||'')}</div></div>`
+}
+
+async function renderWorkBand() {
+  const host = q('#dash-band'); if(!host) return
+  const u = S.authUser || {}
+  const caps = u.capabilities || []
+  if (caps.indexOf('perf.submit.own') < 0) { host.innerHTML = ''; return }
+  let r
+  try { r = await api.get('/api/workflow/queue?fy='+encodeURIComponent(S.currentFY||'')) }
+  catch(e) { host.innerHTML = ''; return }   // the dashboard still stands without it
+  const n = r.counts || {}, d = r.department
+  const mine = u.emp_code ? fig('by_emp', S.currentFY, u.emp_code) : NO_FIG
+  const cards = []
+  // both of these are about results you own, which needs an employee record: a
+  // login that is not linked to one files nothing and is owed nothing
+  if (u.emp_code) cards.push(bandCard(
+    "switchTab('reports')", 'Never filed, yours', mine.missing,
+    mine.missing ? 'var(--amber)' : 'var(--green)', 'FY '+esc(S.currentFY)+' · '+esc(subNote(mine)),
+    'Results expected of you in this FY that were never submitted (policy 3.3). What makes one late is still open (OD-W5).'))
+  if (u.emp_code) cards.push(bandCard(
+    "switchTab('review')", 'Sent back to you', n.sent_back || 0,
+    (n.sent_back ? 'var(--red)' : 'var(--muted)'),
+    (n.my_open || 0) > (n.sent_back || 0) ? ((n.my_open - n.sent_back) + ' in draft') : '',
+    'Your results a reviewer returned, and anything you left in draft'))
+  if (r.can && (r.can.review || r.can.approve)) cards.push(bandCard(
+    "switchTab('review')", 'Waiting on you', n.waiting || 0,
+    (n.waiting ? 'var(--red)' : 'var(--green)'),
+    n.oldest_days != null ? ('oldest ' + n.oldest_days + ' d') : '',
+    'Failures you can take, approve or send back right now'))
+  if (d) cards.push(bandCard(
+    "switchTab('review')", 'Department failures open', d.open,
+    (d.oldest_days >= 30 ? 'var(--red)' : d.open ? 'var(--amber)' : 'var(--green)'),
+    'of ' + d.failures + ' in FY ' + esc(d.fy) + (d.oldest_days != null ? ' · oldest ' + d.oldest_days + ' d' : ''),
+    'Non-compliant results in this FY that nobody has signed off, wherever they are sitting. An approval moves no figure (OD-W3 b), so this is the signal that the review is happening.'))
+  host.innerHTML = `<div class="card mb-20"><div class="card-head"><p>&#9878; Your work</p></div>
+    <div class="card-body"><div class="grid-4">${cards.join('')}</div></div></div>`
+}
+
 async function renderReview() {
   const c = q('#review-content'); if(!c) return
   c.innerHTML = '<div class="spinner"></div>'
@@ -6778,7 +6832,7 @@ function renderDefaultDashboard() {
     </div>`
   })
   html += '</div>'
-  q('#tab-dashboard').innerHTML = html
+  q('#dash-content').innerHTML = html
 }
 
 function toggleMP(id) {
@@ -6819,7 +6873,7 @@ async function renderDashboardFromLayout(widgets) {
     </div>`
   })
   html += '</div>'
-  q('#tab-dashboard').innerHTML = html
+  q('#dash-content').innerHTML = html
 
   // Load each widget asynchronously
   for (let i=0; i<widgets.length; i++) {
@@ -7355,7 +7409,7 @@ function insertProvisionalBanner(sel){
 }
 ;(function(){
   const _rd = renderDashboard
-  renderDashboard = function(){ const r=_rd.apply(this, arguments); insertProvisionalBanner('#tab-dashboard'); return r }
+  renderDashboard = function(){ const r=_rd.apply(this, arguments); insertProvisionalBanner('#tab-dashboard'); renderWorkBand(); return r }
   // Reports re-render from several places; re-apply the banner and the
   // "Deleted" tags whenever the report content changes.
   const rc = document.getElementById('report-content')

@@ -25,6 +25,12 @@ the weakest of the five transitions' capabilities. Which capability a given tran
 the relationship. The route table holds one entry per route, so stating the per-action rule in both
 places would mean maintaining it twice.
 
+`GET /api/workflow/queue` also carries a **department** block — the FY's non-compliant results
+that nobody has signed off, and the age of the oldest — but only to someone holding
+`perf.approve`, and `null` to everyone else. It is the head's dashboard figure: a failure nobody
+picked up sits in its team lead's queue and in no one else's, and under OD-W3 (b) an approval
+moves no figure, so the backlog's size and age are the only signal that the review is happening.
+
 **The one widening of OD6's staff read scope.** A reviewer's queue reads the results of the
 employees `workflow_service.reviewed_by` names, which for a staff team lead means rows the staff
 view would otherwise hide: nobody can review what they cannot see. It is the queue and nothing

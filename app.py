@@ -1562,6 +1562,9 @@ def workflow_queue():
                 seen.add(r['id'])
                 target.append(row)
 
+    # `can.review` is the relationship, not the capability: staff hold perf.review
+    # because a team lead is often a staff user, and someone who manages nobody
+    # should be told that rather than shown an empty queue forever.
     reviewed = wf.reviewed_by(db, me) if 'perf.review' in caps else set()
     if reviewed:
         add(aggs.score(aggs.load(db, emp_ids=sorted(reviewed), table='main.perf',
@@ -1578,12 +1581,39 @@ def workflow_queue():
     ages = [r['age_days'] for r in waiting if r['age_days'] is not None]
     return jsonify({
         'emp_id': me,
-        'can': {'review': 'perf.review' in caps, 'approve': 'perf.approve' in caps},
+        'can': {'review': bool(reviewed), 'approve': 'perf.approve' in caps},
         'waiting_for_me': waiting, 'my_open': mine,
+        'department': _dept_backlog(db, caps, request.args.get('fy')),
         'counts': {'waiting': len(waiting), 'my_open': len(mine),
                    'under_review': sum(1 for r in waiting if r['wf_state'] == wf.UNDER_REVIEW),
                    'sent_back': sum(1 for r in mine if r['wf_state'] == wf.REJECTED),
                    'oldest_days': max(ages) if ages else None}})
+
+
+def _dept_backlog(db, caps, fy=None):
+    """The department's unreviewed failures, for whoever may approve them (3d).
+
+    A head's own queue is not this number. A failure nobody picked up sits at
+    `submitted` under its team lead, so it is in that lead's queue and in no one
+    else's — and OD-W3 (b) means an approval moves no figure, so how many
+    failures are open and how long the oldest has waited is the **only** signal
+    that the workflow is being used at all.
+
+    One FY, because deriving it scores every row of that year. The personal
+    queue above is bounded by the reviewed set instead and needs no such limit.
+    """
+    if 'perf.approve' not in caps:
+        return None
+    fy = fy or (_all_fys(db) or [None])[-1]
+    if not fy:
+        return None
+    fails = [r for r in aggs.score(aggs.load(db, fys=[fy])) if wf.needs_review(r)]
+    open_ = [r for r in fails if (r.get('wf_state') or wf.DEFAULT_STATE) != wf.APPROVED]
+    ages = [a for a in (_age_days(r.get('wf_at') or r.get('entry_date')) for r in open_)
+            if a is not None]
+    return {'fy': fy, 'failures': len(fails), 'open': len(open_),
+            'under_review': sum(1 for r in open_ if r.get('wf_state') == wf.UNDER_REVIEW),
+            'oldest_days': max(ages) if ages else None}
 
 
 @app.route('/api/workflow/<pid>/<action>', methods=['POST'])

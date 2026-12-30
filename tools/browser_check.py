@@ -1,6 +1,6 @@
 """Drive the real app in a real browser and check every Phase 2 screen.
 
-    python tools/browser_check.py [--headed] [--keep] [--out DIR]
+    python tools/browser_check.py [--headed] [--keep] [--out DIR] [--user NAME]
 
 `tools/render_check.mjs` renders the page's script in a stub DOM: it proves the
 screens build and agree on a figure, but it stubs Chart.js and knows nothing
@@ -31,11 +31,19 @@ p = _cli.parser(__doc__)
 p.add_argument('--headed', action='store_true', help='show the browser')
 p.add_argument('--keep', action='store_true', help='keep the data directory and screenshots')
 p.add_argument('--out', help='screenshot directory (default: a temp directory)')
+p.add_argument('--user', default='heada',
+               help='which demo user to sign in as (default heada, a department admin). '
+                    '--user staffa is how the staff view of a screen gets looked at: the '
+                    'run then visits only the screens that user may open.')
 a = p.parse_args()
+
+from database import demo as _demo  # noqa: E402  (_cli puts the project root on sys.path)
 
 ROOT = _cli.ROOT
 CHROMIUM = os.environ.get('MPCP_CHROMIUM')  # an explicit chrome.exe, if playwright's is missing
 FY = '2083-84'
+#: the synthetic demo logins, read from the one place that defines them
+PASSWORDS = {u[1]: u[2] for u in _demo.USERS}
 
 
 def free_port():
@@ -90,7 +98,9 @@ d.commit(); d.close()
 #: Everything is driven by clicking what a person clicks: `const S` is lexical, so
 #: it is not reachable from page.evaluate, and switchReport() needs a real event.
 SCREENS = [
-    ('dashboard', [], '#tab-dashboard .card'),
+    # the band is the 3d dashboard: it must carry the department's open
+    # failures, which is the only signal a review is happening (OD-W3 b)
+    ('dashboard', [], '#dash-band .stat-box'),
     ('reports-overview', ['button.nav-tab[onclick*="reports"]'], '#report-content .card'),
     ('reports-yoy', ['#tab-reports .sub-tab:has-text("Year-on-Year")'], '#report-content table'),
     ('reports-employee', ['#tab-reports .sub-tab:has-text("Employee-wise")'],
@@ -99,14 +109,19 @@ SCREENS = [
     ('reports-location', ['#tab-reports .sub-tab:has-text("By Location")'], '#report-content .card'),
     ('data-perf', ['button.nav-tab[onclick*="data"]'], '#data-content table'),
     ('entry', ['button.nav-tab[onclick*="entry"]'], '#entry-content #qe-actual'),
-    # the seed leaves A-003 at 76 against a 95 target, so the queue has a real
-    # failure in it and the table proves the rows render, not just the shell
-    ('review', ['button.nav-tab[onclick*="review"]'], '#review-content table'),
+    # the seed leaves A-003 at 76 against a 95 target, so an admin's queue has a
+    # real failure in it; a staff user who reviews nobody sees the empty state,
+    # and both are the screen having rendered
+    ('review', ['button.nav-tab[onclick*="review"]'], '#review-content .card'),
     ('mpcp-mps', ['button.nav-tab[onclick*="mpcp"]'], '#mpcp-content .card'),
     ('mpcp-cps', ['#mpcp-tabs .sub-tab:has-text("Checking Points")'], '#mpcp-content table'),
     ('mpcp-creator', ['#mpcp-tabs .sub-tab:has-text("Creator")'], '#mpcp-content'),
     ('org-tree', ['button.nav-tab[onclick*="org"]'], '#tab-org'),
 ]
+
+#: what a staff user may open. Their Review tab and their half of the dashboard
+#: band are role-specific by construction (3d), and no unit test can look at them.
+STAFF_SCREENS = {'dashboard', 'review', 'entry', 'reports-overview', 'reports-employee'}
 BROKEN = re.compile(r'undefined%|NaN%|\[object Object\]|>undefined<|>NaN<')
 
 
@@ -165,6 +180,7 @@ def drive(base, shots):
     except ImportError:
         _cli.fail(a, 'no_playwright', 'playwright is not installed',
                   'pip install playwright && python -m playwright install chromium')
+    screens = SCREENS if a.user == 'heada' else [s for s in SCREENS if s[0] in STAFF_SCREENS]
     findings, rows = [], []
     with sync_playwright() as pw:
         kw = {'headless': not a.headed}
@@ -180,15 +196,15 @@ def drive(base, shots):
                 if r.status >= 400 else None)
 
         page.goto(f'{base}/login', wait_until='domcontentloaded')
-        page.fill('input[name=username]', 'heada')
-        page.fill('input[name=password]', 'DemoHeadA-2083')
+        page.fill('input[name=username]', a.user)
+        page.fill('input[name=password]', PASSWORDS[a.user])
         page.click('button[type=submit], input[type=submit]')
         page.wait_for_selector('#tab-dashboard', timeout=20000)
         # loadAll() has run once the header counts are filled in
         page.wait_for_function("/[1-9]/.test(document.getElementById('hdr-emps').textContent || '')",
                                timeout=20000)
 
-        for name, nav, proof in SCREENS:
+        for name, nav, proof in screens:
             seen.clear()
             try:
                 for click in nav:

@@ -34,7 +34,7 @@ drew nothing**. It writes a screenshot per screen.
 
 | Check | Result |
 |---|---|
-| All 12 screens open and render | pass |
+| All 13 screens open and render | pass |
 | No JavaScript error and no failed request on any screen | pass |
 | No screen renders `undefined%`, `NaN` or `[object Object]` | pass |
 | Every visible chart canvas actually painted | pass |
@@ -45,13 +45,14 @@ drew nothing**. It writes a screenshot per screen.
 | The provisional banner names what is outstanding and says how to clear it | pass |
 | Quick Entry shows the Actual value field and the CP's scoring rule | pass |
 | The CP list shows each CP's rule ("target 95 %, higher is better, tolerance ±5 %") and weight | pass |
+| The Review queue lists A-003's failure (76 against a 95 target) with its verdict, its stage and the one action the server allows | pass |
 
 **Two defects this found that no unit test did:** the exception panel counted months nobody had
 filed as "repeat failures" for a CP, and the CP upload banner still listed the old required
 columns. Both fixed.
 
 The stub-DOM harness (`render_check.mjs`) is kept because it runs in a second without a browser
-and is what to reach for while editing a screen; it renders 14 screens, stubs Chart.js, and
+and is what to reach for while editing a screen; it renders 15 screens, stubs Chart.js, and
 cannot see a chart that fails to draw.
 
 Not checked: visual design and layout (nothing asserts that a screen *looks* right), responsive

@@ -18,6 +18,7 @@ from database import core as dbcore, runner as migrations, backup as backups
 from services import audit_service, calendar_service as cal, permission_service as perm
 from services import submission_service as subs, assignment_service as asg
 from services import aggregation_service as aggs, scoring_service as score
+from services import workflow_service as wf
 from services.errors import ApiError, problem, from_exc
 
 try:
@@ -1492,6 +1493,134 @@ def perf_exceptions():
     nc = sum(1 for r in out if r['status'] == score.NC)
     return jsonify({'total_nc': nc, 'total_missing': len(out) - nc, 'exceptions': out[:50],
                     'repeat_failures': {k: v for k, v in repeat.items() if v > 1}})
+
+
+# ── THE REVIEW QUEUE AND ITS TRANSITIONS (Phase 3b, MPCP_WORKFLOW_POLICY.md 3) ─
+
+#: what a queue row carries: what the Review screen puts on it, and nothing else
+_QUEUE_FIELDS = ('id', 'fy', 'bs_month', 'period_key', 'emp_code', 'cp_ref', 'cp_title',
+                 'unit', 'actual_val', 'target_val', 'score_pct', 'status', 'notes',
+                 'wf_state', 'wf_actor', 'wf_at', 'wf_reason')
+
+
+def _age_days(stamp):
+    """Whole days since a lifecycle stamp, or None if there is none to count from.
+
+    The server answers this so one clock decides it. How long a failure has waited
+    is the number the head's dashboard watches, because under OD-W3 (b) an
+    approval moves no figure and the queue is the only signal the review is real.
+    """
+    try:
+        then = datetime.date.fromisoformat(str(stamp)[:10])
+    except (TypeError, ValueError):
+        return None
+    return max((datetime.date.today() - then).days, 0)
+
+
+def _queue_row(db, r, names, me, caps):
+    """One scored result as the queue shows it, with the transitions this actor
+    may make on it. The actions come from the rule itself rather than from the
+    screen's idea of the rule, so a button that appears is a button that works."""
+    return {k: r.get(k) for k in _QUEUE_FIELDS} | {
+        'wf_state': r.get('wf_state') or wf.DEFAULT_STATE,
+        'emp_name': names.get(r.get('emp_id'), ('',))[0],
+        'age_days': _age_days(r.get('wf_at') or r.get('entry_date')),
+        'overridden': bool(r.get('status_override')),
+        'actions': [a for a in wf.TRANSITIONS if wf.may(db, a, r, me, caps)]}
+
+
+@app.route('/api/workflow/queue')
+def workflow_queue():
+    """What is waiting for me, and what has been sent back to me.
+
+    Derived from the **current** verdict, never frozen at submission: a CP's
+    tolerance can be edited or tools/rescore.py can run, and a filed result turns
+    non-compliant — or stops being so — long afterwards (workflow policy 3.3).
+    The rows are therefore scored here, through the engine every figure uses, and
+    a row is in the queue when this actor may actually make a transition on it,
+    which is asked of `workflow_service` rather than re-derived here.
+
+    The reviewer's rows are read from `main.perf`: the staff view (OD6) shows a
+    staff user only their own results, and a team lead cannot review failures
+    they are not allowed to see (OD-W1 a). The widening is exactly the employees
+    `reviewed_by` names and no others — see MPCP_WORKFLOW_POLICY.md OD-W8 for the
+    broader question this deliberately does not answer.
+    """
+    db = get_db()
+    u = current_user() or {}
+    me = str(u.get('employee_id') or '')
+    caps = perm.caps_for(u.get('role'))
+    names = _emp_attr(db, 'SELECT id, name FROM employees')
+    waiting, mine, seen = [], [], set()
+
+    def add(rows, target):
+        for r in rows:
+            if r['id'] in seen:
+                continue
+            row = _queue_row(db, r, names, me, caps)
+            if row['actions']:
+                seen.add(r['id'])
+                target.append(row)
+
+    reviewed = wf.reviewed_by(db, me) if 'perf.review' in caps else set()
+    if reviewed:
+        add(aggs.score(aggs.load(db, emp_ids=sorted(reviewed), table='main.perf',
+                                 wf_states=(wf.SUBMITTED, wf.UNDER_REVIEW))), waiting)
+    if 'perf.approve' in caps:
+        # an approver is a department head, whom the staff view never covers, so
+        # this reads the ordinary table and is bounded by the state instead
+        add(aggs.score(aggs.load(db, wf_states=(wf.UNDER_REVIEW,))), waiting)
+    if me:
+        add(aggs.score(aggs.load(db, emp_ids=[me], wf_states=(wf.DRAFT, wf.REJECTED))), mine)
+
+    waiting.sort(key=lambda r: (-(r['age_days'] or 0), r['period_key'] or ''))
+    mine.sort(key=lambda r: r['period_key'] or '', reverse=True)
+    ages = [r['age_days'] for r in waiting if r['age_days'] is not None]
+    return jsonify({
+        'emp_id': me,
+        'can': {'review': 'perf.review' in caps, 'approve': 'perf.approve' in caps},
+        'waiting_for_me': waiting, 'my_open': mine,
+        'counts': {'waiting': len(waiting), 'my_open': len(mine),
+                   'under_review': sum(1 for r in waiting if r['wf_state'] == wf.UNDER_REVIEW),
+                   'sent_back': sum(1 for r in mine if r['wf_state'] == wf.REJECTED),
+                   'oldest_days': max(ages) if ages else None}})
+
+
+@app.route('/api/workflow/<pid>/<action>', methods=['POST'])
+def workflow_transition(pid, action):
+    """Make one lifecycle transition.
+
+    The route is opened by the weakest of the five capabilities; which one *this*
+    transition needs is in `workflow_service.TRANSITIONS`, and `assert_can`
+    enforces it there together with the relationship. One place holds the rule,
+    so the queue's buttons and this route cannot drift apart.
+
+    The FY lock is respected as it is for every other write to `perf`. A locked
+    year can therefore strand a result mid-review until it is unlocked, which is
+    recorded as OD-W9 rather than decided here.
+    """
+    db = get_db()
+    u = current_user() or {}
+    me = str(u.get('employee_id') or '')
+    caps = perm.caps_for(u.get('role'))
+    # scored, never read off perf.status: whether this result needs review follows
+    # the verdict it carries today, not the one it carried when it was filed
+    rows = aggs.score(aggs.load(db, ids=[pid], table='main.perf'))
+    if not rows:
+        raise ApiError('not_found', f'Result {pid} not found')
+    row = rows[0]
+    reason = ((request.get_json(silent=True) or {}).get('reason') or '').strip()
+    subs.assert_writable(db, row['fy'], u)
+    with atomic_with_master(db):
+        subs.assert_writable(db, row['fy'], u)
+        rec = wf.apply(db, action, row, me, u.get('full_name') or u.get('username') or '',
+                       caps, reason=reason)
+        log_audit(f'WF_{action.upper()}', 'perf', pid,
+                  f"{row['cp_ref']} {row['period_key']}: {rec['from']} -> {rec['to']}",
+                  conn=db, dept_code=g.dept_code, old={'wf_state': rec['from']},
+                  new={'wf_state': rec['to']}, reason=reason)
+    return jsonify(rec)
+
 
 # ── MPCP CREATOR (outline-builder publish) ──────────────────────────────────
 @app.route('/api/mpcp/publish', methods=['POST'])

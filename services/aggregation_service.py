@@ -24,17 +24,32 @@ import collections
 
 from services import calendar_service as cal
 from services import scoring_service as sc
+from services import workflow_service as wf
 
 Cell = collections.namedtuple('Cell', 'emp_id mp_id period_key')
 
 
-def load(db, fys=None, emp_ids=None, cp_ids=None):
+#: the two tables `load` may read. The staff TEMP VIEW (OD6) shadows `perf` with
+#: that person's own rows, which is right for every report and wrong for exactly
+#: one caller: a team lead cannot review failures they are not allowed to see
+#: (OD-W1 a). That caller reads `main.perf` and passes the employee ids it is
+#: entitled to; nothing else may name it.
+_TABLES = ('perf', 'main.perf')
+
+
+def load(db, fys=None, emp_ids=None, cp_ids=None, ids=None, wf_states=None, table='perf'):
     """Performance rows with the CP definition that scores them.
 
     A row whose CP was deleted still has history worth reporting, so the join is
     outer: the row comes back with no definition and scores PENDING_POLICY rather
     than vanishing from the figures.
+
+    The lifecycle columns travel with the row because the review queue scores and
+    lists in one pass: which results are waiting is derived from the current
+    verdict (workflow policy 3.3), so the two cannot be fetched separately.
     """
+    if table not in _TABLES:
+        raise ValueError(f'load() may not read {table!r}')
     wh, params = ['1=1'], []
     if fys:
         wh.append('p.fy IN (%s)' % ','.join('?' * len(fys)))
@@ -45,13 +60,24 @@ def load(db, fys=None, emp_ids=None, cp_ids=None):
     if cp_ids:
         wh.append('p.cp_id IN (%s)' % ','.join('?' * len(cp_ids)))
         params += list(cp_ids)
+    if ids:
+        wh.append('p.id IN (%s)' % ','.join('?' * len(ids)))
+        params += list(ids)
+    if wf_states:
+        # a row filed before the lifecycle existed reads as the default state, the
+        # same way workflow_service reads it, or it would be in no queue at all
+        wh.append("COALESCE(NULLIF(p.wf_state, ''), ?) IN (%s)"
+                  % ','.join('?' * len(wf_states)))
+        params += [wf.DEFAULT_STATE] + list(wf_states)
     return db.execute(
         'SELECT p.id, p.fy, p.bs_month, p.quarter, p.period_key, p.emp_id, p.emp_code, '
         '       p.mp_id, p.mp_ref, p.cp_id, p.cp_ref, p.metric, p.actual_val, p.unit, '
         '       p.total, p.compliant, p.source, p.status AS stored_status, '
+        '       p.status_override, p.notes, p.entry_date, '
+        '       p.wf_state, p.wf_actor, p.wf_at, p.wf_reason, '
         '       c.direction, c.target_val, c.min_val, c.max_val, c.tolerance_pct, c.weight, '
         '       c.freq, c.title AS cp_title '
-        'FROM perf p LEFT JOIN cps c ON c.id = p.cp_id '
+        f'FROM {table} p LEFT JOIN cps c ON c.id = p.cp_id '
         'WHERE ' + ' AND '.join(wh) +
         ' ORDER BY p.period_key, p.emp_code, p.mp_ref, p.cp_ref', params).fetchall()
 

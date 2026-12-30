@@ -141,6 +141,15 @@ POLICY = {
     'cp_primary_owner': {'POST': 'assign.manage'},
     'perf_simple_template': {'GET': R}, 'perf_template': {'GET': R}, 'export_perf': {'GET': RV},
     'perf_exceptions': {'GET': RV},
+    # The review queue shows a person only what they may act on, so reading it
+    # needs no more than filing a result. Which capability each transition needs
+    # is workflow_service.TRANSITIONS — perf.submit.own to submit, perf.review to
+    # take or reject, perf.approve to approve, perf.edit to amend — and
+    # assert_can enforces it there, with the relationship, for every action. One
+    # entry per route is this table's contract; the per-action rule cannot live
+    # here without being written down twice (workflow policy 3.2).
+    'workflow_queue': {'GET': 'perf.submit.own'},
+    'workflow_transition': {'POST': 'perf.submit.own'},
 
     # analytics, dashboards, exports
     'analytics_summary': {'GET': RV}, 'analytics_widget': {'GET': RV}, 'employee_trend': {'GET': RV},

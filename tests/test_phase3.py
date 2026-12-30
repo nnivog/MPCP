@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from conftest import ROOT, dept_db, login
+from conftest import ROOT, dept_db, login, master_db
 from services import scoring_service as sc
 from services import workflow_service as wf
 from test_phase2 import FY, M1, M2, _perf          # noqa: F401  (same demo fixtures)
@@ -239,3 +239,197 @@ def test_no_reported_figure_changes(env):
         d.commit()
         assert h.get(f'/api/analytics/summary?fys={FY}').get_json() == before, state
     d.close()
+
+
+# ── 3b: the review queue and its transitions ────────────────────────────────
+
+def _nc(db, emp='A2', code='A-002', pkey=M1):
+    """A failure to review: A-CP-1 is higher_better, target 95, tolerance 5 %, so
+    the bar is 90.25 and 60 is well under it."""
+    _perf(db, emp, code, 'cpA1', 'A-CP-1', pkey, 60.0, status='NC')
+    db.commit()
+    return f'p{emp}cpA1{pkey}'.replace('/', '')
+
+
+def _lead(db):
+    """Make A2 a team lead over A3, which is the case OD-W1 (a) is about and the
+    demo tree does not have: two heads and two staff reporting to one of them."""
+    db.execute("UPDATE employees SET level=2 WHERE id='A2'")
+    db.execute("UPDATE employees SET manager_id='A2' WHERE id='A3'")
+    db.commit()
+
+
+def test_reviewed_by_is_the_exact_inverse_of_reviewers_for(env):
+    """If the two disagree in either direction a result sits in a queue nobody
+    may act on, or is acted on from a queue it was never shown."""
+    db = dept_db('demo_a')
+    for _ in range(2):
+        emps = [r['id'] for r in db.execute('SELECT id FROM employees')]
+        for actor in emps:
+            assert wf.reviewed_by(db, actor) == {
+                e for e in emps if actor in wf.reviewers_for(db, e)}, actor
+        _lead(db)                      # and again over a tree that has a lead in it
+    db.close()
+
+
+def test_the_queue_names_only_the_failures_this_reviewer_may_act_on(env):
+    db = dept_db('demo_a')
+    pid = _nc(db)                                            # A-002 fails
+    _perf(db, 'A3', 'A-003', 'cpA1', 'A-CP-1', M1, 91.2)     # A-003 passes
+    db.commit()
+    db.close()
+    q = login('heada').get('/api/workflow/queue').get_json()
+    assert [r['id'] for r in q['waiting_for_me']] == [pid], 'a pass is not reviewed (OD-W2 b)'
+    assert q['waiting_for_me'][0]['actions'] == ['take']
+    assert q['counts'] == {'waiting': 1, 'my_open': 0, 'under_review': 0, 'sent_back': 0,
+                           'oldest_days': q['waiting_for_me'][0]['age_days']}
+    assert q['my_open'] == []
+
+
+def test_a_staff_reviewer_sees_their_reports_failures_and_no_one_else_s(env):
+    """OD6 shows a staff user only their own results; OD-W1 (a) asks a team lead
+    to review their reports'. The queue widens that read to exactly the people
+    `reviewed_by` names, which is why it is asserted from both sides."""
+    db = dept_db('demo_a')
+    _lead(db)
+    theirs = _nc(db, 'A3', 'A-003')
+    others = _nc(db, 'A1', 'A-001')
+    db.close()
+    q = login('staffa').get('/api/workflow/queue').get_json()        # staffa is A2
+    assert [r['id'] for r in q['waiting_for_me']] == [theirs]
+    assert others not in [r['id'] for r in q['waiting_for_me'] + q['my_open']]
+
+
+def test_a_staff_member_who_reviews_nobody_has_an_empty_queue(env):
+    db = dept_db('demo_a')
+    _nc(db, 'A3', 'A-003')
+    db.close()
+    q = login('staffa').get('/api/workflow/queue').get_json()
+    assert (q['waiting_for_me'], q['my_open']) == ([], [])
+
+
+def test_a_user_with_no_employee_link_reviews_nothing(env):
+    """`perf.review` opens the route; the relationship decides the result, and
+    someone who is not in the tree stands in no relationship to anyone."""
+    db = dept_db('demo_a')
+    _nc(db)
+    db.close()
+    q = login('moda').get('/api/workflow/queue').get_json()
+    assert q['emp_id'] == '' and q['waiting_for_me'] == []
+
+
+def test_a_colleague_is_refused_over_http_not_only_in_the_service(env):
+    db = dept_db('demo_a')
+    pid = _nc(db)
+    db.close()
+    r = login('staffa2').post(f'/api/workflow/{pid}/take')           # staffa2 is A3
+    assert r.status_code == 403 and r.get_json()['code'] == 'wf_not_reviewer'
+
+
+def test_the_route_gate_does_not_decide_which_transition_is_allowed(env):
+    """One policy entry opens /api/workflow/<id>/<action> for everyone who files
+    results. The capability each transition needs is TRANSITIONS, enforced by
+    assert_can, so a staff reviewer may take a result and still not approve it."""
+    db = dept_db('demo_a')
+    _lead(db)
+    pid = _nc(db, 'A3', 'A-003')
+    db.close()
+    lead = login('staffa')
+    assert lead.post(f'/api/workflow/{pid}/take').get_json()['to'] == wf.UNDER_REVIEW
+    r = lead.post(f'/api/workflow/{pid}/approve')
+    assert r.status_code == 403 and r.get_json()['code'] == 'forbidden_capability'
+    assert r.get_json()['details']['capability'] == 'perf.approve'
+
+
+def test_a_rejection_round_trip_works_end_to_end(env):
+    """The 3b gate. Taken, refused for want of a reason, rejected with one, seen
+    by the owner, resubmitted, and back in the reviewer's queue."""
+    db = dept_db('demo_a')
+    pid = _nc(db)
+    db.close()
+    head, owner = login('heada'), login('staffa')
+    assert head.post(f'/api/workflow/{pid}/take').get_json()['to'] == wf.UNDER_REVIEW
+    bad = head.post(f'/api/workflow/{pid}/reject', json={'reason': '   '})
+    assert bad.status_code == 400 and bad.get_json()['code'] == 'reason_required'
+    rec = head.post(f'/api/workflow/{pid}/reject', json={'reason': 'the memo says 70'}).get_json()
+    assert (rec['from'], rec['to'], rec['by']) == (wf.UNDER_REVIEW, wf.REJECTED, 'Head A')
+    mine = owner.get('/api/workflow/queue').get_json()['my_open']
+    assert [r['id'] for r in mine] == [pid] and mine[0]['actions'] == ['submit']
+    assert mine[0]['wf_reason'] == 'the memo says 70', 'the owner is told why'
+    assert mine[0]['age_days'] == 0, 'how long it has waited is counted from the stamp'
+    assert owner.post(f'/api/workflow/{pid}/submit').get_json()['to'] == wf.SUBMITTED
+    back = head.get('/api/workflow/queue').get_json()
+    assert [r['id'] for r in back['waiting_for_me']] == [pid]
+    assert back['waiting_for_me'][0]['wf_state'] == wf.SUBMITTED
+
+
+def test_every_transition_is_written_to_the_audit_trail(env):
+    db = dept_db('demo_a')
+    pid = _nc(db)
+    db.close()
+    head = login('heada')
+    head.post(f'/api/workflow/{pid}/take')
+    head.post(f'/api/workflow/{pid}/reject', json={'reason': 'figure looks wrong'})
+    m = master_db()
+    rows = m.execute("SELECT action, target_id, reason, new_value FROM audit_log "
+                     "WHERE action LIKE 'WF_%' ORDER BY id").fetchall()
+    m.close()
+    assert [r['action'] for r in rows] == ['WF_TAKE', 'WF_REJECT']
+    assert {r['target_id'] for r in rows} == {pid}
+    assert rows[1]['reason'] == 'figure looks wrong'
+    assert wf.REJECTED in rows[1]['new_value']
+
+
+def test_the_queue_follows_the_verdict_in_both_directions(env):
+    """The 3b gate: a result that becomes compliant leaves the queue and keeps its
+    review history; one that fails again comes back to where it was left."""
+    db = dept_db('demo_a')
+    pid = _nc(db)
+    db.close()
+    head = login('heada')
+    head.post(f'/api/workflow/{pid}/take')
+    d = dept_db('demo_a')
+    d.execute("UPDATE cps SET target_val=50.0 WHERE id='cpA1'")     # 60 now clears the bar
+    d.commit()
+    assert head.get('/api/workflow/queue').get_json()['waiting_for_me'] == []
+    row = _row(d, pid)
+    assert (row['wf_state'], row['wf_actor']) == (wf.UNDER_REVIEW, 'Head A'), 'history intact'
+    d.execute("UPDATE cps SET target_val=95.0 WHERE id='cpA1'")     # and the rule is put back
+    d.commit()
+    d.close()
+    again = head.get('/api/workflow/queue').get_json()['waiting_for_me']
+    assert [r['id'] for r in again] == [pid]
+    assert again[0]['actions'] == ['approve', 'reject'], 'it resumes where it was left'
+
+
+def test_a_rewrite_after_approval_sends_the_result_back_for_review(env):
+    """How a result that goes wrong again after a sign-off returns: the number
+    changed, so 3a resets the state and the queue derives the rest. A change to
+    the CP's *rule* alone does not reopen an approval — telling 'changed since
+    approval' apart would mean freezing the verdict the policy says never to
+    freeze (MPCP_WORKFLOW_POLICY.md 3.3)."""
+    head = login('heada')
+    entry = {'date': '2026-11-10', 'emp_code': 'A-002', 'cp_ref': 'A-CP-1',
+             'total': 10, 'compliant': 6, 'actual_val': 60.0}
+    pid = head.post('/api/perf/quick', json=entry).get_json()['id']
+    head.post(f'/api/workflow/{pid}/take')
+    assert head.post(f'/api/workflow/{pid}/approve').get_json()['to'] == wf.APPROVED
+    assert head.get('/api/workflow/queue').get_json()['waiting_for_me'] == []
+    r = head.post('/api/perf/quick', json=dict(entry, actual_val=55.0, overwrite=True,
+                                               reason='corrected from the memo')).get_json()
+    assert (r['id'], r['wf_state']) == (pid, wf.SUBMITTED)
+    assert [x['id'] for x in head.get('/api/workflow/queue').get_json()['waiting_for_me']] == [pid]
+
+
+def test_a_locked_year_refuses_a_transition(env):
+    """A transition is a write to `perf` and the lock is respected as it is for
+    every other one. A locked year can therefore strand a result mid-review until
+    it is unlocked: MPCP_WORKFLOW_POLICY.md OD-W9 puts that to the owner."""
+    db = dept_db('demo_a')
+    pid = _nc(db)
+    db.close()
+    adm = login('admin_demo', dept='demo_a')
+    assert adm.post(f'/api/cache/{FY}/lock',
+                    json={'reason': 'year end', 'locked': True}).get_json()['locked']
+    r = login('heada').post(f'/api/workflow/{pid}/take')
+    assert r.status_code == 403 and r.get_json()['code'] == 'fy_locked'

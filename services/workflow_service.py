@@ -130,3 +130,33 @@ def apply(db, action, row, actor_emp_id, actor_name, caps, reason='', now=None):
     return {'id': row['id'], 'from': row['wf_state'] or DEFAULT_STATE, 'to': to,
             'action': action, 'by': actor_name or '', 'at': stamp,
             'reason': (reason or '').strip()}
+
+
+def reviewed_by(db, emp_id):
+    """Employee ids whose results this person reviews — the inverse of
+    `reviewers_for`, and the only thing the review queue needs to be bounded.
+
+    The two must agree exactly or a result sits in a queue nobody may act on, or
+    acts on a queue it was never shown: `tests/test_phase3.py` asserts the
+    equivalence over every employee rather than trusting these two queries to
+    stay in step.
+    """
+    if not emp_id:
+        return set()
+    reports = {r['id'] for r in db.execute(
+        'SELECT id FROM employees WHERE manager_id=?', (emp_id,))}
+    if db.execute('SELECT 1 FROM employees WHERE id=? AND level=1 AND deleted_at IS NULL',
+                  (emp_id,)).fetchone():
+        reports |= {r['id'] for r in db.execute(
+            "SELECT id FROM employees WHERE manager_id IS NULL OR manager_id=''")}
+    return reports - {emp_id}
+
+
+def may(db, action, row, actor_emp_id, caps):
+    """Whether `assert_can` would allow this transition, for listing the actions
+    a queue row offers. The question is only ever answered by asking the rule."""
+    try:
+        assert_can(db, action, row, actor_emp_id, caps)
+        return True
+    except ApiError:
+        return False

@@ -671,6 +671,7 @@ tbody tr:hover .row-actions{opacity:1}
     <button class="nav-tab tab-master-setup" onclick="switchTab('master')">&#128295; Master Setup</button>
     <button class="nav-tab" onclick="switchTab('data')">&#128193; Data Manager</button>
     <button class="nav-tab" onclick="switchTab('entry')">&#9889; Quick Entry</button>
+    <button class="nav-tab tab-review" onclick="switchTab('review')">&#9878; Review</button>
     <button class="nav-tab" onclick="switchTab('reports')">&#128200; Reports</button>
     <button class="nav-tab" onclick="switchTab('mpcp')">&#127919; MPCP Management</button>
     <button class="nav-tab tab-admin-only" onclick="switchTab('org')">&#127970; Org Tree</button>
@@ -720,6 +721,15 @@ tbody tr:hover .row-actions{opacity:1}
   </div>
   <div id="tab-entry" class="tab-panel">
     <div id="entry-content"><div class="spinner"></div></div>
+  </div>
+  <div id="tab-review" class="tab-panel">
+    <div class="section-head">
+      <div><h2>Review</h2>
+        <p>Non-compliant results waiting on you, oldest first, and anything sent back to you.
+           A review records that a named person looked at a failure; it moves no figure.</p></div>
+      <div class="flex gap-8"><button class="btn btn-ghost btn-sm" onclick="renderReview()">&#8635; Refresh</button></div>
+    </div>
+    <div id="review-content"><div class="spinner"></div></div>
   </div>
   <div id="tab-locations" class="tab-panel"><div class="spinner"></div></div>
 
@@ -1058,6 +1068,7 @@ function renderCurrent() {
   else if(S.currentTab==='master') renderMaster()
   else if(S.currentTab==='data') renderData()
   else if(S.currentTab==='entry') renderQuickEntryTab()
+  else if(S.currentTab==='review') renderReview()
   else if(S.currentTab==='reports') renderReport()
   else if(S.currentTab==='mpcp') renderMPCP()
   else if(S.currentTab==='org') renderOrgTab()
@@ -1848,6 +1859,13 @@ function applyRoleVisibility(role) {
     })
     qq('.master-admin-only').forEach(function(el){
       el.style.display = isMaster ? '' : 'none'
+    })
+    // The Review tab is gated on the capability its routes require, not on
+    // tab_permissions: a management_viewer files nothing and reviews nothing, so
+    // the tab would open onto a 403 (docs/capabilities.md).
+    const caps = (S.authUser && S.authUser.capabilities) || []
+    qq('.tab-review').forEach(function(el){
+      el.style.display = caps.indexOf('perf.submit.own') >= 0 ? '' : 'none'
     })
   }, 200)
 }
@@ -3930,6 +3948,115 @@ async function loadExceptions() {
   }
 }
 
+// ── REVIEW QUEUE (Phase 3b, MPCP_WORKFLOW_POLICY.md 3) ───────────────────────
+// The lifecycle is not the verdict. A result can be compliant and unapproved, or
+// approved and non-compliant (policy 1), so both badges are shown side by side
+// and neither is derived from the other on this page.
+//
+// Which transitions a row offers is the server's `actions`, computed by
+// workflow_service.assert_can — the same rule the POST will be judged by. The
+// screen keeps no copy of the transition table: a button that appears is a
+// button that works, and a reviewer is never shown one that will be refused.
+const WF_LABEL = {draft:'Draft', submitted:'Submitted', under_review:'Under review',
+                  approved:'Approved', rejected:'Sent back'}
+const WF_CLASS = {draft:'badge-gray', submitted:'badge-blue', under_review:'badge-pct-amber',
+                  approved:'badge-c', rejected:'badge-nc'}
+const WF_ACTION = {
+  submit:  {label:'Submit', cls:'btn-primary'},
+  take:    {label:'Take for review', cls:'btn-primary'},
+  approve: {label:'Approve', cls:'btn-primary'},
+  reject:  {label:'Send back', cls:'btn-ghost',
+            ask:'The owner sees this reason, and it is kept in the audit trail.'},
+  amend:   {label:'Amend', cls:'btn-ghost',
+            ask:'Reopening an approved result starts a new review cycle (OD-W4 a).'},
+}
+const wfBadge = s => `<span class="badge ${WF_CLASS[s]||'badge-gray'}">${esc(WF_LABEL[s]||s)}</span>`
+const wfAge = d => d==null ? '<span class="text-xs text-muted">—</span>'
+  : `<span class="text-xs" style="font-weight:700;color:${d>=30?'var(--red)':d>=7?'var(--amber)':'var(--muted)'}">${d} d</span>`
+
+async function wfAct(pid, action) {
+  const a = WF_ACTION[action] || {label:action}
+  if (!a.ask) return wfSend(pid, action, '')
+  openModal(a.label, `<p class="text-xs text-muted" style="margin-bottom:10px">${esc(a.ask)}</p>
+    <div class="form-group"><label class="form-label">Reason *</label>
+    <textarea class="form-textarea" id="wf-reason" rows="3" placeholder="What has to change, and why"></textarea></div>`,
+    [{label:a.label, cls:'btn-primary', fn:async function(){
+      const why = ((q('#wf-reason')||{}).value||'').trim()
+      if(!why) { toast('A reason is required','err'); return }
+      closeModal(); await wfSend(pid, action, why)
+    }}])
+}
+
+async function wfSend(pid, action, reason) {
+  try {
+    const r = await api.post('/api/workflow/'+encodeURIComponent(pid)+'/'+encodeURIComponent(action), {reason:reason})
+    toast('Now '+(WF_LABEL[r.to]||r.to).toLowerCase(), 'ok')
+    await renderReview()
+  } catch(e) { showErr(e) }
+}
+
+function wfRow(x, showOwner) {
+  const acts = (x.actions||[]).map(function(a){
+    const w = WF_ACTION[a] || {label:a}
+    return `<button class="btn btn-sm ${w.cls||'btn-ghost'}" onclick="wfAct(${jsq(x.id)},${jsq(a)})">${esc(w.label)}</button>`
+  }).join(' ')
+  const last = x.wf_actor
+    ? `<div class="text-xxs">${esc(x.wf_actor)}</div>
+       <div class="text-xxs text-muted">${esc((x.wf_at||'').replace('T',' ').slice(0,16))}</div>
+       ${x.wf_reason?`<div class="text-xxs" style="color:var(--red)">&ldquo;${esc(x.wf_reason)}&rdquo;</div>`:''}`
+    : '<span class="text-xxs text-muted">—</span>'
+  return `<tr>
+    <td class="text-xs text-muted">${esc(x.bs_month||'')} <span class="text-xxs">${esc(x.fy||'')}</span></td>
+    ${showOwner?`<td class="font-bold">${esc(x.emp_name||x.emp_code||'')}</td>`:''}
+    <td><span class="ref-badge ref-badge-blue" title="${esc(x.cp_title||'')}">${esc(x.cp_ref||'')}</span></td>
+    <td class="text-xs">${x.target_val!=null?x.target_val:'—'} ${esc(x.unit||'')}</td>
+    <td style="font-weight:700" title="${esc(x.notes||'')}">${x.actual_val!=null?x.actual_val:'<span class="text-xs text-muted">—</span>'}</td>
+    <td>${pctBadge(x.score_pct)}</td>
+    <td>${statusBadge(x.status, x.overridden)}</td>
+    <td>${wfBadge(x.wf_state)}</td>
+    <td>${wfAge(x.age_days)}</td>
+    <td>${last}</td>
+    <td class="flex gap-8">${acts}</td>
+  </tr>`
+}
+
+function wfTable(rows, showOwner, empty) {
+  if(!rows.length) return `<p class="text-xs text-muted italic">${esc(empty)}</p>`
+  return `<div class="tbl-wrap"><table>
+    <thead><tr><th>Period</th>${showOwner?'<th>Employee</th>':''}<th>CP</th><th>Target</th>
+      <th>Actual</th><th>Score</th><th>Verdict</th><th>Stage</th>
+      <th title="How long this result has been waiting at its current stage">Waiting</th>
+      <th>Last action</th><th></th></tr></thead>
+    <tbody>${rows.map(r=>wfRow(r, showOwner)).join('')}</tbody></table></div>`
+}
+
+async function renderReview() {
+  const c = q('#review-content'); if(!c) return
+  c.innerHTML = '<div class="spinner"></div>'
+  let r
+  try { r = await api.get('/api/workflow/queue') }
+  catch(e) { c.innerHTML = '<p class="text-xs text-muted">Could not load the review queue: '+esc(e.message)+'</p>'; return }
+  const n = r.counts || {}
+  const box = (v, lbl, color, tip) => `<div class="stat-box" title="${esc(tip||'')}">
+      <div style="font-size:26px;font-weight:900;font-family:'Syne',sans-serif;color:${color}">${v==null?'—':v}</div>
+      <div class="lbl">${esc(lbl)}</div></div>`
+  c.innerHTML = `
+    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px">
+      ${box(n.waiting, 'Waiting on you', 'var(--red)', 'Non-compliant results you can act on right now')}
+      ${box(n.under_review, 'Taken for review', 'var(--amber)', 'Picked up, not yet signed off or sent back')}
+      ${box(n.oldest_days, 'Oldest, in days', n.oldest_days>=30?'var(--red)':'var(--text)',
+            'The age of the longest-waiting result. An approval moves no figure, so this is the signal that the review is real (OD-W3 b).')}
+      ${box(n.sent_back, 'Sent back to you', 'var(--amber)', 'Your results a reviewer returned for correction')}
+    </div>
+    <div class="card mb-20"><div class="card-head"><p>&#9878; Waiting on you</p></div>
+      <div class="card-body">${wfTable(r.waiting_for_me||[], true,
+        r.can.review || r.can.approve
+          ? 'Nothing is waiting on you. Only a non-compliant result goes through review (OD-W2 b).'
+          : 'You do not review anyone\u2019s results. A reviewer is the owner\u2019s manager (OD-W1 a).')}</div></div>
+    <div class="card"><div class="card-head"><p>&#128228; Yours to act on</p></div>
+      <div class="card-body">${wfTable(r.my_open||[], false,
+        'Nothing of yours is in draft or has been sent back.')}</div></div>`
+}
 
 function renderYoYReport(){
   // Reads S.figures like every other screen: /api/analytics/summary already

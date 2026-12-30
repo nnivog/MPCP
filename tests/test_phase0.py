@@ -15,6 +15,11 @@ from database import backup, core, runner
 from services import errors
 
 
+#: the newest migration a department DB should reach. Derived from the registry so
+#: adding a migration does not silently date these assertions (m0008 did).
+LATEST_DEPT_MIGRATION = max(m.ID for m in runner.load_all() if hasattr(m, 'department'))
+
+
 def sha(path):
     return hashlib.sha256(open(path, 'rb').read()).hexdigest()
 
@@ -220,7 +225,7 @@ def test_failed_migration_leaves_db_unchanged(env, tmp_path):
         runner.migrate_db(path, runner.load_all() + [Bad])
     assert sha(path) == before
     c = sqlite3.connect(path)
-    assert c.execute('SELECT MAX(id) FROM schema_migrations').fetchone()[0] == 7  # latest: m0007_perf_source
+    assert c.execute('SELECT MAX(id) FROM schema_migrations').fetchone()[0] == LATEST_DEPT_MIGRATION
     assert c.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='should_not_exist'").fetchone()[0] == 0
 
 
@@ -361,7 +366,7 @@ def test_health_master_only_and_no_secret(admin, staffa):
     assert r.status_code == 200 and j['secret_key_source'] in ('file', 'environment')
     key = open(os.path.join(DATA, 'secret.key')).read().strip() if os.path.exists(os.path.join(DATA, 'secret.key')) else 'x' * 64
     assert key not in r.get_data(as_text=True)
-    assert j['databases']['demo_a.db']['migration_version'] == 7  # latest: m0007_perf_source
+    assert j['databases']['demo_a.db']['migration_version'] == LATEST_DEPT_MIGRATION
     assert j['databases']['demo_a.db']['schema_diff'] == []
 
 

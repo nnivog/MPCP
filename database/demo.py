@@ -52,10 +52,16 @@ def seed(cfg, migrate):
                       (eid, ecode, name, 'Demo role', lvl, 'Ops', mgr, '', ''))
         d.execute('INSERT INTO mps(id,ref,title,target,freq,kpi_c,kpi_nc,kpi_total) VALUES(?,?,?,?,?,?,?,?)',
                   (f'mp{p}1', f'{p}-MP-1', f'Demo managing point {p}', '100%', 'Monthly', 0, 0, 0))
-        d.execute('INSERT INTO cps(id,ref,title,target,freq,source,mp_id) VALUES(?,?,?,?,?,?,?)',
-                  (f'cp{p}1', f'{p}-CP-1', f'Demo checking point {p}1', '95%', 'Daily', 'Manual', f'mp{p}1'))
-        d.execute('INSERT INTO cps(id,ref,title,target,freq,source,mp_id) VALUES(?,?,?,?,?,?,?)',
-                  (f'cp{p}2', f'{p}-CP-2', f'Demo checking point {p}2 (days)', '3 Days', 'Daily', 'System', f'mp{p}1'))
+        # Structured per MPCP_SCORING_POLICY.md 3.1: a CP created after migration 0008
+        # carries its own direction, target and tolerance. The weights total 100 (3.4).
+        d.execute('INSERT INTO cps(id,ref,title,target,freq,source,mp_id,metric_type,direction,'
+                  'target_val,unit,tolerance_pct,weight) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                  (f'cp{p}1', f'{p}-CP-1', f'Demo checking point {p}1', '95%', 'Daily', 'Manual',
+                   f'mp{p}1', 'percentage', 'higher_better', 95.0, '%', 5.0, 60.0))
+        d.execute('INSERT INTO cps(id,ref,title,target,freq,source,mp_id,metric_type,direction,'
+                  'target_val,unit,tolerance_pct,weight) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                  (f'cp{p}2', f'{p}-CP-2', f'Demo checking point {p}2 (days)', '3 Days', 'Daily',
+                   'System', f'mp{p}1', 'duration', 'lower_better', 3.0, 'Days', 0.0, 40.0))
         for cp, emp in ((f'cp{p}1', f'{p}2'), (f'cp{p}2', f'{p}2'), (f'cp{p}1', f'{p}3')):
             d.execute('INSERT INTO cp_owners(cp_id,emp_id) VALUES(?,?)', (cp, emp))
         d.execute('INSERT INTO mp_owners(mp_id,emp_id) VALUES(?,?)', (f'mp{p}1', f'{p}1'))

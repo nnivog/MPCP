@@ -24,8 +24,8 @@ Turn the existing MPCP into a dependable departmental performance management sys
 |---|---|---|---|---|
 | **0. Secure** | Preserve uncommitted work; secrets out of git and Docker; forced admin password change; one data directory; HF persistence; tested backup and restore | N1, D7, N5, N9, D18, N10 | No factory password active; no signing key or DB tracked; restart keeps data; restore proven | 2–3 days |
 | **1. Integrity** | Migration runner; stable IDs and unique keys; soft delete and version history; effective-dated assignments; person registry and transfers; permission service on every route; verified BS calendar; FY lock on every write path; atomic submission write; audit service; Creator crashes | D2–D6, D8, D13–D17, D21, D22, N2, N6, N7 | Every audit AUTHZ, LOCK, CONC, MD, CAL, DB test passes; no orphaned history; isolation holds | 3–4 weeks |
-| **Policy gate** | Owner approves `MPCP_SCORING_POLICY.md` (direction, tolerance, weightage, missing data, overachievement, RAG bands, aggregation) | — | Signed-off policy document | Owner time |
-| **2. Scoring and entry** | Structured CP definition (type, direction, target, min/max, unit, tolerance, weight); one scoring service; one RAG service; one submission service for every entry path and import; all reports read the scoring service | D1, D9–D12, D19, D20, N3, N4 | All CALC, AGG, IMP tests pass; one figure per entity on every screen; weight validation works → **PILOT READY** | 3–4 weeks |
+| **Policy gate** ✅ | Owner approves `MPCP_SCORING_POLICY.md` (direction, tolerance, weightage, missing data, overachievement, RAG bands, aggregation) | — | Signed-off policy document | **Passed 2026-12-28** (OD-S1 c, OD-S2 a, OD-S3 a, OD-S4 a) |
+| **2. Scoring and entry** 🔄 | Structured CP definition (type, direction, target, min/max, unit, tolerance, weight); one scoring service (the RAG bands live in it, per the approved policy §4); one submission service for every entry path and import; all reports read the scoring service | D1, D9–D12, D19, D20, N3, N4 | All CALC, AGG, IMP tests pass; one figure per entity on every screen; weight validation works → **PILOT READY** | 3–4 weeks |
 | **3. Workflow** | Draft → Submitted → Under Review → Approved / Rejected → Resubmitted; evidence; amendments to approved data; expected-submission calendar per frequency; full audit trail; role-specific dashboards | Missing features | One department completes 2 monthly cycles in the pilot | 3–4 weeks |
 | **4. Improvement loop** | CAPA module with verification of effectiveness; repeat-deviation detection and escalation; management dashboard; production hardening (WSGI server, pinned deps) | Missing features, N8 | **PRODUCTION READY** review: security review, UAT, 2 cycles in production | 3–4 weeks |
 
@@ -57,7 +57,8 @@ Phase 1 creates `config.py`, `database/`, the Phase 1 services and `tests/`. Rou
 | `MPCP_CORRECTION_MASTER_PLAN.md` (this) | Now | Each gate |
 | `MPCP_DEFECT_TRACKER.md` | Start of Phase 0 (from the mapping doc) | Every fix |
 | `MPCP_DATABASE_MIGRATION_PLAN.md` | Start of Phase 1 (from the risk doc) | Every migration |
-| `MPCP_SCORING_POLICY.md` | Draft during Phase 1, owner approval before Phase 2 | Policy changes |
+| `MPCP_SCORING_POLICY.md` | Drafted and **approved 2026-12-28** | Policy changes |
+| `PHASE_2_IMPLEMENTATION_PLAN.md` | At the Policy gate, 2026-12-28 | Each checkpoint |
 | `MPCP_TEST_RESULTS.md` | Phase 0 | Every test run that closes a defect |
 | `MPCP_CHANGELOG.md` | Phase 0 | Every change |
 | `MPCP_DEPLOYMENT_GUIDE.md` | Phase 0 | Deployment changes |

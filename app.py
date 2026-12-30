@@ -18,7 +18,7 @@ from database import core as dbcore, runner as migrations, backup as backups
 from services import audit_service, calendar_service as cal, permission_service as perm
 from services import submission_service as subs, assignment_service as asg
 from services import aggregation_service as aggs, scoring_service as score
-from services import workflow_service as wf
+from services import workflow_service as wf, evidence_service as ev
 from services.errors import ApiError, problem, from_exc
 
 try:
@@ -1526,6 +1526,10 @@ def _queue_row(db, r, names, me, caps):
         'emp_name': names.get(r.get('emp_id'), ('',))[0],
         'age_days': _age_days(r.get('wf_at') or r.get('entry_date')),
         'overridden': bool(r.get('status_override')),
+        # a reviewer may read the memo on a failure they review and not add to it:
+        # attaching to someone else's result is putting words in their mouth
+        'may_attach': bool((me and me == str(r.get('emp_id') or ''))
+                           or {'perf.edit', 'perf.submit.any'} & caps),
         'actions': [a for a in wf.TRANSITIONS if wf.may(db, a, r, me, caps)]}
 
 
@@ -1576,6 +1580,11 @@ def workflow_queue():
     if me:
         add(aggs.score(aggs.load(db, emp_ids=[me], wf_states=(wf.DRAFT, wf.REJECTED))), mine)
 
+    # one query for every row's attachments, so a queue of failures says which
+    # of them came with a memo without asking once per row
+    attached = ev.listing(CFG, db, g.dept_code, [r['id'] for r in waiting + mine])
+    for r in waiting + mine:
+        r['evidence'] = len(attached.get(r['id'], ()))
     waiting.sort(key=lambda r: (-(r['age_days'] or 0), r['period_key'] or ''))
     mine.sort(key=lambda r: r['period_key'] or '', reverse=True)
     ages = [r['age_days'] for r in waiting if r['age_days'] is not None]
@@ -1764,6 +1773,84 @@ def workflow_transition(pid, action):
                   conn=db, dept_code=g.dept_code, old={'wf_state': rec['from']},
                   new={'wf_state': rec['to']}, reason=reason)
     return jsonify(rec)
+
+
+# ── EVIDENCE ON A RESULT (Phase 3c-2, MPCP_WORKFLOW_POLICY.md 3.7) ──────────
+
+def _perf_for_evidence(db, pid, write):
+    """The result, and whether this actor may attach to or detach from it.
+
+    Reading goes through `perf`, so a staff user is already limited to their own
+    rows by the view (OD6) and a colleague's result is simply not found. Writing
+    additionally needs to be their result, or the capability to edit anyone's —
+    attaching a file to someone else's result is putting words in their mouth.
+    """
+    row = db.execute('SELECT id, emp_id, fy, cp_ref, period_key FROM perf WHERE id=?',
+                     (pid,)).fetchone()
+    if not row:
+        raise ApiError('not_found', f'Result {pid} not found')
+    if write:
+        u = current_user() or {}
+        mine = str(u.get('employee_id') or '') == str(row['emp_id'] or '')
+        if not mine and not (perm.has('perf.edit', u) or perm.has('perf.submit.any', u)):
+            raise ApiError('not_owner', 'You can only attach evidence to your own results')
+        subs.assert_writable(db, row['fy'], u)
+    return row
+
+
+@app.route('/api/perf/<pid>/evidence', methods=['GET', 'POST'])
+def perf_evidence(pid):
+    """List or attach evidence. Optional on any result and required on none
+    (OD-W6 a): a reviewer who wants it sends the result back asking for it, so
+    this never blocks a write and no result is ever refused for want of a file."""
+    db = get_db()
+    row = _perf_for_evidence(db, pid, write=request.method == 'POST')
+    if request.method == 'GET':
+        return jsonify(ev.listing(CFG, db, g.dept_code, [pid]).get(pid, []))
+    f = request.files.get('file')
+    if not f:
+        raise ApiError('bad_request', 'Attach a file under the field name "file"')
+    u = current_user() or {}
+    actor = u.get('full_name') or u.get('username') or ''
+    with atomic_with_master(db):
+        saved = ev.save(CFG, db, g.dept_code, pid, f.stream, f.filename, actor)
+        log_audit('EVIDENCE_ADD', 'perf', pid,
+                  f"{row['cp_ref']} {row['period_key']}: attached {saved['filename']}",
+                  conn=db, dept_code=g.dept_code,
+                  new={k: saved[k] for k in ('id', 'filename', 'size', 'sha256')})
+    return jsonify({k: saved[k] for k in ('id', 'perf_id', 'filename', 'size', 'content_type',
+                                          'uploaded_by', 'uploaded_at')} | {'present': True})
+
+
+@app.route('/api/evidence/<eid>', methods=['GET', 'DELETE'])
+def evidence_file(eid):
+    """Download or remove one file.
+
+    Always an attachment, never inline, and with nosniff: an uploaded document a
+    browser renders in our origin would be a cross-site scripting hole, and the
+    whitelist alone is not what makes handing these bytes back safe.
+    """
+    db = get_db()
+    row = ev.find(db, eid)
+    write = request.method == 'DELETE'
+    _perf_for_evidence(db, row['perf_id'], write=write)
+    path = ev.path_of(CFG, g.dept_code, row)
+    if not write:
+        if not os.path.exists(path):
+            raise ApiError('not_found', f"{row['filename']} is recorded but its file is missing",
+                           evidence_id=eid)
+        resp = send_file(path, mimetype=row['content_type'] or 'application/octet-stream',
+                         as_attachment=True, download_name=row['filename'])
+        resp.headers['X-Content-Type-Options'] = 'nosniff'
+        return resp
+    u = current_user() or {}
+    with atomic_with_master(db):
+        ev.remove(CFG, db, g.dept_code, row, u.get('full_name') or u.get('username') or '')
+        log_audit('EVIDENCE_DELETE', 'perf', row['perf_id'], f"Removed {row['filename']}",
+                  conn=db, dept_code=g.dept_code,
+                  old={k: row[k] for k in ('id', 'filename', 'size', 'sha256')},
+                  reason=(request.get_json(silent=True) or {}).get('reason', ''))
+    return jsonify({'ok': True})
 
 
 # ── MPCP CREATOR (outline-builder publish) ──────────────────────────────────

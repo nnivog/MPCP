@@ -95,6 +95,17 @@ configurable.
 400. Rejecting a result, or amending an approved one, needs a reason: it is what the owner reads
 when the result comes back, and what the audit log keeps.
 
+## evidence_type
+400. Evidence is a short whitelist of extensions — a memo, a sheet, a picture of a signed form.
+The body lists what is accepted. The list is short on purpose: a file a browser would render as a
+document with script in it is a cross-site scripting hole in an internal tool, and the answer to
+"why not just allow everything" is that evidence is handed back to other people.
+
+## evidence_too_large
+413. Evidence is capped at `MPCP_EVIDENCE_MAX_MB` (10 MB by default), and the size is counted
+while the bytes are read rather than taken from the declared length, which is a claim by the
+client. Nothing is left on disk when an upload is refused.
+
 ## tolerance_required
 400. A checking point cannot be saved without a tolerance. There is no default and no fallback
 anywhere in the code (scoring policy 3.2, OD-S1 c): a CP with no tolerance records results but

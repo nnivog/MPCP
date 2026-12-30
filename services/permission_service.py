@@ -155,6 +155,11 @@ POLICY = {
     # periods sets it (workflow policy 3.6, OD-W5 a)
     'workflow_calendar': {'GET': RV},
     'workflow_window': {'GET': R, 'PUT': 'fy.manage'},
+    # evidence is optional on any result and required on none (OD-W6 a), so
+    # attaching needs no more than filing: the route then checks it is your own
+    # result, or that you may edit anyone's
+    'perf_evidence': {'GET': RV, 'POST': 'perf.submit.own'},
+    'evidence_file': {'GET': RV, 'DELETE': 'perf.submit.own'},
 
     # analytics, dashboards, exports
     'analytics_summary': {'GET': RV}, 'analytics_widget': {'GET': RV}, 'employee_trend': {'GET': RV},

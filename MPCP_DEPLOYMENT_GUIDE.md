@@ -21,8 +21,35 @@ python tools/backup.py --list
 ```
 
 Backups live in `DATA_DIR/backups/<id>/` with `manifest.json` (SHA-256 per file). 30 routine/manual
-backups are kept; pre-migration, pre-restore and pre-delete backups are pinned. Copy the backups
-folder off the machine regularly (scheduled backups are not built yet; see TODOS.md).
+backups are kept; pre-migration, pre-restore, pre-delete and pre-rescore backups are pinned. Copy
+the backups folder off the machine regularly (scheduled backups are not built yet; see TODOS.md).
+
+**Evidence is in the backup.** A backup also contains `evidence.zip` — the whole
+`DATA_DIR/evidence/` tree in one archive, with its own SHA-256 in the manifest. A restore swaps
+that tree in with the databases, all or nothing: if any part of the restore fails, the tree is
+put back exactly as it was. A backup taken **before** this release carries no archive and leaves
+the live tree alone, because it cannot speak about evidence and deleting files it never saw
+would be the opposite of a restore.
+
+## Evidence files
+
+Evidence attached to a result is written to `DATA_DIR/evidence/<dept>/<result-id>/`, never into a
+database and never into git. Each file is stored under a random name with a checked extension —
+the name the person typed is kept in the database and shown back to them, but it never becomes a
+path.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MPCP_EVIDENCE_MAX_MB` | `10` | The largest single attachment. Counted while reading, not taken from the declared length. |
+| `MPCP_RESTORE_MAX_MB` | `50` | Also the cap on the evidence archive in a staged restore. |
+
+`DATA_DIR/evidence/` must be on the same persistent volume as the databases. If it is lost, the
+rows remain and the screen reports each file as **missing** rather than pretending it is there.
+
+**Disk.** Every backup carries a full copy of the evidence tree, and 30 backups are kept by
+default, so the tree's size is multiplied by roughly that. PDFs and images barely compress. If
+evidence grows, lower `MPCP_BACKUP_KEEP` rather than taking evidence out of the backup — a
+restore that puts the databases back without the files they point at is not a restore.
 
 ## Restore (local)
 

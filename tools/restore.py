@@ -26,4 +26,7 @@ try:
 except backup.BackupError as e:
     _cli.fail(a, e.code, e.message, 'run restore.py --list to see valid backups', e.details)
 _cli.out(a, plan, ('would restore ' if a.dry_run else 'restored ') + ', '.join(plan['files'])
+         + (f" and {plan['evidence_files']} evidence file(s), replacing the whole evidence tree"
+            if plan.get('evidence_files') is not None else
+            '\nthis backup predates evidence: the evidence tree is left as it is')
          + ('' if a.dry_run else f"\npre-restore copy: {plan['pre_restore_backup']}"))

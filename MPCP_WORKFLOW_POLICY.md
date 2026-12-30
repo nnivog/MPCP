@@ -196,6 +196,14 @@ Whatever is chosen, files are stored under the department's data directory (neve
 database, never in git), with the size and type limits the deployment guide already defines for
 uploads, and are covered by the backup that `database/backup.py` already takes.
 
+> **Correction, found building 3c-2.** That last clause was not true when it was written:
+> `database/backup.py` copied the SQLite files and nothing else, so evidence would have sat
+> outside every backup. Making it true was the bulk of the checkpoint — the manifest, the
+> staging and the all-or-nothing restore all had to learn about a directory tree. It is true
+> now, and `MPCP_DEPLOYMENT_GUIDE.md` says so where an operator will look. The guide also did
+> not define upload limits; `MPCP_EVIDENCE_MAX_MB` (10 MB) and an extension whitelist are what
+> was built, and both are documented there.
+
 ### 3.8 Role-specific dashboards
 
 Not a decision, a consequence: once results have a lifecycle, each role has an obvious first

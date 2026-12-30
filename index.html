@@ -3978,6 +3978,59 @@ const wfBadge = s => `<span class="badge ${WF_CLASS[s]||'badge-gray'}">${esc(WF_
 const wfAge = d => d==null ? '<span class="text-xs text-muted">—</span>'
   : `<span class="text-xs" style="font-weight:700;color:${d>=30?'var(--red)':d>=7?'var(--amber)':'var(--muted)'}">${d} d</span>`
 
+// ── EVIDENCE (Phase 3c-2, MPCP_WORKFLOW_POLICY.md 3.7) ──────────────────────
+// Optional on any result and required on none (OD-W6 a). The lever is the
+// rejection reason: a reviewer who wants a memo sends the result back asking
+// for it, and the owner attaches it here, in the same place they resubmit.
+const evSize = n => n >= 1048576 ? (n/1048576).toFixed(1)+' MB'
+                  : n >= 1024 ? Math.round(n/1024)+' KB' : n+' B'
+
+function evList(pid, rows, mayWrite) {
+  const items = rows.length ? rows.map(function(e){
+    return `<div class="flex gap-8 items-center" style="padding:6px 0;border-bottom:1px solid var(--border)">
+      <a class="flex-1 truncate" href="/api/evidence/${esc(e.id)}" download>${esc(e.filename)}</a>
+      <span class="text-xxs text-muted">${evSize(e.size)} · ${esc(e.uploaded_by||'')} · ${esc((e.uploaded_at||'').slice(0,10))}</span>
+      ${e.present?'':'<span class="badge badge-nc" title="The record is here but the file is not on disk">missing</span>'}
+      ${mayWrite?`<button class="btn btn-ghost btn-sm" onclick="evRemove(${jsq(pid)},${jsq(e.id)})">Remove</button>`:''}
+    </div>`
+  }).join('') : '<p class="text-xs text-muted italic">Nothing attached.</p>'
+  return items + (mayWrite ? `
+    <div style="margin-top:14px">
+      <label class="form-label">Attach a file</label>
+      <input class="form-input" type="file" id="ev-file" onchange="evUpload(${jsq(pid)})">
+      <p class="text-xxs text-muted" style="margin-top:6px">A memo, a sheet or a picture of a signed
+        form. Nothing is ever required: a reviewer who wants evidence asks for it when they send a
+        result back.</p>
+    </div>` : '')
+}
+
+async function evOpen(pid, mayWrite) {
+  const rows = await safeGet('/api/perf/'+encodeURIComponent(pid)+'/evidence', [])
+  openModal('Evidence', evList(pid, rows, mayWrite))
+  q('#modal-foot').querySelector('.btn-ghost').textContent = 'Close'
+  S.evPid = pid; S.evWrite = mayWrite
+}
+
+async function evUpload(pid) {
+  const input = q('#ev-file'), file = input && input.files && input.files[0]
+  if(!file) return
+  const body = new FormData(); body.append('file', file)
+  // no Content-Type header: the browser sets the multipart boundary itself
+  const r = await apiFetch('/api/perf/'+encodeURIComponent(pid)+'/evidence', {method:'POST', body:body})
+  try { await api._json(r); toast('Attached '+file.name,'ok') }
+  catch(e) { showErr(e); return }
+  await evOpen(pid, S.evWrite)
+  renderReview()
+}
+
+async function evRemove(pid, eid) {
+  try { await api.del('/api/evidence/'+encodeURIComponent(eid), {}) }
+  catch(e) { showErr(e); return }
+  toast('Removed','ok')
+  await evOpen(pid, S.evWrite)
+  renderReview()
+}
+
 async function wfAct(pid, action) {
   const a = WF_ACTION[action] || {label:action}
   if (!a.ask) return wfSend(pid, action, '')
@@ -4020,7 +4073,10 @@ function wfRow(x, showOwner) {
     <td>${wfBadge(x.wf_state)}</td>
     <td>${wfAge(x.age_days)}</td>
     <td>${last}</td>
-    <td class="flex gap-8">${acts}</td>
+    <td class="flex gap-8">
+      <button class="btn btn-ghost btn-sm" title="Evidence attached to this result"
+        onclick="evOpen(${jsq(x.id)}, ${!!x.may_attach})">&#128206; ${x.evidence||0}</button>
+      ${acts}</td>
   </tr>`
 }
 

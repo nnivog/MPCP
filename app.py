@@ -1482,9 +1482,11 @@ def perf_exceptions():
             'id', 'fy', 'bs_month', 'period_key', 'emp_code', 'cp_ref', 'mp_ref', 'unit',
             'actual_val', 'target_val', 'direction', 'achievement_pct', 'score_pct',
             'status', 'reason')} | {'emp_name': names.get(r.get('emp_id'), ('',))[0]})
+    # a CP that keeps failing, not one that keeps going unfiled: the months nobody
+    # filed are listed beside these and counted separately
     repeat = {}
     for r in out:
-        if r['cp_ref']:
+        if r['cp_ref'] and r['status'] == score.NC:
             repeat[r['cp_ref']] = repeat.get(r['cp_ref'], 0) + 1
     nc = sum(1 for r in out if r['status'] == score.NC)
     return jsonify({'total_nc': nc, 'total_missing': len(out) - nc, 'exceptions': out[:50],
@@ -2598,7 +2600,9 @@ def perf_record(pid):
         raise ApiError('bad_request', 'Status must be C, NC or NA')
     actual = _num(d.get('actual_val', old['actual_val']), None)
     scored = score.score_row(actual, {k: cp[k] for k in score.CP_FIELDS})
-    status = override or scored['status']
+    # OD-S8: record which of the two decided it, so a rescore keeps a person's call
+    status_override = override or old['status_override']
+    status = status_override or scored['status']
     with atomic_with_master(db):
         for fy_ in {old['fy'], new_fy}:
             subs.assert_writable(db, fy_, current_user())
@@ -2610,12 +2614,13 @@ def perf_record(pid):
         db.execute("""UPDATE main.perf SET fy=?,bs_month=?,quarter=?,emp_id=?,emp_code=?,mp_ref=?,cp_ref=?,cp_id=?,
                       period_key=?,metric=?,total=?,compliant=?,non_compliant=?,pct_compliant=?,pct_nc=?,
                       target_val=?,actual_val=?,unit=?,status=?,notes=?,source='manual',
-                      achievement_pct=?,score_pct=? WHERE id=?""",
+                      achievement_pct=?,score_pct=?,status_override=? WHERE id=?""",
                    (new_fy, month, bs_q(month), emp['id'], emp['emp_code'] or '', d.get('mp_ref', old['mp_ref']),
                     cp['ref'], cp['id'], pkey, d.get('metric', old['metric']), tot, comp, nc,
                     round(comp / tot * 100, 2) if tot else 0, round(nc / tot * 100, 2) if tot else 0,
                     cp['target_val'], actual, cp['unit'] or d.get('unit', old['unit']), status,
-                    d.get('notes', old['notes']), scored['achievement_pct'], scored['score_pct'], pid))
+                    d.get('notes', old['notes']), scored['achievement_pct'], scored['score_pct'],
+                    status_override, pid))
         for fy_ in {old['fy'], new_fy}:
             subs.update_cache(db, fy_)
         new = dict(db.execute("SELECT * FROM main.perf WHERE id=?", (pid,)).fetchone())

@@ -965,10 +965,13 @@ function pctBadge(p) {
 }
 // A result that cannot be scored is not non-compliant: its CP's rule is missing,
 // which is the policy's gap and not the employee's (policy 3.2).
-function statusBadge(s) {
-  if (s === 'C') return '<span class="badge badge-c">✓ C</span>'
-  if (s === 'NC') return '<span class="badge badge-nc">✗ NC</span>'
-  if (s === 'NA') return '<span class="badge badge-gray">n/a</span>'
+function statusBadge(s, overridden) {
+  const mark = overridden
+    ? ' <span class="text-xxs" title="Set by a person through Correct total (replace), not computed from the actual (OD-S8)">&#9998;</span>'
+    : ''
+  if (s === 'C') return '<span class="badge badge-c">✓ C</span>' + mark
+  if (s === 'NC') return '<span class="badge badge-nc">✗ NC</span>' + mark
+  if (s === 'NA') return '<span class="badge badge-gray">n/a</span>' + mark
   return `<span class="badge badge-amber" title="Recorded, but this CP has no scoring rule yet (policy 3.2)">&#9888; not scored</span>`
 }
 function deptBadge(d) { return `<span class="dept-badge" style="background:${dc(d)}">${d}</span>` }
@@ -1912,6 +1915,7 @@ function renderCPs() {
   <div class="sample-banner">
     <h4>📥 Excel Upload — Checking Points</h4>
     <p>Upload CPs in bulk. Required columns: Ref, Title, MP_Ref (must match an existing MP). Owners set by Owner_Codes (comma-separated employee codes).<br>
+    A <strong>new</strong> CP also needs <strong>Direction</strong> (higher_better, lower_better or range) and <strong>Tolerance_Pct</strong>: without them it would record results and produce no score. Target_Val, Unit, Weight and Metric_Type are optional. Updating an existing CP may leave them out and keeps what it has.<br>
     If the MP_Ref doesn't match an existing MP, the CP will be created as unlinked.</p>
     <div class="sample-files">
       <a href="/api/samples/cps" class="sample-link">⬇ Sample_CheckingPoints.xlsx</a>
@@ -2693,7 +2697,7 @@ async function bdPreview() {
       <td><span class="ref-badge ref-badge-blue">${esc(p.cp_ref)}</span></td>
       <td style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.metric)}</td>
       <td style="text-align:right;font-weight:700">${(p.total||0).toLocaleString()}</td>
-      <td>${statusBadge(p.status)}</td></tr>`).join('')
+      <td>${statusBadge(p.status, p.status_override)}</td></tr>`).join('')
     if(q('#bd-table-title'))q('#bd-table-title').textContent=`Matching Records — ${matched.length}${matched.length>100?' (showing 100)':''}`
     btn.style.opacity=cnt>0?'1':'0.4';btn.style.pointerEvents=cnt>0?'auto':'none'
   }catch(e){box.innerHTML=`<p style="color:var(--red)">Error:${e.message}</p>`}
@@ -2951,7 +2955,7 @@ function perfRow(p){
     <td style="text-align:right;color:var(--red)">${(p.non_compliant||0).toLocaleString()}</td>
     <td style="text-align:right;color:var(--red)">${(p.pct_nc||0).toFixed(2)}%</td>
     <td class="text-muted">${esc(p.unit)}</td>
-    <td>${statusBadge(p.status)}${(p.source||'').startsWith('dataset:')?'<div class="text-xs text-muted" title="Status uses the row rule: C when at least 95 % of the counted records are compliant (OD-DM5). The record share is shown below.">row rule &ge; 95 %<br>Records: '+(p.compliant||0)+' / '+(p.total||0)+' ('+(p.pct_compliant||0).toFixed(1)+' %)</div>':''}</td>
+    <td>${statusBadge(p.status, p.status_override)}${(p.source||'').startsWith('dataset:')?'<div class="text-xs text-muted" title="Status uses the row rule: C when at least 95 % of the counted records are compliant (OD-DM5). The record share is shown below.">row rule &ge; 95 %<br>Records: '+(p.compliant||0)+' / '+(p.total||0)+' ('+(p.pct_compliant||0).toFixed(1)+' %)</div>':''}</td>
     <td class="text-muted" style="max-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.notes)}</td>
     <td><div class="row-actions">${(p.source||'').startsWith('dataset:')
       ? `<button class="btn-icon" title="View records (${esc(p.source.slice(8))})" onclick="dsViewRecords('${p.id}')">&#128196;</button>`
@@ -3175,7 +3179,7 @@ function renderQuickEntry(){
       +'<td style="text-align:right;color:var(--green);font-weight:700">'+(p.compliant||0)+'</td>'
       +'<td style="text-align:right;color:var(--green)">'+(+(p.pct_compliant||0)).toFixed(1)+'%</td>'
       +'<td style="text-align:right;color:var(--red)">'+(p.non_compliant||0)+'</td>'
-      +'<td>'+statusBadge(p.status)+'</td>'
+      +'<td>'+statusBadge(p.status, p.status_override)+'</td>'
       +'<td style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)">'+esc(p.notes||'')+'</td>'
       +'</tr>'
   }).join('')

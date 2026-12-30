@@ -1,0 +1,266 @@
+"""Drive the real app in a real browser and check every Phase 2 screen.
+
+    python tools/browser_check.py [--headed] [--keep] [--out DIR]
+
+`tools/render_check.mjs` renders the page's script in a stub DOM: it proves the
+screens build and agree on a figure, but it stubs Chart.js and knows nothing
+about layout, so it cannot see a chart that fails to draw or a console error.
+This starts the app on a throwaway data directory seeded with synthetic demo
+data, signs in, visits every screen Phase 2 rewrote, and fails on:
+
+  * a JavaScript error or a failed request on any screen,
+  * a figure rendered as `undefined`, `NaN` or `[object Object]`,
+  * a chart canvas that drew nothing,
+  * the same entity reading differently on two screens.
+
+It writes a screenshot per screen and prints a table. No live data is touched:
+the data directory is created fresh and removed unless --keep is given.
+"""
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+import _cli
+
+p = _cli.parser(__doc__)
+p.add_argument('--headed', action='store_true', help='show the browser')
+p.add_argument('--keep', action='store_true', help='keep the data directory and screenshots')
+p.add_argument('--out', help='screenshot directory (default: a temp directory)')
+a = p.parse_args()
+
+ROOT = _cli.ROOT
+CHROMIUM = os.environ.get('MPCP_CHROMIUM')  # an explicit chrome.exe, if playwright's is missing
+FY = '2083-84'
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def seed(data_dir):
+    """A throwaway data directory with demo masters and a few results."""
+    env = dict(os.environ, MPCP_DATA_DIR=data_dir)
+    r = subprocess.run([sys.executable, '-c', SEED_SRC], cwd=ROOT, env=env,
+                       capture_output=True, text=True)
+    if r.returncode:
+        _cli.fail(a, 'seed_failed', 'could not seed the demo data directory', None,
+                  {'stderr': r.stderr.strip()[-800:]})
+
+
+SEED_SRC = r'''
+import os, sqlite3, sys
+sys.path.insert(0, os.getcwd())
+import config
+from database import demo, runner
+from services import calendar_service as cal
+cfg = config.load(); cfg.ensure_dirs()
+demo.seed(cfg, runner.migrate_all)
+d = sqlite3.connect(os.path.join(cfg.DATA_DIR, 'demo_a.db'))
+def perf(pid, emp, code, cp, ref, pk, actual, unit='%', total=10, comp=9):
+    m = cal.BS_MONTHS[int(pk.split('/M')[1]) - 1]
+    d.execute("INSERT INTO perf(id,fy,bs_month,quarter,emp_id,emp_code,mp_id,mp_ref,cp_id,cp_ref,"
+              "actual_val,unit,total,compliant,non_compliant,pct_compliant,pct_nc,"
+              "status,period_key,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              (pid, pk.split('/')[0], m, cal.QUARTER[m], emp, code, 'mpA1', 'A-MP-1', cp, ref,
+               actual, unit, total, comp, total - comp,
+               round(comp / total * 100, 2), round((total - comp) / total * 100, 2),
+               'C', pk, 'manual'))
+perf('b1', 'A2', 'A-002', 'cpA1', 'A-CP-1', '2083-84/M01', 91.2)
+perf('b2', 'A2', 'A-002', 'cpA2', 'A-CP-2', '2083-84/M01', 3.0, 'Days')
+perf('b3', 'A2', 'A-002', 'cpA1', 'A-CP-1', '2083-84/M02', 95.0)
+perf('b4', 'A3', 'A-003', 'cpA1', 'A-CP-1', '2083-84/M02', 76.0)
+d.execute("INSERT INTO locations(id,code,name,type) VALUES('L1','BIR','Birgunj','Office')")
+d.execute("INSERT INTO sectors(id,code,name,color,sort_order) VALUES('S1','WH','Warehouse','#047857',1)")
+d.execute("INSERT INTO emp_locations(emp_id,loc_id,is_primary) VALUES('A2','L1',1)")
+d.execute("INSERT INTO emp_sectors(emp_id,sector_id,is_primary) VALUES('A2','S1',1)")
+d.execute("INSERT OR IGNORE INTO mp_owners(mp_id,emp_id) VALUES('mpA1','A2')")
+d.commit(); d.close()
+'''
+
+#: (label, the clicks that get there, a selector that proves it rendered).
+#: Everything is driven by clicking what a person clicks: `const S` is lexical, so
+#: it is not reachable from page.evaluate, and switchReport() needs a real event.
+SCREENS = [
+    ('dashboard', [], '#tab-dashboard .card'),
+    ('reports-overview', ['button.nav-tab[onclick*="reports"]'], '#report-content .card'),
+    ('reports-yoy', ['#tab-reports .sub-tab:has-text("Year-on-Year")'], '#report-content table'),
+    ('reports-employee', ['#tab-reports .sub-tab:has-text("Employee-wise")'],
+     '#report-content .compliance-card'),
+    ('reports-mpcp', ['#tab-reports .sub-tab:has-text("Drill-down")'], '#report-content .card'),
+    ('reports-location', ['#tab-reports .sub-tab:has-text("By Location")'], '#report-content .card'),
+    ('data-perf', ['button.nav-tab[onclick*="data"]'], '#data-content table'),
+    ('entry', ['button.nav-tab[onclick*="entry"]'], '#entry-content #qe-actual'),
+    ('mpcp-mps', ['button.nav-tab[onclick*="mpcp"]'], '#mpcp-content .card'),
+    ('mpcp-cps', ['#mpcp-tabs .sub-tab:has-text("Checking Points")'], '#mpcp-content table'),
+    ('mpcp-creator', ['#mpcp-tabs .sub-tab:has-text("Creator")'], '#mpcp-content'),
+    ('org-tree', ['button.nav-tab[onclick*="org"]'], '#tab-org'),
+]
+BROKEN = re.compile(r'undefined%|NaN%|\[object Object\]|>undefined<|>NaN<')
+
+
+def main():
+    data_dir = tempfile.mkdtemp(prefix='mpcp-browser-')
+    shots = a.out or tempfile.mkdtemp(prefix='mpcp-shots-')
+    os.makedirs(shots, exist_ok=True)
+    seed(data_dir)
+    port = free_port()
+    env = dict(os.environ, MPCP_DATA_DIR=data_dir, MPCP_PORT=str(port),
+               MPCP_LOGIN_DELAY_S='0')
+    app = subprocess.Popen([sys.executable, 'app.py'], cwd=ROOT, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    findings, rows = [], []
+    try:
+        base = f'http://127.0.0.1:{port}'
+        for _ in range(100):
+            if app.poll() is not None:
+                _cli.fail(a, 'app_failed', 'the app exited during startup', None,
+                          {'output': (app.stdout.read() or '')[-800:]})
+            try:
+                with socket.create_connection(('127.0.0.1', port), 0.2):
+                    break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            _cli.fail(a, 'app_timeout', f'the app did not open {base}')
+        rows, findings = drive(base, shots)
+    finally:
+        app.terminate()
+        try:
+            app.wait(10)
+        except subprocess.TimeoutExpired:
+            app.kill()
+        if not a.keep:
+            shutil.rmtree(data_dir, ignore_errors=True)
+
+    lines = [f'screenshots: {shots}', '', f'{"screen":<22} {"result":<8} figures']
+    for name, ok, figs in rows:
+        lines.append(f'{name:<22} {"pass" if ok else "FAIL":<8} {" ".join(figs[:8])}')
+    if findings:
+        lines += ['', 'findings:'] + [f'  {f}' for f in findings]
+    else:
+        lines += ['', 'no JavaScript errors, no failed requests, no broken figures, '
+                      'every chart drew.']
+    _cli.out(a, {'ok': not findings, 'screenshots': shots, 'findings': findings,
+                 'screens': [{'name': n, 'ok': o, 'figures': f} for n, o, f in rows]},
+             '\n'.join(lines))
+    if findings:
+        raise SystemExit(1)
+
+
+def drive(base, shots):
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        _cli.fail(a, 'no_playwright', 'playwright is not installed',
+                  'pip install playwright && python -m playwright install chromium')
+    findings, rows = [], []
+    with sync_playwright() as pw:
+        kw = {'headless': not a.headed}
+        exe = CHROMIUM or _chromium_or_none(pw)
+        if exe:
+            kw['executable_path'] = exe
+        browser = pw.chromium.launch(**kw)
+        page = browser.new_page(viewport={'width': 1440, 'height': 1000})
+        seen = []
+        page.on('console', lambda m: seen.append(('console', m.text)) if m.type == 'error' else None)
+        page.on('pageerror', lambda e: seen.append(('pageerror', str(e))))
+        page.on('response', lambda r: seen.append(('http', f'{r.status} {r.url}'))
+                if r.status >= 400 else None)
+
+        page.goto(f'{base}/login', wait_until='domcontentloaded')
+        page.fill('input[name=username]', 'heada')
+        page.fill('input[name=password]', 'DemoHeadA-2083')
+        page.click('button[type=submit], input[type=submit]')
+        page.wait_for_selector('#tab-dashboard', timeout=20000)
+        # loadAll() has run once the header counts are filled in
+        page.wait_for_function("/[1-9]/.test(document.getElementById('hdr-emps').textContent || '')",
+                               timeout=20000)
+
+        for name, nav, proof in SCREENS:
+            seen.clear()
+            try:
+                for click in nav:
+                    page.click(click, timeout=10000)
+                page.wait_for_timeout(900)
+                page.wait_for_selector(proof, timeout=10000, state='attached')
+                # only the panel on screen: the others are still in the document, and
+                # their figures would otherwise leak into this screen's reading
+                html = page.locator('.tab-panel.active').inner_html()
+                ok = True
+                for kind, msg in seen:
+                    ok = False
+                    findings.append(f'{name}: {kind}: {msg[:160]}')
+                m = BROKEN.search(html)
+                if m:
+                    ok = False
+                    findings.append(f'{name}: renders {m.group(0)!r} '
+                                    f'near {html[max(0, m.start()-70):m.start()+30]!r}')
+                blank = page.evaluate(BLANK_CANVAS_JS)
+                if blank:
+                    ok = False
+                    findings.append(f'{name}: chart canvas drew nothing: {blank}')
+                figs = sorted(set(re.findall(r'>([0-9]+(?:\.[0-9]+)?)%<', html)))
+                page.screenshot(path=os.path.join(shots, f'{name}.png'), full_page=True)
+                rows.append((name, ok, figs))
+            except Exception as e:                       # a screen that will not open is a finding
+                findings.append(f'{name}: {type(e).__name__}: {str(e)[:160]}')
+                rows.append((name, False, []))
+        browser.close()
+    return rows, findings
+
+
+#: a canvas Chart.js never painted stays entirely transparent
+BLANK_CANVAS_JS = """
+() => [...document.querySelectorAll('canvas')]
+  .filter(c => c.offsetParent !== null && c.width > 10)
+  .filter(c => {
+    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+    for (let i = 3; i < d.length; i += 4) if (d[i] !== 0) return false
+    return true
+  }).map(c => c.id || '(unnamed canvas)')
+"""
+
+
+#: where a chromium build sits under a browsers directory, per platform
+_EXE = ('chrome-win64/chrome.exe', 'chrome-linux/chrome', 'chrome-mac/Chromium.app/Contents/MacOS/Chromium')
+
+
+def _chromium_or_none(pw):
+    """playwright's own build if it is there, else any other it has downloaded.
+
+    The pip package pins a build number; a machine that installed browsers for a
+    different playwright version has a working chromium under a different name,
+    and refusing to use it would be pedantry.
+    """
+    expected = None
+    try:
+        expected = pw.chromium.executable_path
+        if os.path.exists(expected):
+            return None
+    except Exception:
+        pass
+    roots = [os.environ.get('PLAYWRIGHT_BROWSERS_PATH') or '']
+    if expected:                       # .../ms-playwright/chromium-<n>/<exe>
+        roots.append(os.path.dirname(os.path.dirname(os.path.dirname(expected))))
+    for base in roots:
+        if not base or not os.path.isdir(base):
+            continue
+        for d in sorted(os.listdir(base), reverse=True):
+            if not d.startswith('chromium-'):
+                continue
+            for rel in _EXE:
+                exe = os.path.join(base, d, *rel.split('/'))
+                if os.path.exists(exe):
+                    return exe
+    _cli.fail(a, 'no_browser', 'no chromium build found',
+              'python -m playwright install chromium, or set MPCP_CHROMIUM to a chrome binary')
+
+
+main()

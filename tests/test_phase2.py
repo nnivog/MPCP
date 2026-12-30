@@ -1031,3 +1031,50 @@ def test_the_banner_does_not_stay_up_for_a_cp_the_rescore_cannot_fix(env):
     rep = json.loads(_rescore('--review', '--json').stdout)
     assert 'target_unset' in [n for i in rep['departments']['demo_a.db']
                               if i['ref'] == 'A-CP-1' for n in i['needs']]
+
+
+# ── OD-S8: a status a person set is recorded, so a rescore keeps it ─────────
+
+def test_an_override_is_recorded_as_one_and_survives_a_rescore(env):
+    """Before m0009 nothing distinguished a dept_admin's C/NC/NA from a status
+    the old formula left behind, so the rescore overwrote both."""
+    h = login('heada')
+    entry = {'date': '2026-11-10', 'emp_code': 'A-002', 'cp_ref': 'A-CP-2',
+             'total': 10, 'compliant': 10, 'actual_val': 3.1}      # the rule says NC
+    assert h.post('/api/perf/quick', json=entry).status_code == 200
+    fixed = h.post('/api/perf/quick', json=dict(entry, status_override='C', overwrite=True,
+                                                reason='memo arrived late, not their fault')).get_json()
+    assert fixed['status'] == 'C' and fixed['status_override'] == 'C'
+    # the figure beside it is still the measurement, which is not the override's to move
+    assert fixed['score_pct'] == pytest.approx(96.77)
+    rep = json.loads(_rescore('--dry-run', '--json').stdout)
+    assert rep['overrides_at_risk'] == 0, 'a recorded override is not at risk'
+    assert rep['overrides_kept'] == 1
+    assert _rescore('--apply', '--yes').returncode == 0
+    row = dept_db('demo_a').execute('SELECT status, status_override, score_pct FROM perf').fetchone()
+    assert (row['status'], row['status_override']) == ('C', 'C')
+
+
+def test_a_status_from_before_the_marker_is_reported_not_quietly_replaced(env):
+    """A row with no marker predates m0009: its stored verdict cannot be vouched
+    for either way, so it is listed for the owner rather than assumed stale."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 3.1, unit='Days', status='C')
+    db.commit()
+    db.close()
+    rep = json.loads(_rescore('--dry-run', '--json').stdout)
+    assert rep['overrides_kept'] == 0 and rep['overrides_at_risk'] == 1
+
+
+def test_repeat_failures_counts_failures_not_unfiled_months(env):
+    """Caught in a browser: the exception panel showed "A-CP-1 x22 repeat
+    failures" when 22 of those were months nobody had filed. A CP that keeps
+    failing and a CP nobody reports are different problems."""
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 9.0, unit='Days')   # NC
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M2, 9.0, unit='Days')   # NC
+    db.commit()
+    db.close()
+    r = login('heada').get(f'/api/perf/exceptions?fy={FY}').get_json()
+    assert r['repeat_failures'] == {'A-CP-2': 2}
+    assert r['total_nc'] == 2 and r['total_missing'] > 20

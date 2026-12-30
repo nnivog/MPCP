@@ -197,7 +197,7 @@ a submission, per department, is needed before Phase 3 starts, not before Phase 
 | OD-S5 | Reviewer and approver per department (3.8) | Deferred to Phase 3 | **Deferred** |
 | OD-S6 | Direction and target of every live CP (3.1) | Owner reviews the migration report | **Open — report due at checkpoint 2a** |
 | OD-S7 | Dataset-fed CPs (OD-DM5 a) | (a) the CP's own rule scores the record share | **Open — raised during 2c, due with the 2d dry run** |
-| OD-S8 | What a C/NC/NA override moves | (a) the stored status only | **Open — raised during 2c** |
+| OD-S8 | What a C/NC/NA override moves | (a) the stored status only | **Open — raised during 2c; the override is now recorded (m0009), so either option is implementable** |
 | OD-S9 | The actual of an accumulated month | (a) needs a decision; no rule was ever chosen | **Open — raised during 2c** |
 
 ### OD-S7 — which rule governs a CP that a dataset fills
@@ -225,6 +225,14 @@ report figure at all**. This is a behaviour change 2b introduced; it was not dec
 - **(a) Recommended — the stored status only.** An override records a human judgement beside a
   measurement that stays as measured, and the audit log carries the reason.
 - **(b)** An override forces the figure too (C → 100 %, NC → 0 %, NA → excluded).
+
+**The data half is fixed, whichever is chosen.** `perf.status_override` (m0009) records the
+value a person set, so an override is no longer indistinguishable from a status the old formula
+left behind: `tools/rescore.py` keeps an overridden verdict and rewrites only computed ones, and
+the raw-entries screen marks it with ✎. Rows written **before** m0009 carry no marker — nothing
+in the audit log distinguishes a replace that set a status from one that did not, so that
+history cannot be recovered — and the dry run lists them for the owner to read rather than
+assuming they were stale. Deciding (a) or (b) is now a change to the roll-up only.
 
 ### OD-S9 — the actual of a month that is filed more than once
 

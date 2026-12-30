@@ -83,11 +83,11 @@ def recompute(db):
     """(changes, reasons) for one department. Reads only."""
     rows = db.execute(
         'SELECT p.id, p.emp_code, p.cp_ref, p.period_key, p.actual_val, p.status, '
-        '       p.achievement_pct, p.score_pct, '
+        '       p.achievement_pct, p.score_pct, p.status_override, '
         '       c.direction, c.target_val, c.min_val, c.max_val, c.tolerance_pct, c.weight '
         'FROM perf p LEFT JOIN cps c ON c.id = p.cp_id '
         'ORDER BY p.period_key, p.emp_code, p.cp_ref').fetchall()
-    changes, reasons = [], collections.Counter()
+    changes, reasons, kept = [], collections.Counter(), 0
     for r in rows:
         try:
             s = sc.score_row(r['actual_val'], {k: r[k] for k in sc.CP_FIELDS})
@@ -96,7 +96,12 @@ def recompute(db):
             continue
         if s['reason']:
             reasons[s['reason']] += 1
-        same = (s['status'] == r['status']
+        # OD-S8: a person chose this status. The figures beside it are still
+        # recomputed — they are a measurement — but the verdict is theirs to keep.
+        verdict = r['status_override'] or s['status']
+        if r['status_override']:
+            kept += 1
+        same = (verdict == r['status']
                 and s['achievement_pct'] == r['achievement_pct']
                 and s['score_pct'] == r['score_pct'])
         if same:
@@ -106,10 +111,11 @@ def recompute(db):
             'period_key': r['period_key'], 'actual_val': r['actual_val'],
             'from': {'status': r['status'], 'achievement_pct': r['achievement_pct'],
                      'score_pct': r['score_pct']},
-            'to': {'status': s['status'], 'achievement_pct': s['achievement_pct'],
+            'to': {'status': verdict, 'achievement_pct': s['achievement_pct'],
                    'score_pct': s['score_pct']},
+            'overridden': bool(r['status_override']),
             'reason': s['reason']})
-    return len(rows), changes, reasons
+    return len(rows), changes, reasons, kept
 
 
 def kind_of(ch):
@@ -180,24 +186,26 @@ def summarise():
 
 
 def overrides_at_risk(changes):
-    """Rows whose stored verdict a rescore would replace with a different one.
+    """Rows whose stored verdict a rescore would replace, and cannot vouch for.
 
-    Nothing marks a status as having been overridden: `_upsert_perf` stores
-    `override or scored['status']`, so a stored C/NC/NA that disagrees with the
-    computed verdict is *either* a stale pre-policy status *or* a dept_admin's
-    deliberate correction, and this cannot tell them apart. That is OD-S8, and
-    until it is decided the owner has to read these rows before applying.
+    Since m0009 a status a person set is recorded in `perf.status_override`, and
+    those rows keep their verdict. A row written **before** that migration has no
+    marker, so a stored C/NC/NA disagreeing with the computed verdict is *either*
+    a stale pre-policy status *or* a correction whose record was never kept — and
+    this cannot tell them apart. Those are the rows listed here (OD-S8).
     """
     return [c for c in changes
             if c['from']['status'] in ('C', 'NC', 'NA')
-            and c['to']['status'] != c['from']['status']]
+            and c['to']['status'] != c['from']['status']
+            and not c['overridden']]
 
 
 def report_lines(data):
     lines, total = [], 0
-    for name, (rows, changes, reasons) in data.items():
+    for name, (rows, changes, reasons, kept) in data.items():
         total += len(changes)
-        lines.append(f'{name}: {rows} result(s), {len(changes)} would change')
+        lines.append(f'{name}: {rows} result(s), {len(changes)} would change'
+                     + (f', {kept} keep a status a person set' if kept else ''))
         for kind, n in sorted(collections.Counter(kind_of(c) for c in changes).items()):
             lines.append(f'   {n:>6}  {kind}')
         if reasons:
@@ -209,9 +217,9 @@ def report_lines(data):
         risky = overrides_at_risk(changes)
         if risky:
             lines.append(f'   !! {len(risky)} row(s) carry a stored C/NC/NA that the rescore would '
-                         f'replace. Nothing marks a status as overridden, so a deliberate')
-            lines.append('      correction by a dept_admin looks exactly like a stale pre-policy '
-                         'status here (OD-S8). Read these before applying:')
+                         f'replace and cannot vouch for: they predate m0009, so a')
+            lines.append('      correction whose record was never kept looks exactly like a stale '
+                         'pre-policy status (OD-S8). Read these before applying:')
             for c in risky[:a.limit]:
                 lines.append(f"      {c['period_key']} {c['emp_code']} {c['cp_ref']}: "
                              f"{c['from']['status']} -> {c['to']['status']}")
@@ -244,7 +252,9 @@ if a.dry_run:
         lines.append('Every stored result already matches the approved rules.')
     _cli.out(a, {'ok': True, 'dry_run': True, 'would_change': total,
                  'overrides_at_risk': sum(len(overrides_at_risk(v[1])) for v in data.values()),
+                 'overrides_kept': sum(v[3] for v in data.values()),
                  'departments': {k: {'rows': v[0], 'changes': v[1], 'reasons': dict(v[2]),
+                                     'overrides_kept': v[3],
                                      'overrides_at_risk': overrides_at_risk(v[1])}
                                  for k, v in data.items()}}, '\n'.join(lines))
     raise SystemExit(0)

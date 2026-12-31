@@ -41,6 +41,7 @@ The provisional-scores banner clears itself when step 3 finishes, and this row c
 
 | **Workflow gate** | Owner approves `MPCP_WORKFLOW_POLICY.md` (who reviews and approves, what needs review, what unapproved results count for, amendments, deadlines, evidence) | — | Signed-off policy document | **PASSED 2026-12-30 — OD-W1…OD-W6 decided. OD-W8 and OD-W9 are questions about behaviour that already ships** |
 | **3. Workflow** | Draft → Submitted → Under Review → Approved / Rejected → Resubmitted; evidence; amendments to approved data; expected-submission calendar per frequency; full audit trail; role-specific dashboards | Missing features | One department completes 2 monthly cycles in the pilot | **Code complete — 3a, 3b, 3c and 3d built. The row closes on two monthly cycles in the pilot** |
+| **Improvement gate** | Owner approves `MPCP_IMPROVEMENT_POLICY.md` (what an action hangs off, what it holds, when it is required, how effectiveness is verified, what counts as a repeat, how an escalation is heard, how MPCP is served) | — | Signed-off policy document | **Drafted 2026-12-31 — OD-I1…OD-I8 open; §6 lists the pilot figures that settle them** |
 | **4. Improvement loop** | CAPA module with verification of effectiveness; repeat-deviation detection and escalation; management dashboard; production hardening (WSGI server, pinned deps) | Missing features, N8 | **PRODUCTION READY** review: security review, UAT, 2 cycles in production | 3–4 weeks |
 
 Effort figures assume one developer working with Claude Code and are planning estimates, not commitments.
@@ -78,6 +79,7 @@ Phase 1 creates `config.py`, `database/`, the Phase 1 services and `tests/`. Rou
 | `MPCP_TEST_RESULTS.md` | Phase 0 | Every test run that closes a defect |
 | `MPCP_CHANGELOG.md` | Phase 0 | Every change |
 | `MPCP_DEPLOYMENT_GUIDE.md` | Phase 0 | Deployment changes |
+| `MPCP_IMPROVEMENT_POLICY.md` | Drafted 2026-12-31, **deliberately not ready to approve** — several of its decisions want the pilot's numbers (§6) | Policy changes |
 
 ## 6. Decisions only the owner can make
 
@@ -87,6 +89,7 @@ Still open:
 
 - **Phase 2's gate** — OD-S6 (direction, target and tolerance of every live CP), plus OD-S7, OD-S8 and OD-S9 raised during 2c. Run `python tools/rescore.py --review`, then `--dry-run`, then `--apply`. The code is merged; this is the last thing between here and PILOT READY.
 - **Phase 3's gate is passed.** OD-W1 to OD-W6 are all decided, and the lifecycle (3a), the review queue (3b), the role-aware dashboard band (3d) and the submission calendar (3c-1) are built on them. All four checkpoints are built; what remains is the pilot's two monthly cycles, which close the row. **OD-W8** (whether a reviewer reads their reports' results outside the review queue) and **OD-W9** (whether a locked year stops a review transition) stay open as questions about behaviour that already ships; either can change later without a migration.
+- **Phase 4's gate** — OD-I1 to OD-I8 in `MPCP_IMPROVEMENT_POLICY.md`. Drafted before the pilot and left open on purpose: §3.3 and §3.5 ask how many failures repeat, and nobody knows yet. §6 of that document names the figure that answers each one and where the shipped code already records it, so the pilot can be read as the experiment rather than re-run as one.
 
 ## 7. Readiness definitions
 

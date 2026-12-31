@@ -13,6 +13,43 @@ Only one app process may use a data directory: it holds `DATA_DIR/.app.lock.db` 
 Stop it with Ctrl+C. Startup failures print a code, the cause, the fix and (for migrations) a log path;
 see `docs/errors.md`.
 
+## Serving it in production
+
+`python app.py` serves through **waitress**, a production WSGI server. It is not optional and
+there is no fall back to Flask's built-in server: if waitress is missing, startup stops with
+`wsgi_missing` and names the fix. Werkzeug's own documentation says its development server is
+not for production, and it has no request-size limit and no slow-client protection (defect N8).
+
+**One process, several threads — by design, not by limitation.** The app lock refuses a second
+process, the daily-backup thread is correct only because of that lock, SQLite admits one writer,
+and the migration runner asserts the rollback journal rather than WAL because a cross-file
+transaction depends on it. A multi-worker server such as gunicorn would have to undo all four,
+and would buy throughput a department of this size cannot use.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MPCP_THREADS` | `8` | Size of the request thread pool. Raise it for more concurrent users, not for more throughput per user: one SQLite writer is still the limit. |
+| `MPCP_HOST` | `127.0.0.1` | Set to `0.0.0.0` only when something else terminates TLS in front. |
+| `MPCP_PORT` | `7860` | |
+
+**Put a reverse proxy in front of it** — nginx, or IIS on a Windows host. TLS, the request-size
+limit and any rate limiting belong there, not in the application. Keep `MPCP_HOST=127.0.0.1` so
+nothing reaches the app except through the proxy.
+
+**Dependencies install from a hashed lock.** `requirements.lock` pins every package, direct and
+transitive, with the SHA-256 of every distribution published for that version, so the same lock
+installs on Linux and on Windows:
+
+```bash
+pip install --require-hashes -r requirements.lock        # what the Dockerfile runs
+pip install --require-hashes -r requirements-dev.lock    # adds pytest; what CI runs
+```
+
+`--require-hashes` refuses the whole file if any pin lacks a hash, so a substituted wheel stops
+the install rather than reaching a deployment. After changing `requirements.txt`, regenerate the
+lock with `tools/mklock.py` — the command is in the lock's own header — and the test suite fails
+until you do.
+
 ## Backups
 
 ```bash

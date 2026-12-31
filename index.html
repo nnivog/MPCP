@@ -4044,7 +4044,7 @@ async function loadExceptions() {
   try {
     const r = await api.get('/api/perf/exceptions?fy='+encodeURIComponent(S.currentFY))
     if (!r.exceptions.length) { body.innerHTML = '<p class="text-xs text-muted italic" style="color:var(--green)">✅ Nothing non-compliant and nothing unfiled for FY '+esc(S.currentFY)+'</p>'; return }
-    const repeats = Object.entries(r.repeat_failures||{}).sort((a,b)=>b[1]-a[1])
+    const repeats = (r.repeat_failures||[])
     let html = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px">
       <div style="background:#fee2e2;border-radius:10px;padding:14px">
         <div style="font-size:28px;font-weight:900;font-family:'Syne',sans-serif;color:var(--red)">${r.total_nc}</div>
@@ -4058,7 +4058,7 @@ async function loadExceptions() {
     if(repeats.length) {
       html += `<p class="text-xxs text-muted font-bold" style="text-transform:uppercase;margin-bottom:8px">🔁 Repeat Failures</p>
       <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px">
-        ${repeats.slice(0,8).map(([cp,cnt])=>`<span style="background:#fee2e2;color:#b91c1c;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700">${esc(cp)} ×${cnt}</span>`).join('')}
+        ${repeats.slice(0,8).map(x=>`<span style="background:#fee2e2;color:#b91c1c;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700" title="${esc(x.emp_name||x.emp_code)} failed ${esc(x.cp_ref)} ${x.count} times this FY">${esc(x.cp_ref)} · ${esc(x.emp_name||x.emp_code)} ×${x.count}</span>`).join('')}
       </div>`
     }
     html += `<div class="tbl-wrap"><table>

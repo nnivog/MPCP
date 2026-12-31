@@ -23,10 +23,11 @@ jobs:
         with:
           python-version: '3.11'      # the version the Dockerfile ships
           cache: pip
-          cache-dependency-path: requirements-dev.txt
+          cache-dependency-path: requirements-dev.lock
 
       - name: Install dependencies
-        run: pip install -r requirements-dev.txt
+        # the hashed lock, so a bad resolve is caught here and not in a deployment
+        run: pip install --require-hashes -r requirements-dev.lock
 
       - name: Run the test suite
         run: python -m pytest tests -q

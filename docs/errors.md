@@ -185,6 +185,9 @@ These are printed by `python app.py` and `tools/*.py` (exit 1) with the context 
 - `migrate_lock_held`: another process is migrating. Stop it.
 - `migrations_pending`: `MPCP_AUTO_MIGRATE=0` and migrations are pending. Run `python tools/migrate.py --apply`.
 - `data_dir_not_empty`: `seed_demo.py` refuses a data directory that holds data.
+- `wsgi_missing`: waitress is not installed, so there is no production server to serve with.
+  Fix: `pip install --require-hashes -r requirements.lock`. It stops rather than falling back
+  to Flask's development server, because a silent downgrade to it is defect N8 returning quietly.
 
 ## Dataset probe codes (DM-0)
 

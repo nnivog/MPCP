@@ -57,21 +57,23 @@ and must stay in three places. A CAPA is not a sixth workflow state.
 | A reason for a failure | `perf.wf_reason` | One free-text field, written when a reviewer rejects. It is the reason *for sending it back*, not a root cause, and nothing reads it but the queue. |
 | An action, an owner, a due date | — | **None of the three exists.** |
 | Verification that an action worked | — | None. |
-| Repeat detection | `/api/perf/exceptions` | Counts non-compliant months per `cp_ref` within the selected fiscal year and returns any count above 1 as `repeat_failures`. See the defect below. |
+| Repeat detection | `/api/perf/exceptions` | Counts non-compliant months per `cp_ref` **and employee** within the selected fiscal year, returning any count above 1. Still a yearly tally, not a run of consecutive periods — that is OD-I5. |
 | Escalation | — | None. No notification path of any kind exists: no mail, no in-app notice. The review queue and the head's dashboard band are pull-only. |
 | Management dashboard | `index.html`, `_dept_backlog` | 3d's work band shows a head how many failures are open, how many are under review and the age of the oldest. It reports the *queue*, not the *actions*, because there are no actions. |
 | The audit trail | `master.audit_log` + the 3-series viewer | Every transition, every edit, every reason, filterable and paged. A CAPA is more rows in it; the trail is ready and has nothing to record. |
-| Production serving | `app.py` `serve()` | `app.run(debug=False, threaded=True)` — Werkzeug's development server, which its own documentation says is not for production (N8). |
+| Production serving | `app.py` `serve()` | ~~`app.run(debug=False, threaded=True)`~~ **waitress**, one process, `MPCP_THREADS` threads, no fall back (N8 closed 2026-12-31). |
 | One process only | `CFG.APP_LOCK` | Startup takes an exclusive lock and a second MPCP refuses to start. `_daily_backup_loop` is correct *because* of that lock. |
 | Journal mode | `database/runner.py` | The runner asserts no database is in WAL mode: the Phase 1 cross-file transaction depends on the rollback journal. |
-| Dependency pinning | `requirements.txt` | Five direct dependencies pinned exactly (`flask==3.1.3`, …). Nothing transitive is pinned and there are no hashes. Half of N8's "pinned deps" is already done. |
-| Deployment documentation | `MPCP_DEPLOYMENT_GUIDE.md` | Documents the data directory, the secret key, backups and evidence limits. **Says nothing about how to serve it in production** — no WSGI server, no reverse proxy, no TLS. |
+| Dependency pinning | `requirements.lock` | **Every** package pinned, direct and transitive, with the SHA-256 of every published distribution; Docker and CI install with `--require-hashes` (N8 closed 2026-12-31). |
+| Deployment documentation | `MPCP_DEPLOYMENT_GUIDE.md` | Gained a **Serving it in production** section on 2026-12-31: the WSGI server, why one process, `MPCP_THREADS`, the reverse proxy that owns TLS, and the hashed lock. |
 
-> **A defect, not a decision.** `repeat_failures` is keyed on `cp_ref` alone and aggregated over
-> the whole department, so two different people each failing the same checking point once are
-> reported as a repeat, and one person failing it twice is reported identically. Whatever §3.5
-> decides, that is wrong today and should be fixed with a regression test under ground rule 6.
-> It is recorded in `TODOS.md` so it is not carried silently into Phase 4.
+> **A defect, not a decision — fixed 2026-12-31.** `repeat_failures` was keyed on `cp_ref` alone
+> and aggregated over the whole department, so two different people each failing the same
+> checking point once were reported as a repeat, and one person failing it twice was reported
+> identically. It is now keyed on the checking point **and** the employee, and the screen names
+> who. Two regression tests reproduce the pooling first. Whether a repeat should mean a run of
+> *consecutive* periods rather than a tally over the year is §3.5 / OD-I5 and is still open —
+> this fixed only what was wrong whichever way that goes.
 
 ---
 
@@ -251,8 +253,17 @@ running the development server.
 | OD-I4 | Verification of effectiveness (3.4) | (c) derived **and** stated, in two columns, N = 3 buckets | Open |
 | OD-I5 | What counts as a repeat (3.5) | (b) N consecutive periods, same CP and person, N = 2 — and (c) relapse as a second, louder signal | Open |
 | OD-I6 | How an escalation is heard (3.6) | (a) on screen now, (b) next, (c) once a cycle has proved the content | Open |
-| OD-I7 | How it is served (3.8, N8) | (a) Waitress, one process, behind a reverse proxy | Open |
-| OD-I8 | Dependency pinning (3.9, N8) | (b) a lock file with hashes | Open |
+| OD-I7 | How it is served (3.8, N8) | (a) Waitress, one process, behind a reverse proxy | **(a) accepted 2026-12-31 — built** |
+| OD-I8 | Dependency pinning (3.9, N8) | (b) a lock file with hashes | **(b) accepted 2026-12-31 — built** |
+
+**OD-I7 and OD-I8 are settled and shipped**, which is the whole of Phase 4 that needed no
+business rule. `serve()` hands the app to waitress and refuses to fall back to Flask's
+development server; `requirements.lock` and `requirements-dev.lock` pin every package with the
+hash of every distribution published for that version, and Docker and CI install with
+`--require-hashes`. `MPCP_DEPLOYMENT_GUIDE.md` gained the production section it did not have.
+Defect **N8 is closed**. The §2 `repeat_failures` defect is fixed too — it is now keyed on the
+checking point **and** the employee — which OD-I5 still has to build on, but which was wrong
+whichever way that decision goes.
 
 Three decisions from earlier phases are still open and are **not** Phase 4's: OD-W8 (what a
 reviewer may read outside the queue), OD-W9 (whether a locked year stops a review transition),

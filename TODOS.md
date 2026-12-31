@@ -136,6 +136,26 @@ The design-system item above (DESIGN.md via /design-consultation) also covers th
 **Priority:** P2
 **Depends on:** Phase 2
 
+### `repeat_failures` counts the wrong thing
+
+**What:** `/api/perf/exceptions` keys its `repeat_failures` tally on `cp_ref` alone, aggregated
+over the whole department and the whole fiscal year. Group it per employee as well, and count
+*consecutive* failed buckets rather than a yearly tally.
+
+**Why:** Today two different people each failing the same checking point once are reported as a
+repeat, and one person failing it twice looks identical. Both numbers feed the only
+repeat-detection the system has, and Phase 4 proposes to trigger a required corrective action off
+it (`MPCP_IMPROVEMENT_POLICY.md` §3.5), so it has to mean something first.
+
+**Context:** Found writing the Phase 4 gate document, which records it as a defect rather than a
+decision: whatever OD-I5 chooses, this is wrong either way. Ground rule 6 applies — a test that
+reproduces it before the fix. `aggregation_service.expected_periods` already knows the buckets,
+so "consecutive" needs no new date arithmetic.
+
+**Effort:** S
+**Priority:** P2
+**Depends on:** nothing
+
 ## Completed
 
 - **Accessibility pass** (2026-12-31), the half of the design TODO that is standards rather than

@@ -177,6 +177,40 @@ def create_backup(cfg, kind='manual', note=''):
     return manifest
 
 
+#: a scheduled backup is an ordinary one: it rotates with the rest, because 30
+#: nights of history is the point and a pinned daily would never be let go
+DAILY = 'daily'
+
+
+def daily_due(now, existing, at):
+    """Whether today's scheduled backup still has to be taken.
+
+    Keyed on the **date**, not on an interval since the last run, so a restart
+    cannot skip a day and a long uptime cannot drift. A clock time the app was
+    not running for is taken at the next opportunity rather than missed: the
+    promise is that a day has a backup, not that it was made at 02:00 sharp.
+    """
+    if not at:
+        return False
+    if now.strftime('%H:%M') < at:
+        return False
+    today = now.date().isoformat()
+    return not any(b.get('kind') == DAILY and (b.get('created_at') or '')[:10] == today
+                   for b in existing)
+
+
+def run_daily(cfg, now=None):
+    """Take today's scheduled backup if it is due; return the manifest or None.
+
+    Safe to call as often as you like: it is the date check above that decides,
+    so a minute-by-minute caller takes exactly one backup a day.
+    """
+    now = now or datetime.datetime.now()
+    if not daily_due(now, list_backups(cfg), getattr(cfg, 'BACKUP_DAILY_AT', '')):
+        return None
+    return create_backup(cfg, DAILY, note=f'scheduled {cfg.BACKUP_DAILY_AT}')
+
+
 def read_manifest(bdir):
     with open(os.path.join(bdir, 'manifest.json')) as f:
         return json.load(f)

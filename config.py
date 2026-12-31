@@ -24,6 +24,14 @@ def in_container():
     return os.path.exists('/.dockerenv') or bool(os.environ.get('SPACE_ID'))
 
 
+def _valid_hhmm(v):
+    try:
+        h, m = str(v).split(':')
+        return len(h) == 2 and len(m) == 2 and 0 <= int(h) <= 23 and 0 <= int(m) <= 59
+    except (ValueError, AttributeError):
+        return False
+
+
 class ConfigError(Exception):
     """Startup configuration problem; carries a stable code for docs/errors.md."""
 
@@ -68,6 +76,18 @@ class Config:
         self.BACKUP_KEEP = _int('MPCP_BACKUP_KEEP', 30)
         self.RESTORE_MAX_MB = _int('MPCP_RESTORE_MAX_MB', 50)
         self.EVIDENCE_MAX_MB = _int('MPCP_EVIDENCE_MAX_MB', 10)
+        # the local time a scheduled daily backup is taken, HH:MM; empty turns it
+        # off. A clock time rather than an interval, so it lands in the quiet part
+        # of the night whatever time the app was last restarted.
+        at = os.environ.get('MPCP_BACKUP_DAILY_AT', '02:00').strip()
+        if at and not _valid_hhmm(at):
+            # a typo here would otherwise become a silent 02:00, and the first
+            # anyone would know is that backups happen at the wrong time
+            raise ConfigError('config_bad_backup_time',
+                              f"MPCP_BACKUP_DAILY_AT is '{at}', which is not a time",
+                              'use HH:MM in 24-hour local time, such as 02:00, or set it empty '
+                              'to turn the scheduled backup off')
+        self.BACKUP_DAILY_AT = at
         self.AUTO_MIGRATE = _bool('MPCP_AUTO_MIGRATE', '1')
         self.PORT = _int('MPCP_PORT', 7860)
         self.HOST = os.environ.get('MPCP_HOST', '127.0.0.1')

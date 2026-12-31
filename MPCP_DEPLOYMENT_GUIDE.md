@@ -21,8 +21,21 @@ python tools/backup.py --list
 ```
 
 Backups live in `DATA_DIR/backups/<id>/` with `manifest.json` (SHA-256 per file). 30 routine/manual
-backups are kept; pre-migration, pre-restore, pre-delete and pre-rescore backups are pinned. Copy
-the backups folder off the machine regularly (scheduled backups are not built yet; see TODOS.md).
+backups are kept; pre-migration, pre-restore, pre-delete and pre-rescore backups are pinned.
+
+**A daily backup is taken automatically** at `MPCP_BACKUP_DAILY_AT` (local time, `02:00` by
+default; set it empty to turn it off). It is an ordinary backup of kind `daily`, so it rotates
+with the rest — 30 nights of history is the point, and a pinned daily would never be let go. The
+schedule is keyed on the **date**, not on an interval, so an app that was off at 02:00 takes that
+day's backup when it comes back, and takes only one. A failure is a line in the log and another
+attempt the next day; it never stops the application. `/api/health` reports `last_backup` with its
+age, which is the thing to watch.
+
+A bad `MPCP_BACKUP_DAILY_AT` stops the app at startup rather than falling back to the default: a
+typo would otherwise show up only as backups happening at the wrong hour.
+
+**Still copy the backups folder off the machine regularly.** A scheduled backup on the same disk
+protects against a bad migration or a wrong delete, not against losing the disk.
 
 **Evidence is in the backup.** A backup also contains `evidence.zip` — the whole
 `DATA_DIR/evidence/` tree in one archive, with its own SHA-256 in the manifest. A restore swaps

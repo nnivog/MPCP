@@ -12,6 +12,8 @@ performance write path (services/submission_service.py).
 from flask import Flask, jsonify, request, send_file, session, redirect, render_template_string, g, Response
 import sqlite3, csv, io, os, sys, json, datetime, random, string, hashlib, hmac, secrets, uuid, re, traceback
 import collections
+import threading
+import time
 
 import config as _config
 from database import core as dbcore, runner as migrations, backup as backups
@@ -6194,6 +6196,30 @@ def _import_running_for(u):
         c.close()
 
 
+def _daily_backup_loop():
+    """Take the scheduled backup, once a day, from the process that is serving.
+
+    A minute's granularity is plenty for a clock time: `backups.run_daily` keys
+    on the date, so a minute missed is not a day missed, and calling it often is
+    how a restart catches up rather than skips.
+
+    Only this process runs it, because the app lock was taken before bootstrap
+    and a second MPCP refuses to start. It is a daemon thread, so it never holds
+    shutdown open, and it catches everything — a backup that fails is a line in
+    the log and another attempt tomorrow, never a dead application.
+    """
+    while True:
+        time.sleep(60)
+        try:
+            m = backups.run_daily(CFG)
+            if m:
+                print(f"[BACKUP] scheduled backup {m['id']}")
+                log_audit('BACKUP_DAILY', 'backup', m['id'],
+                          f"Scheduled backup at {CFG.BACKUP_DAILY_AT}")
+        except Exception as e:                       # noqa: BLE001 - see the docstring
+            print(f'[BACKUP] scheduled backup failed: {e}', file=sys.stderr)
+
+
 def serve():
     # the app lock was taken before bootstrap() (see the end of STARTUP)
     if not ensure_admin() and not CFG.ALLOW_NO_ADMIN:
@@ -6202,6 +6228,11 @@ def serve():
               '       (or set MPCP_ADMIN_INITIAL_PASSWORD, or MPCP_ALLOW_NO_ADMIN=1)', file=sys.stderr)
         raise SystemExit(1)
     print(f'  MPCP on http://{CFG.HOST}:{CFG.PORT}  data: {DATA_DIR}  key source: {SECRET_KEY_SOURCE}')
+    if CFG.BACKUP_DAILY_AT:
+        threading.Thread(target=_daily_backup_loop, daemon=True, name='mpcp-daily-backup').start()
+        print(f'  daily backup at {CFG.BACKUP_DAILY_AT} (MPCP_BACKUP_DAILY_AT="" turns it off)')
+    else:
+        print('  daily backup off (MPCP_BACKUP_DAILY_AT is empty)')
     app.run(debug=False, host=CFG.HOST, port=CFG.PORT, threaded=True)
 
 

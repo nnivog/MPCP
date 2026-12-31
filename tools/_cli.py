@@ -51,18 +51,30 @@ def require_yes(args, what):
     sys.exit(2)
 
 
+def _say(text, stream=None):
+    """Print without ever failing on a character the console cannot draw.
+
+    A Windows console is cp1252 by default. A tool that reports what it found —
+    a label, a button, a row of data — has no say in which characters appear in
+    it, and crashing on one would lose the whole report at the last step.
+    """
+    stream = stream or sys.stdout
+    enc = getattr(stream, 'encoding', None) or 'utf-8'
+    stream.write(str(text).encode(enc, 'replace').decode(enc) + '\n')
+
+
 def out(args, data, text):
     if args.json:
-        print(json.dumps(data, indent=2, default=str))
+        _say(json.dumps(data, indent=2, default=str))
     else:
-        print(text)
+        _say(text)
 
 
 def fail(args, code, message, fix=None, details=None):
     if getattr(args, 'json', False):
         print(json.dumps({'ok': False, 'code': code, 'message': message, 'fix': fix, 'details': details or {}},
                          default=str))
-    print(f'error [{code}]: {message}', file=sys.stderr)
+    _say(f'error [{code}]: {message}', sys.stderr)
     if fix:
         print(f'  fix: {fix}', file=sys.stderr)
     for k, v in (details or {}).items():

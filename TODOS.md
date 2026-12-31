@@ -49,13 +49,18 @@ already carries `dept_code`, so a scoped read is a filter, not a schema change.
 
 ## Design
 
-### Design system document and accessibility pass
+### Design system document and a visual design pass
 
-**What:** Create DESIGN.md (via /design-consultation) and specify keyboard focus order, `aria-live` error regions and 44 px touch targets for the whole app.
+**What:** Create DESIGN.md and look at the screens with a designer's eye — spacing, hierarchy,
+responsive behaviour and print styles.
 
-**Why:** The design review rated responsive/accessibility at 6/10; fixing only the new dialogs would be inconsistent.
+**Why:** The design review rated responsive/accessibility at 6/10. The **accessibility** half is
+done and is now checked automatically (see Completed); what is left is judgement about how the
+screens look, which is not something a check can settle.
 
-**Context:** Deferred in the design review (decisions 26 and 27). Existing tokens live in `index.html` `:root`.
+**Context:** Deferred in the design review (decisions 26 and 27). Existing tokens live in
+`index.html` `:root`. `tools/browser_check.py` writes a screenshot of every screen for three
+different users, which is the raw material for this.
 
 **Effort:** M
 **Priority:** P2
@@ -132,6 +137,16 @@ The design-system item above (DESIGN.md via /design-consultation) also covers th
 **Depends on:** Phase 2
 
 ## Completed
+
+- **Accessibility pass** (2026-12-31), the half of the design TODO that is standards rather than
+  taste. Every control has an accessible name; no target is under 24×24 CSS pixels (WCAG 2.2 AA
+  2.5.8); a dialog is a real `role="dialog"` that takes focus, keeps Tab inside, closes on Escape
+  and gives focus back to whatever opened it; and the region every error arrives in is announced.
+  Labels are linked to their controls by one rule — this page builds almost all of its markup
+  from template strings, and writing `for` into forty of them would fix today's forms and miss
+  every one added after. `tools/browser_check.py` asserts all of it on every screen for three
+  different users, which is what keeps it true. **Not covered:** whether a screen looks right,
+  responsive behaviour, print styles — see the design pass above.
 
 - **Scheduled automatic daily backup** (2026-12-31). An in-process timer in the serving process —
   which is the only one that can exist, because the app lock is taken before bootstrap. The

@@ -16,6 +16,7 @@ data, signs in, visits every screen Phase 2 rewrote, and fails on:
 It writes a screenshot per screen and prints a table. No live data is touched:
 the data directory is created fresh and removed unless --keep is given.
 """
+import collections
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import _cli
@@ -128,6 +130,11 @@ SCREENS = [
 #: what a staff user may open. Their Review tab and their half of the dashboard
 #: band are role-specific by construction (3d), and no unit test can look at them.
 STAFF_SCREENS = {'dashboard', 'review', 'entry', 'reports-overview', 'reports-employee'}
+
+#: a master_admin sees everything a department admin does, plus the audit log,
+#: which is the only screen gated on `audit.view`
+ADMIN_ONLY = [('audit', ['button.nav-tab[onclick*="master"]',
+                         '#master-tabs .sub-tab:has-text("Audit Log")'], '#master-content table')]
 BROKEN = re.compile(r'undefined%|NaN%|\[object Object\]|>undefined<|>NaN<')
 
 
@@ -141,13 +148,24 @@ def main():
                MPCP_LOGIN_DELAY_S='0')
     app = subprocess.Popen([sys.executable, 'app.py'], cwd=ROOT, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    # Drain the app's output as it arrives. Werkzeug logs a line per request, and
+    # a pipe nobody reads fills at 64 KB on Windows — at which point the server
+    # blocks on write and simply stops answering, part-way through a run. That
+    # looked for a long time like screens that would not open.
+    log = collections.deque(maxlen=400)
+
+    def _drain():
+        for line in app.stdout:
+            log.append(line)
+
+    threading.Thread(target=_drain, daemon=True).start()
     findings, rows = [], []
     try:
         base = f'http://127.0.0.1:{port}'
         for _ in range(100):
             if app.poll() is not None:
                 _cli.fail(a, 'app_failed', 'the app exited during startup', None,
-                          {'output': (app.stdout.read() or '')[-800:]})
+                          {'output': ''.join(log)[-800:]})
             try:
                 with socket.create_connection(('127.0.0.1', port), 0.2):
                     break
@@ -186,7 +204,9 @@ def drive(base, shots):
     except ImportError:
         _cli.fail(a, 'no_playwright', 'playwright is not installed',
                   'pip install playwright && python -m playwright install chromium')
-    screens = SCREENS if a.user == 'heada' else [s for s in SCREENS if s[0] in STAFF_SCREENS]
+    screens = (SCREENS if a.user == 'heada' else
+               SCREENS + ADMIN_ONLY if a.user == 'admin_demo' else
+               [s for s in SCREENS if s[0] in STAFF_SCREENS])
     findings, rows = [], []
     with sync_playwright() as pw:
         kw = {'headless': not a.headed}
@@ -206,9 +226,29 @@ def drive(base, shots):
         page.fill('input[name=password]', PASSWORDS[a.user])
         page.click('button[type=submit], input[type=submit]')
         page.wait_for_selector('#tab-dashboard', timeout=20000)
+        # a master_admin has no department of their own and is asked to pick one
+        # before anything loads, so that overlay is the first screen they see and
+        # nothing else arrives until it is answered
+        # whichever arrives first: the picker, or a dashboard that never asks
+        page.wait_for_function(
+            "!!document.querySelector('#dept-picker-overlay button') ||"
+            " /[1-9]/.test(document.getElementById('hdr-emps').textContent || '')",
+            timeout=20000)
+        picker = page.locator('#dept-picker-overlay button').first
+        if picker.count():
+            # dispatched rather than clicked: the overlay animates in, and a real
+            # mouse click keeps missing a target that is still moving. Picking a
+            # department is setup for this run, not the thing being checked.
+            picker.dispatch_event('click')
         # loadAll() has run once the header counts are filled in
-        page.wait_for_function("/[1-9]/.test(document.getElementById('hdr-emps').textContent || '')",
-                               timeout=20000)
+        try:
+            page.wait_for_function("/[1-9]/.test(document.getElementById('hdr-emps').textContent || '')",
+                                   timeout=20000)
+        except Exception:
+            # a sign-in that never reaches a dashboard is the least debuggable
+            # failure this tool has; leave a picture of where it stopped
+            page.screenshot(path=os.path.join(shots, 'signin-stuck.png'), full_page=True)
+            raise
 
         for name, nav, proof in screens:
             seen.clear()
@@ -238,6 +278,12 @@ def drive(base, shots):
                 rows.append((name, ok, figs))
             except Exception as e:                       # a screen that will not open is a finding
                 findings.append(f'{name}: {type(e).__name__}: {str(e)[:160]}')
+                # a picture of the screen that would not open, for the same reason
+                # the sign-in failure leaves one: the message alone rarely says why
+                try:
+                    page.screenshot(path=os.path.join(shots, f'{name}-FAILED.png'), full_page=True)
+                except Exception:
+                    pass
                 rows.append((name, False, []))
         browser.close()
     return rows, findings

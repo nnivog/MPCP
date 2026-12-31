@@ -31,13 +31,22 @@ python tools/render_fixture.py && node tools/render_check.mjs   # the stub-DOM h
 `browser_check.py` starts the app on a throwaway data directory, signs in, clicks through every
 screen, and fails on a JavaScript error, a failed request, a figure rendered as
 `undefined`/`NaN`/`[object Object]`, or **a chart canvas that drew nothing**. It writes a
-screenshot per screen. `--user NAME` picks the demo user: the default `heada` is a department
-admin and sees every screen; any other user visits only the screens they may open, which is how
-a **staff** view gets looked at.
+screenshot per screen, and one named `<screen>-FAILED.png` or `signin-stuck.png` when something
+will not open — the message on its own rarely says why. `--user NAME` picks the demo user: the
+default `heada` is a department admin, `admin_demo` is a master_admin and additionally sees the
+audit log, and any other user visits only the screens they may open, which is how a **staff**
+view gets looked at.
+
+**Two defects this found while the master-admin view was being added.** The department picker
+could reappear over a dashboard the person had already reached, because the list of departments
+is fetched *before* the overlay is built and two calls could race. And the harness itself left
+the app's stdout pipe undrained: Werkzeug logs a line per request, the pipe fills at 64 KB on
+Windows, and the server then blocks on write and stops answering part-way through a run — which
+had been showing up as screens that would not open.
 
 | Check | Result |
 |---|---|
-| All 13 screens open and render | pass |
+| All 13 screens open and render (14 as a master_admin, who also has the audit log) | pass |
 | No JavaScript error and no failed request on any screen | pass |
 | No screen renders `undefined%`, `NaN` or `[object Object]` | pass |
 | Every visible chart canvas actually painted | pass |
@@ -55,6 +64,7 @@ a **staff** view gets looked at.
 | "What is owed" lists every expected bucket against its window: as admin 11 overdue, 21 not yet due, 4 filed-undated of 36; as staff 7, 14 and 3 of their own 24 | pass |
 | The submission window is shown in words and is editable only with `fy.manage` (no Window button as staff) | pass |
 | A queue row carries a paperclip with the count of what is attached to that result | pass |
+| As **master_admin** (`--user admin_demo`, 14 screens): the department picker is answered once and does not come back, and the audit log lists the sign-in that opened the session | pass |
 
 **Two defects this found that no unit test did:** the exception panel counted months nobody had
 filed as "repeat failures" for a CP, and the CP upload banner still listed the old required

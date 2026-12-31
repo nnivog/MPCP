@@ -60,8 +60,10 @@ def test_undo_refused_after_a_later_edit_or_use(heada):
     h = heada
     # a new CP must arrive scoreable (scoring policy 3.1/3.2), so the import carries
     # the direction and tolerance the CP form also requires
-    p = preview(h, 'cps', [['Ref', 'Title', 'MP_Ref', 'Direction', 'Target_Val', 'Tolerance_Pct'],
-                           ['A-CP-7', 'New CP', 'A-MP-1', 'higher_better', '95', '5']]).get_json()
+    # Weight 0 because A-MP-1's two CPs already total 100: a third CP without one
+    # would leave the MP unscoreable, which the import now refuses (policy 3.4)
+    p = preview(h, 'cps', [['Ref', 'Title', 'MP_Ref', 'Direction', 'Target_Val', 'Tolerance_Pct', 'Weight'],
+                           ['A-CP-7', 'New CP', 'A-MP-1', 'higher_better', '95', '5', '0']]).get_json()
     commit(h, p['id'])
     db = dept_db('demo_a')
     cid = db.execute("SELECT id FROM cps WHERE ref='A-CP-7'").fetchone()[0]

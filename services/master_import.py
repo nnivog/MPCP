@@ -27,6 +27,7 @@ from services import audit_service
 from services import dataset_rules as R
 from services import import_engine as engine
 from services import relation_import as REL
+from services import scoring_service as score
 from services.errors import ApiError
 from services.import_readers import ReadError, open_rows
 
@@ -501,6 +502,8 @@ def commit(db, mdb, cfg, user, batch_id, master_path=None, legacy=False):
             core.attach(db, master_path, 'master')
         with core.immediate(bdb):
             written = _apply(db, mdb, kind, batch_id, entries, decisions, user.get('username', ''))
+            if kind == 'cps':
+                assert_weights(db, written)   # raises, and the transaction rolls back
             for row_no, key, outcome, before, after in written:
                 bdb.execute('INSERT INTO main.import_batch_rows(batch_id,row_no,entity,record_key,outcome,reason,'
                             'before_json,after_json) VALUES(?,?,?,?,?,?,?,?)',
@@ -522,6 +525,49 @@ def commit(db, mdb, cfg, user, batch_id, master_path=None, legacy=False):
                         None if code in ('preview_stale', 'decisions_required') else (getattr(e, 'detail', None) or str(e))[:200])
         raise
     return engine.get_batch(bdb, batch_id)
+
+
+def assert_weights(db, written):
+    """Refuse a CP import that would leave a managing point's weights off 100.
+
+    Every CP row is validated on its own, but a weight is an invariant *across*
+    the rows of one MP (scoring policy 3.4, OD-S3 a): a file can be correct row
+    by row and still leave an MP that produces no score at all. `resolve_weights`
+    refuses to half-guess the split, so the failure is visible — but it is
+    visible *after* the import, on a screen, to whoever looks.
+
+    Checked after the rows are applied and inside their transaction, so what is
+    read is what the MP would really hold. Simulating it instead would be a
+    second copy of `_apply`'s rules, and the two would drift.
+    """
+    ids = [w[4]['id'] for w in written if w[4] and w[4].get('id')]
+    if not ids:
+        return
+    # both sides of a move: the MP a CP now sits under, and the one it left,
+    # which may be a weight short because of this very file
+    mps = {(w[3] or {}).get('mp_id') for w in written}
+    mps |= {r[0] for r in db.execute(
+        'SELECT DISTINCT mp_id FROM main.cps WHERE id IN (%s)' % ','.join('?' * len(ids)), ids)}
+    bad = []
+    for mp_id in sorted(m for m in mps if m):
+        cps = [{'id': r['id'], 'ref': r['ref'], 'weight': r['weight']} for r in db.execute(
+            'SELECT id, ref, weight FROM main.cps WHERE mp_id=? AND deleted_at IS NULL', (mp_id,))]
+        if not cps:
+            continue
+        try:
+            score.check_weights(cps)
+        except score.PolicyError as e:
+            row = db.execute('SELECT ref FROM main.mps WHERE id=?', (mp_id,)).fetchone()
+            bad.append({'mp_ref': row[0] if row else mp_id, 'problem': str(e),
+                        'cps': {c['ref']: c['weight'] for c in cps}})
+    if bad:
+        raise ApiError(
+            'weights_invalid',
+            f'This file would leave {len(bad)} managing point(s) unscoreable: '
+            + '; '.join(f"{b['mp_ref']} — {b['problem']}" for b in bad)
+            + '. A weight is a rule about all the CPs under one managing point, so the whole '
+              'import is refused rather than half of it applied (scoring policy 3.4).',
+            managing_points=bad)
 
 
 def _in_master(mdb, batch_id):

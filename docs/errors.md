@@ -176,6 +176,9 @@ Split the file, or export only the period you need. `details.limit`, `details.ac
 These are printed by `python app.py` and `tools/*.py` (exit 1) with the context and the fix.
 
 - `config_missing_data_dir`: inside a container `MPCP_DATA_DIR` is required. Fix: `MPCP_DATA_DIR=/data`.
+- `config_bad_backup_time`: `MPCP_BACKUP_DAILY_AT` is not a time. Fix: `HH:MM` in 24-hour local
+  time, or empty to turn the scheduled backup off. It refuses to start rather than falling back
+  to the default, because a typo would otherwise show up only as backups at the wrong hour.
 - `no_admin`: no active master_admin. Fix: `python tools/create_admin.py --username admin --password-stdin`.
 - `migration_failed`: names the migration, DB, SQL error, DBs already migrated, the pre-migration backup id and `DATA_DIR/logs/migrate-<ts>.log`.
 - `duplicates_found`: names `DATA_DIR/reports/duplicates-<db>.csv`. Resolve per OD11, then `python tools/migrate.py --dry-run`.

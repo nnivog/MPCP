@@ -4,18 +4,6 @@ Deferred work collected by the /autoplan review of `PHASE_0_AND_PHASE_1_IMPLEMEN
 
 ## Infrastructure
 
-### Scheduled automatic daily backup
-
-**What:** Run `tools/backup.py` on a daily schedule.
-
-**Why:** Phase 0 delivers manual, pre-migration and pre-delete backups only.
-
-**Context:** Deferred in the CEO review (E5). Needs care once a multi-worker server exists (N8). On HF there is no cron, so it may need an in-process timer guarded by the app lock.
-
-**Effort:** M
-**Priority:** P2
-**Depends on:** Phase 0 backup tooling (0.9)
-
 ### Cache `/api/health` row counts
 
 **What:** Cache or rate-limit the per-table row counts in `/api/health`.
@@ -144,6 +132,15 @@ The design-system item above (DESIGN.md via /design-consultation) also covers th
 **Depends on:** Phase 2
 
 ## Completed
+
+- **Scheduled automatic daily backup** (2026-12-31). An in-process timer in the serving process —
+  which is the only one that can exist, because the app lock is taken before bootstrap. The
+  decision lives in `backup.daily_due` and is keyed on the **date**, not on an interval, so a
+  restart catches a day up instead of skipping it and a long uptime cannot drift; the thread just
+  asks every minute. Time of day is `MPCP_BACKUP_DAILY_AT` (02:00 by default, empty to turn off),
+  and a value that is not a time stops the app rather than becoming a silent default. **If a
+  multi-worker server arrives (N8), this needs revisiting** — the app lock is what makes "one
+  process" true today.
 
 - **Cross-row weight validation in the CP Excel import** (2026-12-31). The rows were validated
   one at a time, but a weight is an invariant *across* the rows of one MP, so a file could be

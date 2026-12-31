@@ -36,6 +36,12 @@ buckets), and `PUT /api/workflow/window` needs `fy.manage` — the department's 
 is a period rule, so whoever manages its periods sets it. Changing it rewrites no result:
 whether something was late is derived from the window every time it is asked (OD-W5 a).
 
+`GET /api/audit_log` needs `audit.view`, which only a **master_admin** holds. It filters by
+action or entity prefix, target, department, actor, free text and a date range, and pages by id
+rather than by offset so a row arriving mid-read cannot be shown twice. Whether a department head
+should read their own department's trail is a real question, raised in TODOS.md rather than
+answered by widening the capability.
+
 Evidence (`/api/perf/<id>/evidence`, `/api/evidence/<id>`) needs `perf.submit.own` to attach or
 remove and `reports.view` to read, and the route then checks it is **your own** result unless you
 hold `perf.edit` or `perf.submit.any`: attaching a file to someone else's result is putting words

@@ -5327,12 +5327,59 @@ def change_password():
     fresh = dict(u); fresh['must_change'] = False; session['mpcp_user'] = fresh
     return jsonify({'ok': True})
 
+#: the audit filters a screen offers, and the column each one reads. Free text is
+#: handled separately because it spans several columns.
+_AUDIT_FILTERS = {'action': 'action', 'entity': 'entity', 'target_id': 'target_id',
+                  'dept': 'dept_code', 'actor': 'actor_name'}
+
+
 @app.route('/api/audit_log')
 def get_audit_log():
+    """The audit trail, filtered and paged (TODOS: deferred here from Phase 1).
+
+    Phase 3 turned this from something only written into something read: under
+    OD-W3 (b) an approval moves no figure, so the record that a named person
+    looked at a failure *is* the deliverable, and a trail nobody can read is not
+    one. Paging is by id rather than by offset, because rows arrive while a
+    person is reading and an offset would show them the same row twice.
+
+    Still `audit.view`, which only a master_admin holds. Whether a department
+    head should read their own department's trail is a real question and is
+    raised in TODOS.md rather than answered by widening a capability here.
+    """
     db = get_master_conn()
-    limit = min(int(request.args.get('limit', 200) or 200), 1000)
-    rows = db.execute("SELECT * FROM audit_log ORDER BY ts DESC, id DESC LIMIT ?", (limit,)).fetchall()
-    return jsonify([dict(r) for r in rows])
+    limit = min(max(int(_num(request.args.get('limit'), 100) or 100), 1), 500)
+    wh, params = ['1=1'], []
+    for arg, col in _AUDIT_FILTERS.items():
+        v = (request.args.get(arg) or '').strip()
+        if v:
+            # action and entity are matched as prefixes, so WF_ finds every
+            # transition without the caller having to know their names
+            wh.append(f'{col} LIKE ?')
+            params.append(v + '%' if arg in ('action', 'entity') else v)
+    q = (request.args.get('q') or '').strip()
+    if q:
+        wh.append('(detail LIKE ? OR target_id LIKE ? OR actor_name LIKE ? OR reason LIKE ?)')
+        params += [f'%{q}%'] * 4
+    # ts is 'YYYY-MM-DD HH:MM:SS' in UTC, so a date compares as a string once the
+    # upper bound is given the end of its day
+    for arg, op, tail in (('from', '>=', ''), ('to', '<=', ' 23:59:59')):
+        v = (request.args.get(arg) or '').strip()
+        if v:
+            wh.append(f'ts {op} ?')
+            params.append(v[:10] + tail)
+    before = (request.args.get('before_id') or '').strip()
+    if before.isdigit():
+        wh.append('id < ?')
+        params.append(int(before))
+    rows = db.execute('SELECT * FROM audit_log WHERE ' + ' AND '.join(wh) +
+                      ' ORDER BY id DESC LIMIT ?', params + [limit + 1]).fetchall()
+    more = len(rows) > limit
+    rows = rows[:limit]
+    return jsonify({'rows': [dict(r) for r in rows],
+                    'next_before_id': rows[-1]['id'] if (more and rows) else None,
+                    'actions': [r[0] for r in db.execute(
+                        'SELECT DISTINCT action FROM audit_log ORDER BY action')]})
 
 
 @app.context_processor

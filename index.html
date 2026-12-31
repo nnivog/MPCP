@@ -706,6 +706,7 @@ tbody tr:hover .row-actions{opacity:1}
       <button class="sub-tab active" onclick="switchMaster('roles')">Role Templates</button>
       <button class="sub-tab" onclick="switchMaster('locations')">&#128205; Locations</button>
       <button class="sub-tab master-admin-only" onclick="switchMaster('departments')">&#127970; Departments</button>
+      <button class="sub-tab audit-only" onclick="switchMaster('audit')">&#128220; Audit Log</button>
       <button class="sub-tab" onclick="switchMaster('dashboard_builder')">&#128196; Dashboard Builder</button>
     </div>
     <div id="master-content"><div class="spinner"></div></div>
@@ -824,7 +825,10 @@ async function apiFetch(url, opts){
       window.location='/login'
     }
     if(r.status===403 || r.status===400){
-      const c = r.clone(); try { const j = await c.json(); if(j.code==='password_change_required') window.location='/change_password'; if(j.code==='dept_required' && !document.getElementById('dept-picker-overlay')) showDeptPickerOverlay() } catch(e){}
+      // A request that was already in flight when a department was picked comes
+      // back dept_required afterwards, and reopening the picker over a dashboard
+      // the person has just reached makes them answer the same question twice.
+      const c = r.clone(); try { const j = await c.json(); if(j.code==='password_change_required') window.location='/change_password'; if(j.code==='dept_required' && !S.activeDept && !S.pickingDept && !document.getElementById('dept-picker-overlay')) showDeptPickerOverlay() } catch(e){}
     }
     return r
   } finally { if(trigger){ trigger.dataset.inflight=''; trigger.disabled=false } }
@@ -1652,7 +1656,95 @@ function renderMaster() {
   else if(S.masterSub==='departments') renderDepartments()
   else if(S.masterSub==='sectors') renderSectors()
   else if(S.masterSub==='dashboard_builder') renderDashboardBuilder()
+  else if(S.masterSub==='audit') renderAudit()
   else renderRoles()
+}
+
+// ── AUDIT LOG (TODOS: deferred from Phase 1 to here) ────────────────────────
+// Phase 3 turned the trail from something only written into something read:
+// under OD-W3 (b) an approval moves no figure, so the record that a named person
+// looked at a failure *is* the deliverable, and a trail nobody can read is not
+// one. Paging is by id, not by offset: rows arrive while a person is reading,
+// and an offset would show them the same row twice.
+const AUDIT_FILTERS = ['q', 'action', 'entity', 'target_id', 'dept', 'actor', 'from', 'to']
+let auditRows = []
+
+function auditQuery(before) {
+  const p = new URLSearchParams()
+  AUDIT_FILTERS.forEach(function(k){
+    const el = q('#au-' + k)
+    if (el && el.value.trim()) p.set(k, el.value.trim())
+  })
+  if (before) p.set('before_id', before)
+  return p.toString()
+}
+
+function auditValue(v) {
+  if (v == null || v === '') return ''
+  try { const o = JSON.parse(v); return Object.entries(o).map(([k, x]) => k + '=' + x).join(', ') }
+  catch (e) { return String(v) }
+}
+
+function auditRowsHtml(rows) {
+  return rows.map(function(r){
+    const changed = [auditValue(r.old_value), auditValue(r.new_value)].filter(Boolean)
+    return `<tr>
+      <td class="text-xxs text-muted" style="white-space:nowrap">${esc((r.ts||'').replace('T',' '))}</td>
+      <td class="text-xs">${esc(r.actor_name||'—')}</td>
+      <td><span class="ref-badge ref-badge-blue">${esc(r.action||'')}</span></td>
+      <td class="text-xs">${esc(r.target_type||'')} <span class="text-xxs text-muted">${esc(r.target_id||'')}</span></td>
+      <td class="text-xs">${esc(r.dept_code||'—')}</td>
+      <td class="text-xs">${esc(r.detail||'')}
+        ${changed.length?`<div class="text-xxs text-muted">${esc(changed.join('  →  '))}</div>`:''}
+        ${r.reason?`<div class="text-xxs" style="color:var(--amber)">&ldquo;${esc(r.reason)}&rdquo;</div>`:''}</td>
+    </tr>`
+  }).join('')
+}
+
+async function renderAudit() {
+  const c = q('#master-content')
+  c.innerHTML = `<div class="card">
+    <div class="card-head"><p>&#128220; Audit log</p>
+      <button class="btn btn-ghost btn-sm" style="margin-left:auto" onclick="auditLoad()">&#8635; Apply</button></div>
+    <div class="card-body">
+      <p class="text-xs text-muted" style="margin-bottom:10px">Every write records who, what, when, the
+        old and new values and the reason. <strong>WF_</strong> is the review lifecycle,
+        <strong>EVIDENCE_</strong> is attachments, <strong>PERF_</strong> is results.</p>
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px">
+        <input class="form-input" id="au-q" placeholder="Search detail, reason, id" onkeydown="if(event.key==='Enter')auditLoad()">
+        <input class="form-input" id="au-action" placeholder="Action starts with (WF_)" onkeydown="if(event.key==='Enter')auditLoad()" list="au-actions">
+        <datalist id="au-actions"></datalist>
+        <input class="form-input" id="au-entity" placeholder="Entity (perf, cp)" onkeydown="if(event.key==='Enter')auditLoad()">
+        <input class="form-input" id="au-target_id" placeholder="Target id" onkeydown="if(event.key==='Enter')auditLoad()">
+        <input class="form-input" id="au-dept" placeholder="Department code" onkeydown="if(event.key==='Enter')auditLoad()">
+        <input class="form-input" id="au-actor" placeholder="Actor name" onkeydown="if(event.key==='Enter')auditLoad()">
+        <input class="form-input" id="au-from" type="date" title="From date (UTC)">
+        <input class="form-input" id="au-to" type="date" title="To date (UTC)">
+      </div>
+      <div id="au-body"><div class="spinner"></div></div>
+    </div></div>`
+  auditRows = []
+  await auditLoad()
+}
+
+async function auditLoad(before) {
+  const body = q('#au-body'); if(!body) return
+  if(!before) { auditRows = []; body.innerHTML = '<div class="spinner"></div>' }
+  let j
+  try { j = await api.get('/api/audit_log?' + auditQuery(before)) }
+  catch(e) { body.innerHTML = '<p class="text-xs text-muted">Could not load the audit log: '+esc(e.message)+'</p>'; return }
+  auditRows = auditRows.concat(j.rows || [])
+  const dl = q('#au-actions')
+  if (dl) dl.innerHTML = (j.actions||[]).map(a=>`<option value="${esc(a)}">`).join('')
+  if (!auditRows.length) { body.innerHTML = '<p class="text-xs text-muted italic">Nothing matches those filters.</p>'; return }
+  body.innerHTML = `<div class="tbl-wrap"><table>
+      <thead><tr><th>When (UTC)</th><th>Who</th><th>Action</th><th>Target</th><th>Dept</th><th>Detail</th></tr></thead>
+      <tbody>${auditRowsHtml(auditRows)}</tbody></table></div>
+    <div class="flex gap-8 items-center mt-8">
+      <span class="text-xs text-muted">${auditRows.length} shown</span>
+      ${j.next_before_id?`<button class="btn btn-ghost btn-sm" onclick="auditLoad(${j.next_before_id})">Load more</button>`
+        :'<span class="text-xxs text-muted">end of the trail for these filters</span>'}
+    </div>`
 }
 
 function renderMPs() {
@@ -1780,6 +1872,11 @@ function renderUserBadge() {
 
 function showDeptPickerOverlay() {
   apiFetch('/api/departments').then(function(r){return r.json()}).catch(function(){return []}).then(function(depts){
+    // The department list is fetched before the overlay is built, so two calls
+    // racing — one from the first load, one from a request that answered
+    // dept_required — would each build one. The guard belongs here, after the
+    // await, because that is where the answer can already have arrived.
+    if (S.activeDept || S.pickingDept || document.getElementById('dept-picker-overlay')) return
     if (!depts || !depts.length) {
       openModal('No departments yet', '<p style="font-size:13px">Create a department to start.</p>', [{label:'Create department', cls:'btn-primary', fn:()=>{ closeModal(); openDeptForm() }}])
       return
@@ -1815,8 +1912,11 @@ function showDeptPickerOverlay() {
 async function pickDeptAndLoad(deptCode) {
   var overlay = document.getElementById('dept-picker-overlay')
   if (overlay) overlay.remove()
-  await switchDept(deptCode)
-  loadAll()
+  // set before the first await: a dept_required answer to a request made before
+  // the pick must not put the picker back over the dashboard being loaded
+  S.pickingDept = true
+  try { await switchDept(deptCode); await loadAll() }
+  finally { S.pickingDept = false }
 }
 
 
@@ -1870,6 +1970,9 @@ function applyRoleVisibility(role) {
     const caps = (S.authUser && S.authUser.capabilities) || []
     qq('.tab-review').forEach(function(el){
       el.style.display = caps.indexOf('perf.submit.own') >= 0 ? '' : 'none'
+    })
+    qq('.audit-only').forEach(function(el){
+      el.style.display = caps.indexOf('audit.view') >= 0 ? '' : 'none'
     })
   }, 200)
 }

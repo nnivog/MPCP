@@ -42,17 +42,22 @@ Deferred work collected by the /autoplan review of `PHASE_0_AND_PHASE_1_IMPLEMEN
 **Priority:** P3
 **Depends on:** Phase 0 health endpoint (0.11)
 
-### Audit-log viewer with entity and department filters
+### Who may read the audit trail
 
-**What:** A filtered, paginated audit log screen.
+**What:** Decide whether a department head or admin may read their **own department's** audit
+trail, and widen `audit.view` (or add a scoped capability) if so.
 
-**Why:** The audit trail becomes much richer in Phase 1 (old/new values, reasons) but is only readable as raw rows.
+**Why:** The viewer below now exists, but only a master_admin can open it. Under OD-W3 (b) an
+approval moves no figure, so the trail is where a head would see that review is actually
+happening — and today they cannot.
 
-**Context:** Deferred in the CEO review (E6) to Phase 3, alongside the approval workflow.
+**Context:** Raised building the viewer. Deliberately not decided in code: who may read an audit
+trail is an access-control decision, and ground rule 4 keeps those with the owner. Every row
+already carries `dept_code`, so a scoped read is a filter, not a schema change.
 
-**Effort:** M
+**Effort:** S
 **Priority:** P2
-**Depends on:** Phase 1 audit service (1.10)
+**Depends on:** the audit-log viewer (done)
 
 ## Design
 
@@ -151,3 +156,11 @@ The design-system item above (DESIGN.md via /design-consultation) also covers th
 **Depends on:** Phase 2c
 
 ## Completed
+
+- **Audit-log viewer with entity and department filters** (2026-12-31). Deferred from Phase 1
+  "to Phase 3, alongside the approval workflow", and built there: `GET /api/audit_log` filters by
+  action or entity prefix, target, department, actor, free text and a date range, and pages by id
+  rather than offset so a row arriving while someone reads cannot be shown twice. The screen is
+  Master Setup → Audit Log, gated on `audit.view`. `m0013_audit_index` indexes the columns it
+  filters on: the trail had an index on `ts` only, which is what an append-only writer needs and
+  not what a reader does. Who else may read it is the open question above.

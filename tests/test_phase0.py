@@ -409,3 +409,46 @@ def test_error_codes_documented():
     doc = open(os.path.join(ROOT, 'docs', 'errors.md'), encoding='utf-8').read()
     missing = [c for c in errors.STATUS if f'## {c}' not in doc]
     assert not missing, missing
+
+
+def _pins(path):
+    """name -> pinned version, from a requirements file or a hashed lock."""
+    out = {}
+    for line in open(os.path.join(ROOT, path), encoding='utf-8'):
+        line = line.strip().rstrip('\\').strip()
+        if not line or line.startswith(('#', '-', '--')):
+            continue
+        name, _, version = line.partition('==')
+        if version:
+            out[name.strip().lower().replace('_', '-')] = version.strip()
+    return out
+
+
+@pytest.mark.parametrize('src,lock', [('requirements.txt', 'requirements.lock'),
+                                      ('requirements-dev.txt', 'requirements-dev.lock')])
+def test_the_hashed_lock_covers_every_requirement(src, lock):
+    """N8/OD-I8: the lock is what Docker and CI install, so a dependency added to
+    requirements.txt without regenerating it would be installed by nobody and
+    noticed by no one. Regenerate with tools/mklock.py; the lock's header says how."""
+    want, got = _pins(src), _pins(lock)
+    missing = {n: v for n, v in want.items() if n not in got}
+    assert not missing, f'{lock} does not pin {sorted(missing)} - regenerate it'
+    differs = {n: (v, got[n]) for n, v in want.items() if n in got and got[n] != v}
+    assert not differs, f'{lock} pins a different version: {differs}'
+
+
+@pytest.mark.parametrize('lock', ['requirements.lock', 'requirements-dev.lock'])
+def test_every_locked_package_carries_a_hash(lock):
+    """--require-hashes refuses the whole file if one pin has none, so an unhashed
+    entry would break every install rather than quietly weaken one."""
+    pinned, hashes = None, {}
+    for line in open(os.path.join(ROOT, lock), encoding='utf-8'):
+        line = line.strip()
+        if line.startswith('--hash=sha256:'):
+            hashes[pinned] = hashes.get(pinned, 0) + 1
+        elif '==' in line and not line.startswith('#'):
+            pinned = line.split('==')[0].strip()
+            hashes.setdefault(pinned, 0)
+    assert hashes, f'{lock} pins nothing'
+    assert all(hashes.values()), \
+        f'no hash for {sorted(n for n, c in hashes.items() if not c)} in {lock}'

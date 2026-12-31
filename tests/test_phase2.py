@@ -1134,5 +1134,35 @@ def test_repeat_failures_counts_failures_not_unfiled_months(env):
     db.commit()
     db.close()
     r = login('heada').get(f'/api/perf/exceptions?fy={FY}').get_json()
-    assert r['repeat_failures'] == {'A-CP-2': 2}
+    assert r['repeat_failures'] == [
+        {'cp_ref': 'A-CP-2', 'emp_code': 'A-002', 'emp_name': 'Staff A', 'count': 2}]
     assert r['total_nc'] == 2 and r['total_missing'] > 20
+
+
+def test_two_people_failing_a_cp_once_each_is_not_a_repeat(env):
+    """The tally was keyed on `cp_ref` alone and pooled over the whole department,
+    so two people each failing a checking point once were reported as a repeat,
+    and one person failing it twice was reported identically. Phase 4 proposes to
+    trigger a *required* corrective action off this number
+    (`MPCP_IMPROVEMENT_POLICY.md` 3.5), so it has to mean one thing.
+
+    Whether a repeat should mean *consecutive* periods rather than a tally over
+    the year is OD-I5, which is open; this fixes only what is wrong either way.
+    """
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA2', 'A-CP-2', M1, 9.0, unit='Days')   # Staff A,  once
+    _perf(db, 'A3', 'A-003', 'cpA2', 'A-CP-2', M2, 9.0, unit='Days')   # Staff A2, once
+    db.commit()
+    db.close()
+    r = login('heada').get(f'/api/perf/exceptions?fy={FY}').get_json()
+    assert r['total_nc'] == 2
+    assert r['repeat_failures'] == [], 'two people, one failure each, is not a repeat'
+
+    # the same person failing it again is, and only that person is named
+    db = dept_db('demo_a')
+    _perf(db, 'A3', 'A-003', 'cpA2', 'A-CP-2', f'{FY}/M03', 9.0, unit='Days')
+    db.commit()
+    db.close()
+    r = login('heada').get(f'/api/perf/exceptions?fy={FY}').get_json()
+    assert r['repeat_failures'] == [
+        {'cp_ref': 'A-CP-2', 'emp_code': 'A-003', 'emp_name': 'Staff A2', 'count': 2}]

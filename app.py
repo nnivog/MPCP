@@ -1486,15 +1486,23 @@ def perf_exceptions():
             'id', 'fy', 'bs_month', 'period_key', 'emp_code', 'cp_ref', 'mp_ref', 'unit',
             'actual_val', 'target_val', 'direction', 'achievement_pct', 'score_pct',
             'status', 'reason')} | {'emp_name': names.get(r.get('emp_id'), ('',))[0]})
-    # a CP that keeps failing, not one that keeps going unfiled: the months nobody
-    # filed are listed beside these and counted separately
-    repeat = {}
-    for r in out:
-        if r['cp_ref'] and r['status'] == score.NC:
-            repeat[r['cp_ref']] = repeat.get(r['cp_ref'], 0) + 1
+    # a CP that keeps failing *for one person*, not one that keeps going unfiled:
+    # the months nobody filed are listed beside these and counted separately.
+    # Keyed on the CP **and** the employee, because pooling the department's
+    # failures under a cp_ref reported two people failing a CP once each as a
+    # repeat, and one person failing it twice as the same thing. Whether a repeat
+    # should mean *consecutive* periods rather than a tally over the year is
+    # OD-I5 in MPCP_IMPROVEMENT_POLICY.md and is not decided here.
+    repeat = collections.Counter(
+        (r['cp_ref'], r['emp_code']) for r in out
+        if r['cp_ref'] and r['emp_code'] and r['status'] == score.NC)
+    names = {(r['cp_ref'], r['emp_code']): r['emp_name'] for r in out}
     nc = sum(1 for r in out if r['status'] == score.NC)
     return jsonify({'total_nc': nc, 'total_missing': len(out) - nc, 'exceptions': out[:50],
-                    'repeat_failures': {k: v for k, v in repeat.items() if v > 1}})
+                    'repeat_failures': [
+                        {'cp_ref': cp, 'emp_code': emp, 'emp_name': names.get((cp, emp), ''),
+                         'count': n}
+                        for (cp, emp), n in repeat.most_common() if n > 1]})
 
 
 # ── THE REVIEW QUEUE AND ITS TRANSITIONS (Phase 3b, MPCP_WORKFLOW_POLICY.md 3) ─
@@ -6233,7 +6241,21 @@ def serve():
         print(f'  daily backup at {CFG.BACKUP_DAILY_AT} (MPCP_BACKUP_DAILY_AT="" turns it off)')
     else:
         print('  daily backup off (MPCP_BACKUP_DAILY_AT is empty)')
-    app.run(debug=False, host=CFG.HOST, port=CFG.PORT, threaded=True)
+    # N8: Werkzeug's own documentation says its server is not for production, and
+    # it has no request-size limit and no slow-client protection. Waitress is pure
+    # Python, runs on Windows, and serves one process with a thread pool - which is
+    # the only shape this data layer allows (see CFG.THREADS). There is deliberately
+    # no fall back to app.run: a silent downgrade to the development server is the
+    # defect, not the remedy.
+    try:
+        from waitress import serve as _wsgi
+    except ImportError:
+        print('[STARTUP] wsgi_missing: waitress is not installed\n'
+              '  fix: pip install -r requirements.txt', file=sys.stderr)
+        raise SystemExit(1)
+    print(f'  serving with waitress, {CFG.THREADS} threads '
+          f'(MPCP_THREADS); put TLS and request limits in front of it')
+    _wsgi(app, host=CFG.HOST, port=CFG.PORT, threads=CFG.THREADS, ident='MPCP')
 
 
 if __name__ == '__main__':

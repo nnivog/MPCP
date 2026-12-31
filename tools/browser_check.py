@@ -152,10 +152,11 @@ def main():
                MPCP_LOGIN_DELAY_S='0')
     app = subprocess.Popen([sys.executable, 'app.py'], cwd=ROOT, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    # Drain the app's output as it arrives. Werkzeug logs a line per request, and
-    # a pipe nobody reads fills at 64 KB on Windows — at which point the server
-    # blocks on write and simply stops answering, part-way through a run. That
-    # looked for a long time like screens that would not open.
+    # Drain the app's output as it arrives. A pipe nobody reads fills at 64 KB on
+    # Windows, at which point the writer blocks and the server simply stops
+    # answering part-way through a run — which looked for a long time like screens
+    # that would not open. Werkzeug's per-request logging used to reach that in one
+    # run; waitress is quieter, but a traceback still has to go somewhere.
     log = collections.deque(maxlen=400)
 
     def _drain():

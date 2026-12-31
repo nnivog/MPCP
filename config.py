@@ -91,6 +91,10 @@ class Config:
         self.AUTO_MIGRATE = _bool('MPCP_AUTO_MIGRATE', '1')
         self.PORT = _int('MPCP_PORT', 7860)
         self.HOST = os.environ.get('MPCP_HOST', '127.0.0.1')
+        # one process, several threads: the app lock refuses a second process, the
+        # daily backup thread is correct only because of that, and SQLite admits one
+        # writer. Threads are the only concurrency this design has (N8, OD-I7).
+        self.THREADS = max(1, _int('MPCP_THREADS', 8))
 
     def ensure_dirs(self):
         for d in (self.DATA_DIR, self.BACKUP_DIR, self.REPORTS_DIR, self.LOG_DIR,

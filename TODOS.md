@@ -136,27 +136,37 @@ The design-system item above (DESIGN.md via /design-consultation) also covers th
 **Priority:** P2
 **Depends on:** Phase 2
 
-### `repeat_failures` counts the wrong thing
+### The accessibility audit races Tom Select
 
-**What:** `/api/perf/exceptions` keys its `repeat_failures` tally on `cp_ref` alone, aggregated
-over the whole department and the whole fiscal year. Group it per employee as well, and count
-*consecutive* failed buckets rather than a yearly tally.
+**What:** `tools/browser_check.py` intermittently reports `unlabelled input #ef-level-ts-control`
+on the `team-add-member` screen. Wait for Tom Select to finish wiring the label's `for` before
+auditing an open dialog, rather than auditing whatever the DOM holds at that instant.
 
-**Why:** Today two different people each failing the same checking point once are reported as a
-repeat, and one person failing it twice looks identical. Both numbers feed the only
-repeat-detection the system has, and Phase 4 proposes to trigger a required corrective action off
-it (`MPCP_IMPROVEMENT_POLICY.md` §3.5), so it has to mean something first.
+**Why:** It fails about one run in two on that screen, so a real accessibility regression there
+would be indistinguishable from the noise. The page itself is correct — Tom Select does set
+`for="ef-level-ts-control"`, just not before the audit looks.
 
-**Context:** Found writing the Phase 4 gate document, which records it as a defect rather than a
-decision: whatever OD-I5 chooses, this is wrong either way. Ground rule 6 applies — a test that
-reproduces it before the fix. `aggregation_service.expected_periods` already knows the buckets,
-so "consecutive" needs no new date arithmetic.
+**Context:** Seen 2026-12-31 while confirming the waitress change in a browser; the next run of
+the same command passed. Not in CI, which runs pytest only, so it costs nobody a red build — it
+costs the checker its authority, which is worse.
 
 **Effort:** S
 **Priority:** P2
-**Depends on:** nothing
+**Depends on:** the accessibility pass (done)
 
 ## Completed
+
+- **`repeat_failures` keyed on the person as well as the checking point** (2026-12-31). It was
+  pooled over the whole department, so two people each failing a CP once were reported as a
+  repeat and one person failing it twice looked identical. Phase 4 proposes to trigger a required
+  corrective action off that number, so it had to mean one thing first. The chips on the
+  exception panel now name who. Still a yearly tally rather than a run of consecutive periods —
+  that is OD-I5, and it is open.
+- **Production hardening, the half of N8 that needed no decision** (2026-12-31). `serve()` hands
+  the app to waitress with `MPCP_THREADS` threads and refuses to fall back to Flask's development
+  server; `requirements.lock` and `requirements-dev.lock` pin every package, direct and
+  transitive, with the hash of every published distribution, and Docker and CI install with
+  `--require-hashes`; `MPCP_DEPLOYMENT_GUIDE.md` gained the production section it never had.
 
 - **Accessibility pass** (2026-12-31), the half of the design TODO that is standards rather than
   taste. Every control has an accessible name; no target is under 24×24 CSS pixels (WCAG 2.2 AA

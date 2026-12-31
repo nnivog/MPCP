@@ -272,8 +272,8 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
   border:1px solid rgba(255,176,32,.3);
 }
 .btn-amber:hover{background:rgba(255,176,32,.2);border-color:var(--amber)}
-.btn-sm{padding:5px 10px;font-size:10px}
-.btn-icon{background:none;border:none;cursor:pointer;padding:4px;border-radius:4px;transition:.15s}
+.btn-sm{padding:5px 10px;font-size:10px;min-height:24px}
+.btn-icon{background:none;border:none;cursor:pointer;padding:4px;border-radius:4px;transition:.15s;min-width:24px;min-height:24px;display:inline-flex;align-items:center;justify-content:center}
 .btn-icon:hover{background:rgba(255,255,255,.08);color:var(--text)}
 
 /* ── FORMS ── */
@@ -769,16 +769,17 @@ tbody tr:hover .row-actions{opacity:1}
 </div>
 
 <div class="modal-overlay hidden" id="modal-overlay" onmousedown="handleBackdrop(event)">
-  <div class="modal" id="modal-box">
+  <div class="modal" id="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">
     <div class="modal-head">
       <h3 id="modal-title"></h3>
-      <button class="modal-close" onclick="closeModal()">×</button>
+      <button class="modal-close" onclick="closeModal()" aria-label="Close">×</button>
     </div>
     <div class="modal-body" id="modal-body"></div>
     <div class="modal-foot" id="modal-foot"></div>
   </div>
 </div>
-<div id="toast"></div>
+<!-- every error and confirmation in this app arrives here, so it has to be announced -->
+<div id="toast" role="status" aria-live="polite" aria-atomic="false"></div>
 
 <script>
 // ── STATE ────────────────────────────────────────────────────────────────────
@@ -1052,6 +1053,8 @@ function compCard({ref,title,f,color}) {
 function toast(msg, type='') {
   const el = document.createElement('div')
   el.className = 'toast-msg '+(type==='ok'?'success':type==='err'?'error':type)
+  // an error interrupts; a confirmation waits its turn in the polite region
+  if (type === 'err' || type === 'error') el.setAttribute('role', 'alert')
   el.textContent = msg
   $('toast').appendChild(el)
   requestAnimationFrame(()=>el.classList.add('show'))
@@ -1206,7 +1209,14 @@ function switchFY() {
 }
 
 // ── MODAL ────────────────────────────────────────────────────────────────────
+// Where focus came from, so closing a dialog puts it back. Losing focus to the
+// top of the page after every confirmation makes the app unusable by keyboard.
+let modalReturnFocus = null
+const MODAL_FOCUSABLE = 'a[href], button:not([disabled]), input:not([type=hidden]):not([disabled]), '
+                      + 'select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
 function openModal(title, body, actions=[], wide=false) {
+  modalReturnFocus = document.activeElement
   q('#modal-title').textContent = title
   q('#modal-body').innerHTML = body
   setTimeout(initSearchSelects, 50)
@@ -1223,13 +1233,37 @@ function openModal(title, body, actions=[], wide=false) {
     ft.appendChild(b)
   })
   q('#modal-overlay').classList.remove('hidden')
+  // A dialog nobody is standing in is a dialog a keyboard cannot reach. Fields
+  // first; otherwise Cancel, never the action that does something.
+  setTimeout(function(){
+    const box = q('#modal-box')
+    const field = box.querySelector('#modal-body input:not([type=hidden]):not([disabled]), '
+                                  + '#modal-body select:not([disabled]), #modal-body textarea')
+    ;(field || box.querySelector('#modal-foot .btn-ghost') || box).focus()
+  }, 60)
 }
 function handleBackdrop(e) { /* outside click disabled */ }
 function closeModal() {
   $('modal-overlay').classList.add('hidden');
   $('modal-body').innerHTML = '';
   $('modal-foot').innerHTML = '';
+  if (modalReturnFocus && modalReturnFocus.focus) { try { modalReturnFocus.focus() } catch(e){} }
+  modalReturnFocus = null
 }
+
+// Escape closes, and Tab stays inside: a dialog that can be tabbed out of leaves
+// the keyboard somewhere it cannot see, behind an overlay it cannot dismiss.
+document.addEventListener('keydown', function(e){
+  const overlay = $('modal-overlay')
+  if (!overlay || overlay.classList.contains('hidden')) return
+  if (e.key === 'Escape') { e.preventDefault(); closeModal(); return }
+  if (e.key !== 'Tab') return
+  const items = [...q('#modal-box').querySelectorAll(MODAL_FOCUSABLE)].filter(el => el.offsetParent !== null)
+  if (!items.length) return
+  const first = items[0], last = items[items.length - 1]
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
+})
 
 // ── PICKERS ──────────────────────────────────────────────────────────────────
 function buildOwnerPicker(pid, sel) {
@@ -2058,7 +2092,7 @@ function renderCPs() {
   <div class="flex gap-8 mb-16">
     <div class="search-wrap flex-1"><span class="search-icon">🔍</span>
       <input class="form-input" id="cp-search" placeholder="Search CPs…" oninput="filterCPs()"></div>
-    <select class="form-select" id="cp-mp-filter" style="width:160px" onchange="filterCPs()">
+    <select class="form-select" id="cp-mp-filter" aria-label="Filter by managing point" style="width:160px" onchange="filterCPs()">
       <option value="">All MPs</option>${S.mps.map(m=>`<option value="${m.id}">${esc(m.ref)}</option>`).join('')}
     </select>
   </div>
@@ -3032,16 +3066,16 @@ function renderPerfData() {
   <div class="flex gap-8 mb-12" style="flex-wrap:wrap">
     <div class="search-wrap flex-1" style="min-width:140px"><span class="search-icon">🔍</span>
       <input class="form-input" id="pf-search" placeholder="Search records…" oninput="filterPerf()"></div>
-    <select class="form-select" id="pf-fy" style="width:120px" onchange="filterPerf()">
+    <select class="form-select" id="pf-fy" aria-label="Filter by fiscal year" style="width:120px" onchange="filterPerf()">
       <option value="">All FYs</option>${years.map(y=>`<option ${y===S.currentFY?'selected':''}>${y}</option>`).join('')}
     </select>
-    <select class="form-select" id="pf-month" style="width:130px" onchange="filterPerf()">
+    <select class="form-select" id="pf-month" aria-label="Filter by BS month" style="width:130px" onchange="filterPerf()">
       <option value="">All Months</option>${BS_MONTHS.map(m=>`<option>${m}</option>`).join('')}
     </select>
-    <select class="form-select" id="pf-emp" style="width:170px" onchange="filterPerf()">
+    <select class="form-select" id="pf-emp" aria-label="Filter by employee" style="width:170px" onchange="filterPerf()">
       <option value="">All Employees</option>${S.employees.map(e=>`<option value="${e.emp_code||e.id}">${esc(e.name)} (${e.emp_code||''})</option>`).join('')}
     </select>
-    <select class="form-select" id="pf-mp" style="width:130px" onchange="filterPerf()">
+    <select class="form-select" id="pf-mp" aria-label="Filter by managing point" style="width:130px" onchange="filterPerf()">
       <option value="">All MPs</option>${S.mps.map(m=>`<option value="${m.ref}">${esc(m.ref)}</option>`).join('')}
     </select>
     <button class="btn btn-ghost btn-sm" onclick="clearPerfFilters()">Clear</button>
@@ -3881,7 +3915,7 @@ function renderOverviewReport(){
   // ── FY selector ──
   let html = `<div class="flex gap-8 items-center mb-20">
     <span class="font-bold text-sm">Fiscal Year:</span>
-    <select class="form-select" id="rep-fy" style="width:130px" onchange="S.currentFY=this.value;updateHeader();renderReport()">
+    <select class="form-select" id="rep-fy" aria-label="Fiscal year" style="width:130px" onchange="S.currentFY=this.value;updateHeader();renderReport()">
       ${years.map(y=>`<option ${y===S.currentFY?'selected':''}>${y}</option>`).join('')}
     </select>
     <span class="text-xs text-muted">${subNote(f)}</span>
@@ -4376,9 +4410,9 @@ function renderYoYReport(){
   let html=`
   <div class="flex gap-8 items-center mb-20">
     <span class="font-bold text-sm">Compare:</span>
-    <select class="form-select" id="yoy-a" style="width:120px" onchange="renderReport()">${fys.map(y=>`<option ${y===yA?'selected':''}>${y}</option>`).join('')}</select>
+    <select class="form-select" id="yoy-a" aria-label="Fiscal year to compare" style="width:120px" onchange="renderReport()">${fys.map(y=>`<option ${y===yA?'selected':''}>${y}</option>`).join('')}</select>
     <span class="text-muted font-bold">vs</span>
-    <select class="form-select" id="yoy-b" style="width:120px" onchange="renderReport()">${fys.map(y=>`<option ${y===yB?'selected':''}>${y}</option>`).join('')}</select>
+    <select class="form-select" id="yoy-b" aria-label="Fiscal year to compare with" style="width:120px" onchange="renderReport()">${fys.map(y=>`<option ${y===yB?'selected':''}>${y}</option>`).join('')}</select>
   </div>
 
   <div class="grid-4 mb-20">
@@ -4441,7 +4475,7 @@ function renderEmpReport(){
 
   let html=`<div class="flex gap-8 items-center mb-20">
     <span class="font-bold text-sm">FY:</span>
-    <select class="form-select" id="emp-fy" style="width:120px" onchange="S.currentFY=this.value;updateHeader();renderReport()">
+    <select class="form-select" id="emp-fy" aria-label="Fiscal year" style="width:120px" onchange="S.currentFY=this.value;updateHeader();renderReport()">
       ${years.map(y=>`<option ${y===S.currentFY?'selected':''}>${y}</option>`).join('')}
     </select>
   </div>`
@@ -4481,7 +4515,7 @@ function renderMPCPReport(){
 
   let html=`<div class="flex gap-8 items-center mb-20">
     <span class="font-bold text-sm">FY:</span>
-    <select class="form-select" id="mpcp-fy" style="width:120px" onchange="S.currentFY=this.value;updateHeader();renderReport()">
+    <select class="form-select" id="mpcp-fy" aria-label="Fiscal year" style="width:120px" onchange="S.currentFY=this.value;updateHeader();renderReport()">
       ${years.map(y=>`<option ${y===S.currentFY?'selected':''}>${y}</option>`).join('')}
     </select>
   </div>`
@@ -5185,13 +5219,13 @@ async function renderLocationReport(selFY, cmpFY) {
     <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px;padding:14px 16px;background:#F8F8F8;border-radius:4px;border:1px solid var(--border)">
       <div style="display:flex;align-items:center;gap:8px">
         <label style="font-family:var(--font-head);font-size:11px;font-weight:700;color:#666;text-transform:uppercase">Primary FY</label>
-        <select id="loc-fy-primary" class="form-select" style="width:130px" onchange="renderLocationReport(this.value, document.getElementById('loc-fy-cmp')?.value||'')">
+        <select id="loc-fy-primary" aria-label="Fiscal year" class="form-select" style="width:130px" onchange="renderLocationReport(this.value, document.getElementById('loc-fy-cmp')?.value||'')">
           ${allFYs.map(f=>`<option value="${f}" ${f===primaryFY?'selected':''}>${f}</option>`).join('')}
         </select>
       </div>
       <div style="display:flex;align-items:center;gap:8px">
         <label style="font-family:var(--font-head);font-size:11px;font-weight:700;color:#666;text-transform:uppercase">Compare With</label>
-        <select id="loc-fy-cmp" class="form-select" style="width:130px" onchange="renderLocationReport(document.getElementById('loc-fy-primary')?.value||'', this.value)">
+        <select id="loc-fy-cmp" aria-label="Fiscal year to compare with" class="form-select" style="width:130px" onchange="renderLocationReport(document.getElementById('loc-fy-primary')?.value||'', this.value)">
           <option value="">— None —</option>
           ${fyOpts.filter(f=>f!==primaryFY).map(f=>`<option value="${f}" ${f===cmpFY?'selected':''}>${f}</option>`).join('')}
         </select>
@@ -5493,13 +5527,13 @@ async function renderOrgTree(){
   let html='<div class="card mb-16"><div class="card-body">'
   html+='<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">'
   html+='<div><label class="form-label" style="margin-bottom:3px">Fiscal Year</label>'
-  html+='<select class="form-select" id="ot-fy" style="width:120px">'+fyOpts+'</select></div>'
+  html+='<select class="form-select" id="ot-fy" aria-label="Fiscal year" style="width:120px">'+fyOpts+'</select></div>'
   html+='<div><label class="form-label" style="margin-bottom:3px">Location</label>'
-  html+='<select class="form-select" id="ot-loc" style="width:150px"><option value="">All Locations</option>'+locOpts+'</select></div>'
+  html+='<select class="form-select" id="ot-loc" aria-label="Filter by location" style="width:150px"><option value="">All Locations</option>'+locOpts+'</select></div>'
   html+='<div><label class="form-label" style="margin-bottom:3px">Sector</label>'
-  html+='<select class="form-select" id="ot-sect" style="width:130px"><option value="">All Sectors</option>'+sectOpts+'</select></div>'
-  html+='<select class="form-select" id="ot-fy" style="width:110px"><option value="">All FY</option>'+(S.fyCache||[]).map(f=>'<option value="'+esc(f.fy)+'">'+esc(f.fy)+'</option>').join('')+'</select>'
-  html+='<select class="form-select" id="ot-fy2" style="width:130px"><option value="">Compare FY…</option>'+(S.fyCache||[]).map(f=>'<option value="'+esc(f.fy)+'">'+esc(f.fy)+'</option>').join('')+'</select>'
+  html+='<select class="form-select" id="ot-sect" aria-label="Filter by sector" style="width:130px"><option value="">All Sectors</option>'+sectOpts+'</select></div>'
+  html+='<select class="form-select" id="ot-fy" aria-label="Fiscal year" style="width:110px"><option value="">All FY</option>'+(S.fyCache||[]).map(f=>'<option value="'+esc(f.fy)+'">'+esc(f.fy)+'</option>').join('')+'</select>'
+  html+='<select class="form-select" id="ot-fy2" aria-label="Fiscal year to compare with" style="width:130px"><option value="">Compare FY…</option>'+(S.fyCache||[]).map(f=>'<option value="'+esc(f.fy)+'">'+esc(f.fy)+'</option>').join('')+'</select>'
   html+='<button class="btn btn-primary btn-sm" onclick="loadOrgTree()">&#127795; Load Tree</button>'
   html+='<button class="btn btn-ghost btn-sm" onclick="printOrgTree()" title="Print org tree as PDF">&#128438; Print Tree</button>'
   html+='<button class="btn btn-ghost btn-sm" onclick="exportOpen(\'/api/export/org_tree_html?fy=\'+(q(\'#ot-fy\')?.value||\'\')+\'&loc=\'+(q(\'#ot-loc\')?.value||\'\'))">&#128438; PDF Print</button>'
@@ -7636,6 +7670,41 @@ async function qeInlineReplace(){
       window._qReason=reason; closeModal(); await qeSubmit(true)
     }}])
 }
+
+// ── LABELS AND CONTROLS (TODOS: the accessibility pass) ─────────────────────
+// This page writes almost all of its markup from template strings, and its
+// convention throughout is `<label class="form-label">Name</label>` followed by
+// the one control it names. That reads correctly and is laid out correctly, but
+// without `for` the two are not connected: a screen reader announces "edit text,
+// blank", and clicking the label does not focus the field.
+//
+// Linking them is one rule, so it lives in one place and runs over whatever has
+// just been rendered — including the modal forms, which are built the same way.
+// Writing `for` into forty template strings would fix today's forms and miss
+// every one added afterwards. `tools/browser_check.py` asserts the result on
+// every screen, which is what keeps this honest.
+function linkFormLabels(root) {
+  (root || document).querySelectorAll('label.form-label:not([for])').forEach(function(lab){
+    const group = lab.parentElement
+    if (!group) return
+    const field = group.querySelector('input:not([type=hidden]), select, textarea')
+    if (!field || field.getAttribute('aria-label')) return
+    if (!field.id) field.id = 'fld-' + Math.random().toString(36).slice(2, 9)
+    lab.setAttribute('for', field.id)
+  })
+}
+
+;(function(){
+  // one pass per frame however many nodes changed: the selector above matches
+  // nothing once a render has been linked, so the steady-state cost is a lookup
+  let queued = false
+  new MutationObserver(function(){
+    if (queued) return
+    queued = true
+    requestAnimationFrame(function(){ queued = false; linkFormLabels(document) })
+  }).observe(document.body, {childList: true, subtree: true})
+  linkFormLabels(document)
+})()
 
 function insertProvisionalBanner(sel){
   const host=q(sel); if(!host) return

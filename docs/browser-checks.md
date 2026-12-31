@@ -37,6 +37,18 @@ default `heada` is a department admin, `admin_demo` is a master_admin and additi
 audit log, and any other user visits only the screens they may open, which is how a **staff**
 view gets looked at.
 
+**What the accessibility check covers, and what it does not.** It settles the parts that are
+standards rather than taste: a control a screen reader cannot name, a target too small to hit, a
+dialog that traps or loses the keyboard, and whether errors are announced at all. It says nothing
+about whether a screen *looks* right, which is still the open design pass. It audits the panel on
+screen — or the **dialog**, when one is open, which is where every destructive confirmation and
+every form lives.
+
+Two of its first findings were **false positives worth knowing about**: Tom Select keeps the
+original `<select>` in the page, hidden from the accessibility tree and out of the tab order, and
+labels its own control instead. That one is the user's; the hidden one is an implementation
+detail, and the check now skips it.
+
 **Two defects this found while the master-admin view was being added.** The department picker
 could reappear over a dashboard the person had already reached, because the list of departments
 is fetched *before* the overlay is built and two calls could race. And the harness itself left
@@ -64,6 +76,9 @@ had been showing up as screens that would not open.
 | "What is owed" lists every expected bucket against its window: as admin 11 overdue, 21 not yet due, 4 filed-undated of 36; as staff 7, 14 and 3 of their own 24 | pass |
 | The submission window is shown in words and is editable only with `fy.manage` (no Window button as staff) | pass |
 | A queue row carries a paperclip with the count of what is attached to that result | pass |
+| Every control on every screen has an accessible name, and no target is under 24×24 CSS pixels (WCAG 2.2 AA 2.5.8) | pass |
+| A dialog is `role="dialog"`, focus lands inside it, and **Escape** closes it | pass |
+| The region errors and confirmations arrive in is announced (`aria-live`) | pass |
 | As **master_admin** (`--user admin_demo`, 14 screens): the department picker is answered once and does not come back, and the audit log lists the sign-in that opened the session | pass |
 
 **Two defects this found that no unit test did:** the exception panel counted months nobody had

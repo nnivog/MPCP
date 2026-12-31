@@ -125,6 +125,10 @@ SCREENS = [
     ('mpcp-cps', ['#mpcp-tabs .sub-tab:has-text("Checking Points")'], '#mpcp-content table'),
     ('mpcp-creator', ['#mpcp-tabs .sub-tab:has-text("Creator")'], '#mpcp-content'),
     ('org-tree', ['button.nav-tab[onclick*="org"]'], '#tab-org'),
+    # a dialog: where every destructive confirmation and every form lives, and
+    # the one place a keyboard can be stranded behind an overlay
+    ('team-add-member', ['button.nav-tab[onclick*="team"]',
+                         '#tab-team button:has-text("Add Member")'], '#modal-box[role=dialog]'),
 ]
 
 #: what a staff user may open. Their Review tab and their half of the dashboard
@@ -250,6 +254,11 @@ def drive(base, shots):
             page.screenshot(path=os.path.join(shots, 'signin-stuck.png'), full_page=True)
             raise
 
+        # checked once, not per screen: it is one element and it never moves
+        if not page.evaluate("() => { const t = document.getElementById('toast');"
+                             " return !!(t && t.getAttribute('aria-live')) }"):
+            findings.append('toast: the region errors arrive in is not announced (no aria-live)')
+
         for name, nav, proof in screens:
             seen.clear()
             try:
@@ -273,8 +282,20 @@ def drive(base, shots):
                 if blank:
                     ok = False
                     findings.append(f'{name}: chart canvas drew nothing: {blank}')
+                for problem in page.evaluate(A11Y_JS):
+                    ok = False
+                    findings.append(f'{name}: accessibility: {problem}')
                 figs = sorted(set(re.findall(r'>([0-9]+(?:\.[0-9]+)?)%<', html)))
                 page.screenshot(path=os.path.join(shots, f'{name}.png'), full_page=True)
+                # A dialog left open blocks every screen after it, so it has to be
+                # dismissed — and Escape is how a keyboard dismisses one, which
+                # makes the cleanup the check for it.
+                if page.locator('#modal-overlay:not(.hidden)').count():
+                    page.keyboard.press('Escape')
+                    page.wait_for_timeout(300)
+                    if page.locator('#modal-overlay:not(.hidden)').count():
+                        ok = False
+                        findings.append(f'{name}: Escape did not close the dialog')
                 rows.append((name, ok, figs))
             except Exception as e:                       # a screen that will not open is a finding
                 findings.append(f'{name}: {type(e).__name__}: {str(e)[:160]}')
@@ -288,6 +309,46 @@ def drive(base, shots):
         browser.close()
     return rows, findings
 
+
+#: Accessibility facts a browser can settle, on the panel actually on screen.
+#: Not a substitute for judgement about how a screen looks — these are the parts
+#: that are standards rather than taste: a control a screen reader cannot name,
+#: and a target too small to hit (WCAG 2.2 AA asks for 24x24 CSS pixels).
+A11Y_JS = """
+() => {
+  // the dialog when one is open, because that is where destructive confirmations
+  // and every form live; otherwise the panel on screen
+  const overlay = document.getElementById('modal-overlay')
+  const panel = (overlay && !overlay.classList.contains('hidden'))
+    ? document.getElementById('modal-box') : document.querySelector('.tab-panel.active')
+  if (!panel) return []
+  const out = []
+  const nameOf = el => (el.textContent || '').trim() || el.getAttribute('aria-label')
+      || el.getAttribute('title') || (el.querySelector('img[alt]') || {}).alt || ''
+  const labelled = el => !!(el.getAttribute('aria-label') || el.getAttribute('aria-labelledby')
+      || el.getAttribute('title') || el.placeholder || el.closest('label')
+      || (el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]')))
+  // Tom Select keeps the original <select> in the page, hidden from the
+  // accessibility tree and out of the tab order, and labels its own control
+  // instead. That one is the user's; this one is an implementation detail.
+  const real = el => el.type !== 'hidden' && el.offsetParent !== null
+      && el.getAttribute('tabindex') !== '-1' && !el.classList.contains('ts-hidden-accessible')
+  for (const el of panel.querySelectorAll('input, select, textarea')) {
+    if (!real(el)) continue
+    if (!labelled(el)) out.push('unlabelled ' + el.tagName.toLowerCase() + ' #' + (el.id || '(no id)'))
+  }
+  for (const el of panel.querySelectorAll('button, a[href], [role="button"]')) {
+    if (el.offsetParent === null || el.getAttribute('tabindex') === '-1') continue
+    const name = nameOf(el)
+    if (!name) out.push('unnamed ' + el.tagName.toLowerCase() + ' at ' + (el.className || '(no class)'))
+    const r = el.getBoundingClientRect()
+    if (r.width > 0 && r.height > 0 && (r.width < 24 || r.height < 24))
+      out.push('tiny target ' + JSON.stringify(name.slice(0, 24)) + ' '
+               + Math.round(r.width) + 'x' + Math.round(r.height) + 'px')
+  }
+  return [...new Set(out)].slice(0, 12)
+}
+"""
 
 #: a canvas Chart.js never painted stays entirely transparent
 BLANK_CANVAS_JS = """

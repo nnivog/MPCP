@@ -161,3 +161,71 @@ def test_row_cap_applies_to_legacy_imports(env, monkeypatch):
     r = upload(h, '/api/perf/import_simple', csv.encode(), 's.csv')
     assert r.status_code == 413 and r.get_json()['code'] == 'file_too_large'
     assert perf_rows() == []
+
+
+# ── a weight is an invariant across rows, not within one (scoring policy 3.4) ──
+
+def _cp_file(*rows):
+    return xlsx([['Ref', 'Title', 'MP_Ref', 'Direction', 'Target_Val', 'Tolerance_Pct', 'Weight'],
+                 *rows])
+
+
+def _weights(code='demo_a'):
+    db = dept_db(code)
+    out = {r['ref']: r['weight'] for r in db.execute(
+        "SELECT ref, weight FROM cps WHERE mp_id='mpA1' AND deleted_at IS NULL")}
+    db.close()
+    return out
+
+
+def test_an_import_that_leaves_an_mp_off_100_is_refused_whole(env):
+    """Every row here is valid on its own. A-MP-1 already totals 100, so adding a
+    third CP with a weight of 10 makes 110 and the MP scores nothing — the hole
+    this closes is that the rows passed and the import did not."""
+    h = login('heada')
+    before = _weights()
+    r = upload(h, '/api/cps/import_excel',
+               _cp_file(['A-CP-9', 'Third CP', 'A-MP-1', 'higher_better', '95', '5', '10']), 'c.xlsx')
+    j = r.get_json()
+    assert r.status_code == 400 and j['code'] == 'weights_invalid', j
+    assert 'A-MP-1' in j['detail'] and 'not 110' in j['detail']
+    assert _weights() == before, 'refused whole: nothing was written'
+
+
+def test_a_third_cp_that_carries_no_weight_is_refused_too(env):
+    """Mixing set and unset weights under one MP is not something the policy
+    defines, so `resolve_weights` refuses it rather than half-guessing."""
+    h = login('heada')
+    r = upload(h, '/api/cps/import_excel',
+               _cp_file(['A-CP-9', 'Third CP', 'A-MP-1', 'higher_better', '95', '5', None]), 'c.xlsx')
+    assert r.status_code == 400 and r.get_json()['code'] == 'weights_invalid'
+    assert 'A-CP-9' not in _weights()
+
+
+def test_an_import_that_rebalances_a_whole_mp_in_one_file_is_accepted(env):
+    """The way to add a CP is to say what every weight becomes, in one file: the
+    check reads what the MP would really hold, so a file that balances passes."""
+    h = login('heada')
+    r = upload(h, '/api/cps/import_excel',
+               _cp_file(['A-CP-1', 'Demo checking point A1', 'A-MP-1', 'higher_better', '95', '5', '50'],
+                        ['A-CP-2', 'Demo checking point A2 (days)', 'A-MP-1', 'lower_better', '3', '0', '30'],
+                        ['A-CP-9', 'Third CP', 'A-MP-1', 'higher_better', '95', '5', '20']), 'c.xlsx')
+    assert r.status_code == 200, r.get_json()
+    assert _weights() == {'A-CP-1': 50.0, 'A-CP-2': 30.0, 'A-CP-9': 20.0}
+
+
+def test_the_managing_point_a_cp_leaves_is_checked_too(env):
+    """Moving a CP away can unbalance the MP it came from, and that MP is in no
+    row of the file."""
+    db = dept_db('demo_a')
+    db.execute("INSERT INTO mps(id,ref,title,target,freq) VALUES('mpA2','A-MP-2','Second MP','100%','Monthly')")
+    db.commit()
+    db.close()
+    h = login('heada')
+    r = upload(h, '/api/cps/import_excel',
+               _cp_file(['A-CP-2', 'Demo checking point A2 (days)', 'A-MP-2', 'lower_better', '3', '0', '100']),
+               'c.xlsx')
+    j = r.get_json()
+    assert r.status_code == 400 and j['code'] == 'weights_invalid'
+    assert 'A-MP-1' in j['detail'], 'the MP it left, which is in no row of the file'
+    assert _weights() == {'A-CP-1': 60.0, 'A-CP-2': 40.0}, 'the move was rolled back'

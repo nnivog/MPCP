@@ -123,6 +123,11 @@ OD-S3 a). The message names the actual sum and lists each CP's weight. They are 
 for you: silently turning 60/60 into 50/50 would move two people's figures without telling
 anyone. Leave every CP under the MP blank for an equal split, or give them all a weight.
 
+A **CP import** is refused whole when it would leave any managing point off 100 — including one
+the file never mentions, which a CP moving away can unbalance. The body names each managing point
+and what its CPs would have held. A weight is a rule about all the CPs under one managing point,
+so half an import is not a usable state.
+
 ## override_requires_replace
 400. A C/NC/NA status override can only be set through "Correct total (replace)", which needs perf.edit.
 

@@ -143,19 +143,15 @@ The design-system item above (DESIGN.md via /design-consultation) also covers th
 **Priority:** P2
 **Depends on:** Phase 2
 
-### Cross-row weight validation in the CP Excel import
-
-**What:** Refuse an import that leaves an MP's CP weights off 100.
-
-**Why:** The CP import validates direction and tolerance per row, but weights are an invariant *across* the rows of one MP and `master_import`'s engine is row-at-a-time. An import can leave an MP unscoreable.
-
-**Context:** Deliberately left in 2c. It fails visibly — `resolve_weights` refuses to half-guess the split, so the MP reports no score and the CP list shows which CPs carry a weight — but the import does not refuse it. The fix is a post-apply check per touched MP in the import engine, which is a change to that engine rather than to the policy.
-
-**Effort:** M
-**Priority:** P2
-**Depends on:** Phase 2c
-
 ## Completed
+
+- **Cross-row weight validation in the CP Excel import** (2026-12-31). The rows were validated
+  one at a time, but a weight is an invariant *across* the rows of one MP, so a file could be
+  correct row by row and still leave an MP that produces no score. `master_import.assert_weights`
+  runs after the rows are applied and inside their transaction, so it reads what the MP would
+  really hold rather than simulating `_apply` a second time; a violation rolls the whole import
+  back and names the managing points and their CP weights. The MP a CP *leaves* is checked too,
+  because it can be unbalanced by a file that never mentions it.
 
 - **Audit-log viewer with entity and department filters** (2026-12-31). Deferred from Phase 1
   "to Phase 3, alongside the approval workflow", and built there: `GET /api/audit_log` filters by

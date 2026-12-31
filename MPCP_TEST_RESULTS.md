@@ -246,6 +246,8 @@ Tests build fresh databases through the migration runner and use synthetic data 
 | test_phase2 | `test_apply_refuses_while_a_live_cp_has_no_tolerance` | passed | 3.96 |
 | test_phase2 | `test_apply_writes_the_figures_behind_a_pinned_backup` | passed | 4.89 |
 | test_phase2 | `test_review_names_every_cp_still_waiting_on_a_decision` | passed | 4.35 |
+| test_phase2 | `test_a_tolerance_the_owner_has_set_no_longer_counts_as_unset` | passed | 1.57 |
+| test_phase2 | `test_an_unset_tolerance_still_blocks_once_whatever_the_migration_noted` | passed | 1.29 |
 | test_phase2 | `test_the_provisional_banner_states_what_is_outstanding_and_then_clears` | passed | 4.40 |
 | test_phase2 | `test_the_dry_run_names_the_rows_whose_stored_verdict_it_would_replace` | passed | 4.08 |
 | test_phase2 | `test_the_banner_does_not_stay_up_for_a_cp_the_rescore_cannot_fix` | passed | 4.85 |

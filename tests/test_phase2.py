@@ -980,6 +980,64 @@ def test_review_names_every_cp_still_waiting_on_a_decision(env):
     assert 'tolerance_unset' in item['needs'] and item['tolerance_pct'] is None
 
 
+def _note(db, cp_id, issue, detail):
+    """An m0008 finding, as a department migrated from a legacy file carries it.
+    The demo seed has none, which is why nothing caught the defect below."""
+    db.execute('INSERT INTO migration_report(migration,table_name,row_id,issue,detail,created_at) '
+               "VALUES('m0008','cps',?,?,?,'2026-12-31T00:00:00')", (cp_id, issue, detail))
+
+
+def test_a_tolerance_the_owner_has_set_no_longer_counts_as_unset(env):
+    """The m0008 note records what the migration found; `cps` records what is true
+    now. Reading `tolerance_unset` from the note as well kept every migrated CP
+    flagged after the owner had set its tolerance, so --review never went clean
+    and --apply refused for ever, naming CPs whose tolerance was already set:
+    the Phase 2 gate could not be closed by any sequence of owner actions.
+
+    Policy 3.2 states the gate item as a fact about the live table - "no CP in
+    any live department database has an unset tolerance" - so that is where it
+    is read from, and /api/auth/me's banner already agreed.
+    """
+    db = dept_db('demo_a')
+    _perf(db, 'A2', 'A-002', 'cpA1', 'A-CP-1', M1, 91.2, status='NC')
+    _note(db, 'cpA1', 'tolerance_unset', 'A-CP-1: set a tolerance before this CP can be scored')
+    _note(db, 'cpA1', 'direction_seeded', "A-CP-1: higher_better from unit '%'")
+    db.commit()
+    assert db.execute("SELECT tolerance_pct FROM cps WHERE id='cpA1'").fetchone()[0] is not None
+    db.close()
+
+    r = _rescore('--review', '--json')
+    assert r.returncode == 0, r.stdout + r.stderr
+    rep = json.loads(r.stdout)
+    assert rep['blocking'] == 0 and rep['ok'] is True
+    item = [i for i in rep['departments']['demo_a.db'] if i['ref'] == 'A-CP-1'][0]
+    # the guessed direction still wants a person; the set tolerance does not
+    assert item['needs'] == ['direction_seeded']
+    assert item['tolerance_pct'] is not None
+    # and the gate can be closed: the figures are written
+    assert _rescore('--apply', '--yes').returncode == 0
+    db = dept_db('demo_a')
+    assert db.execute('SELECT score_pct FROM perf').fetchone()['score_pct'] == 96.0
+    db.close()
+
+
+def test_an_unset_tolerance_still_blocks_once_whatever_the_migration_noted(env):
+    """The other direction of the same fix: live state is what blocks, and a note
+    beside it neither hides it nor counts it twice."""
+    db = dept_db('demo_a')
+    db.execute("UPDATE cps SET tolerance_pct=NULL WHERE id='cpA1'")
+    _note(db, 'cpA1', 'tolerance_unset', 'A-CP-1: set a tolerance before this CP can be scored')
+    db.commit()
+    db.close()
+    r = _rescore('--review', '--json')
+    assert r.returncode == 3
+    rep = json.loads(r.stdout)
+    assert rep['blocking'] == 1
+    item = [i for i in rep['departments']['demo_a.db'] if i['ref'] == 'A-CP-1'][0]
+    assert item['needs'].count('tolerance_unset') == 1
+    assert _rescore('--apply', '--yes').returncode == 1
+
+
 def test_the_provisional_banner_states_what_is_outstanding_and_then_clears(env):
     """Step 1.12 hardcoded it to True. The policy is approved, so what is left is
     the per-CP review and the rescore — and the banner goes when they are done."""

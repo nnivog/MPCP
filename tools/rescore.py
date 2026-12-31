@@ -9,8 +9,10 @@ with the before/after difference reported to the owner **before** anything is
 written. No score silently changes.
 
   --review   what still needs an owner's decision: every CP whose tolerance,
-             direction or target is unset or was only guessed by the m0008
-             migration (OD-S6). Exit 3 while any remain.
+             direction or target is unset, or whose direction the m0008 migration
+             only guessed (OD-S6). Exit 3 while a **live** CP has no tolerance,
+             which is the gate item; a guessed direction is reported and does not
+             block, because only a person can confirm it.
   --dry-run  what --apply would change, row by row and in summary. Writes nothing.
   --apply    writes it, after a backup, one transaction per database. Refused
              while any live CP has no tolerance, because rescoring then would
@@ -35,8 +37,14 @@ cfg = _cli.load_config(a)
 from database import backup as backups, core, runner          # noqa: E402
 from services import scoring_service as sc                    # noqa: E402
 
-#: the issues m0008 records for a CP it could not resolve on its own
-_SEEDED = ('direction_seeded', 'target_unparsed', 'unit_missing', 'tolerance_unset')
+#: the issues m0008 records that live state cannot show on its own. `tolerance_unset`
+#: is deliberately absent: whether a tolerance is set is a fact about `cps`, and the gate
+#: item is about the live table (policy 3.2) — "no CP in any live department database has
+#: an unset tolerance". Reading it from the migration log as well kept a CP flagged after
+#: the owner had set it, which left --review permanently dirty and --apply refusing for
+#: ever, so the Phase 2 gate could not be closed at all. /api/auth/me's banner reads `cps`
+#: alone; this now agrees with it.
+_SEEDED = ('direction_seeded', 'target_unparsed', 'unit_missing')
 
 
 def dept_dbs():
@@ -46,7 +54,14 @@ def dept_dbs():
 
 def cp_review(db):
     """Every CP whose scoring rule is unset or was only guessed, with what the
-    migration said about it. A CP the owner has since completed drops off."""
+    migration said about it.
+
+    Whether the rule is *set* is read from `cps` alone, so a CP the owner has
+    completed stops blocking the gate. A direction the migration only guessed
+    leaves no trace in `cps`, so that note stays until a person confirms it
+    (policy 3.1: "keeps producing figures but is flagged") — it is reported, and
+    `review()` says what it means, but it never blocks.
+    """
     issues, said = collections.defaultdict(list), collections.defaultdict(list)
     for r in db.execute("SELECT row_id, issue, detail FROM migration_report "
                         "WHERE table_name='cps' AND issue IN (%s)" % ','.join('?' * len(_SEEDED)), _SEEDED):

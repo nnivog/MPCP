@@ -48,6 +48,10 @@ const sandbox = {
     createElement: t => el(t), addEventListener() {},
     body: el('body'), head: el('head'), documentElement: el('html'),
   },
+  // the accessibility pass watches the DOM to link labels to controls it did not
+  // write; the stub records the observer and never fires it, which is what a page
+  // that builds its markup up front needs.
+  MutationObserver: class { observe() {} disconnect() {} takeRecords() { return [] } },
   Chart: class { constructor() { this.destroy = () => {} } static register() {} },
   TomSelect: class {},
   localStorage: { getItem: () => null, setItem() {} },

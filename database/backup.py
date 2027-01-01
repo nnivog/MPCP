@@ -130,8 +130,8 @@ def extract_evidence(src_zip, dest):
     return dest
 
 
-def _now_id(kind):
-    return datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '-' + kind
+def _now_id(kind, now=None):
+    return (now or datetime.datetime.now()).strftime('%Y%m%d-%H%M%S-%f') + '-' + kind
 
 
 def online_copy(src, dst):
@@ -144,9 +144,15 @@ def online_copy(src, dst):
         s.close()
 
 
-def create_backup(cfg, kind='manual', note=''):
+def create_backup(cfg, kind='manual', note='', now=None):
+    """`now` fixes the one instant this backup is stamped with, in its id and in
+    its manifest. It used to read the clock twice here and a third time in the
+    caller that decided the backup was due: a backup begun at 23:59:59 was filed
+    under tomorrow, and `daily_due` then saw tomorrow as already done and skipped
+    it — the one thing the date-keyed schedule exists to prevent."""
     os.makedirs(cfg.BACKUP_DIR, exist_ok=True)
-    bid = _now_id(kind)
+    now = now or datetime.datetime.now()
+    bid = _now_id(kind, now)
     bdir = os.path.join(cfg.BACKUP_DIR, bid)
     tmp = bdir + '.partial'
     os.makedirs(tmp)
@@ -158,7 +164,7 @@ def create_backup(cfg, kind='manual', note=''):
             online_copy(p, dst)
             files[name] = {'sha256': sha256(dst), 'size': os.path.getsize(dst)}
         manifest = {'id': bid, 'kind': kind, 'note': note, 'pinned': kind in PINNED_KINDS,
-                    'created_at': datetime.datetime.now().isoformat(timespec='seconds'),
+                    'created_at': now.isoformat(timespec='seconds'),
                     'files': files}
         arc = os.path.join(tmp, EVIDENCE_ARCHIVE)
         count = archive_evidence(cfg, arc)
@@ -208,7 +214,7 @@ def run_daily(cfg, now=None):
     now = now or datetime.datetime.now()
     if not daily_due(now, list_backups(cfg), getattr(cfg, 'BACKUP_DAILY_AT', '')):
         return None
-    return create_backup(cfg, DAILY, note=f'scheduled {cfg.BACKUP_DAILY_AT}')
+    return create_backup(cfg, DAILY, note=f'scheduled {cfg.BACKUP_DAILY_AT}', now=now)
 
 
 def read_manifest(bdir):

@@ -45,7 +45,40 @@ function todayISO() { return new Date().toISOString().split('T')[0]; }
   /* Text */
   --text:#F0F4FF;
   --text-2:#B8C4E0;
-  --muted:#6B7A9F;
+  /* #6B7A9F read 3.28:1 on --surface-3 and 3.83:1 on --surface: below the 4.5:1
+     WCAG AA needs for body text, on five of the six surfaces it is used on. Same
+     hue and saturation, lighter: 4.56:1 at worst, 6.27:1 on the page. */
+  --muted:#8793B1;
+
+  /* Type scale. 12px is the floor — below that is an anti-pattern for text people
+     read, and this app had 211 strings at 8-11px. Smaller-than-body emphasis is
+     carried by weight, colour and letter-spacing instead, never by size. */
+  --fs-xs:12px;    /* micro labels, badges, table meta */
+  --fs-sm:13px;    /* base body and table cells */
+  --fs-md:14px;    /* card titles, emphasis */
+  --fs-lg:16px;    /* section headings */
+  --fs-xl:20px;    /* panel figures */
+  --fs-2xl:24px;   /* card figures */
+  --fs-3xl:32px;   /* hero figures */
+
+  /* Status tints. A dark theme tints the surface instead of laying a light card
+     on it: these replace the 58 light-theme backgrounds (#fee2e2, #fffbeb, …)
+     that survived from an earlier light design and showed as cream blocks. */
+  --tint-red:rgba(255,45,58,.12);
+  --tint-amber:rgba(255,176,32,.12);
+  --tint-green:rgba(16,223,138,.12);
+  --tint-blue:rgba(45,158,255,.12);
+  --tint-violet:rgba(139,92,246,.12);
+  --tint-neutral:rgba(255,255,255,.04);
+
+  /* Spacing scale (4px base). Gaps and padding came in eight arbitrary values
+     (4,5,6,8,10,12,14,16); these are the six they collapse to. */
+  --space-1:4px;
+  --space-2:8px;
+  --space-3:12px;
+  --space-4:16px;
+  --space-5:24px;
+  --space-6:32px;
 
   /* Other */
   --radius:8px;
@@ -103,7 +136,7 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
   letter-spacing:-.3px;
 }
 
-#header-meta{font-size:11px;color:var(--text-2);margin-top:2px}
+#header-meta{font-size:12px;color:var(--text-2);margin-top:2px}
 #header-meta span{margin-right:12px}
 #header-meta .dot{color:var(--green)!important;font-weight:700}
 #header-meta .fy-pill{
@@ -115,7 +148,7 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
 }
 .hdr-actions{display:flex;gap:8px}
 .hbtn{
-  font-family:var(--font-head);font-size:10px;font-weight:700;
+  font-family:var(--font-head);font-size:12px;font-weight:700;
   padding:6px 14px;
   border:1px solid rgba(45,158,255,.3);
   border-radius:6px;
@@ -137,7 +170,7 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
   padding:0 20px;
 }
 .nav-tab{
-  font-family:var(--font-head);font-size:10.5px;font-weight:600;
+  font-family:var(--font-head);font-size:12px;font-weight:600;
   padding:12px 16px;border:none;background:transparent;
   color:var(--muted);cursor:pointer;
   border-bottom:2px solid transparent;
@@ -172,7 +205,7 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
   display:flex;align-items:center;justify-content:space-between;
 }
 .card-head p,.card-head>p{
-  font-family:var(--font-head);font-size:11px;font-weight:700;
+  font-family:var(--font-head);font-size:12px;font-weight:700;
   color:var(--text-2);text-transform:uppercase;letter-spacing:.6px;margin:0;
 }
 .card-body{padding:16px}
@@ -183,7 +216,75 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
 .grid-4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
 .grid-5{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}
 .grid-auto{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}
-@media(max-width:900px){.grid-2,.grid-3,.grid-4,.grid-5{grid-template-columns:1fr!important}}
+/* ── RESPONSIVE ──
+   Three tiers, not one. The single 900px rule collapsed the grids and left
+   everything else at desktop padding, so a laptop at 1280 and a tablet at 1024
+   got the same cramped 24px gutters and a nav row that simply overflowed. */
+@media(max-width:1200px){
+  #app{padding:18px 16px}
+  #header-top{padding:10px 16px}
+  #nav{padding:0 8px;overflow-x:auto;scrollbar-width:none}
+  #nav::-webkit-scrollbar{height:0}
+}
+@media(max-width:900px){
+  .grid-2,.grid-3,.grid-4,.grid-5{grid-template-columns:1fr!important}
+  .grid-auto{grid-template-columns:1fr!important}
+  #header-top{flex-wrap:wrap;gap:var(--space-2);min-height:0}
+  #header-meta span{margin-right:var(--space-2)}
+  .card-head{flex-wrap:wrap;gap:var(--space-2)}
+}
+@media(max-width:640px){
+  /* The header's right cluster is a fixed-width row — a 180px department
+     switcher among other things — and it declares flex-shrink:0 inline, so at
+     phone widths it made the whole page 96px wider than the viewport. Here it
+     scrolls inside the header instead, which keeps the page itself honest. */
+  #header-top{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+  #header-top::-webkit-scrollbar{height:0}
+  /* the badge shares the nav row and is fixed-width; on a phone it takes its own
+     line and scrolls there, rather than stretching the document behind it */
+  #nav-row{flex-wrap:wrap}
+  #user-badge{flex-shrink:1!important;max-width:100%;overflow-x:auto;scrollbar-width:none}
+  #user-badge::-webkit-scrollbar{height:0}
+  #app{padding:var(--space-3) var(--space-2)}
+  .stat-box .val{font-size:var(--fs-2xl)}
+  .compliance-card .cc-pct{font-size:var(--fs-xl)}
+  /* a wide table scrolls inside its own frame rather than widening the page */
+  .tbl-wrap{margin-inline:calc(var(--space-2) * -1)}
+}
+
+/* ── PRINT ──
+   The app had no print styles at all: Ctrl+P printed the dark UI, nav and all,
+   as a near-black page. Because the colours are now tokens, paper is a matter of
+   redefining the tokens once rather than restyling every rule. */
+@media print{
+  :root{
+    --bg:#FFFFFF; --bg-2:#FFFFFF; --bg-3:#FFFFFF;
+    --surface:#FFFFFF; --surface-2:#FFFFFF; --surface-3:#F4F4F5;
+    --text:#0A0E1A; --text-2:#3F3F46; --muted:#52525B;
+    --border:rgba(0,0,0,.22); --border-light:rgba(0,0,0,.12); --border-glow:rgba(0,0,0,.22);
+    /* the same hues, darkened until they carry on white */
+    --red:#B91C1C; --amber:#B45309; --green:#15803D;
+    --blue:#1D4ED8; --violet:#6D28D9; --cyan:#0E7490; --pink:#BE185D;
+    --tint-red:rgba(185,28,28,.10); --tint-amber:rgba(180,83,9,.10);
+    --tint-green:rgba(21,128,61,.10); --tint-blue:rgba(29,78,216,.10);
+    --tint-violet:rgba(109,40,217,.10); --tint-neutral:rgba(0,0,0,.04);
+    --shadow:none; --shadow-md:none; --shadow-lg:none; --shadow-glow:none;
+  }
+  *{print-color-adjust:exact!important;-webkit-print-color-adjust:exact!important}
+  body{background:#fff}
+  body::before,body::after{display:none!important}   /* the animated grid */
+  /* chrome nobody can click on paper */
+  #header,#nav,#toast,.no-print,.btn-icon,button{display:none!important}
+  #app{max-width:none;margin:0;padding:0}
+  .card{break-inside:avoid;border:1px solid var(--border);box-shadow:none}
+  tr,.stat-box,.compliance-card{break-inside:avoid}
+  thead{display:table-header-group}            /* repeat headers across pages */
+  a[href]::after{content:''}                   /* no URL noise after links */
+  /* a chart is a bitmap the page cannot recolour: keep it on its own dark panel
+     so it stays legible instead of printing light-on-white */
+  canvas{background:#0A0E1A;border-radius:8px;padding:8px}
+  @page{margin:12mm}
+}
 
 /* ── STAT BOX ── */
 .stat-box{
@@ -207,8 +308,8 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
 }
 .stat-box:hover::before{opacity:1}
 .stat-box .val{font-size:28px;font-weight:800;font-family:var(--font-head);color:var(--red);line-height:1}
-.stat-box .lbl{font-size:10px;font-weight:700;font-family:var(--font-head);color:var(--muted);margin-top:6px;text-transform:uppercase;letter-spacing:.6px}
-.stat-box .sub{font-size:11px;color:var(--muted);margin-top:3px}
+.stat-box .lbl{font-size:12px;font-weight:700;font-family:var(--font-head);color:var(--muted);margin-top:6px;text-transform:uppercase;letter-spacing:.6px}
+.stat-box .sub{font-size:12px;color:var(--muted);margin-top:3px}
 
 /* ── COMPLIANCE CARD (key display widget — layout/calc untouched) ── */
 .compliance-card{
@@ -222,7 +323,7 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
 .compliance-card:hover{border-color:rgba(45,158,255,.2);box-shadow:var(--shadow-md)}
 .compliance-card .cc-title{font-size:12px;font-weight:700;color:var(--text);margin-bottom:10px;display:flex;align-items:center;gap:8px;font-family:var(--font-head)}
 .compliance-card .cc-ref{
-  font-family:var(--font-mono);font-size:10px;font-weight:700;
+  font-family:var(--font-mono);font-size:12px;font-weight:700;
   background:rgba(45,158,255,.15);color:var(--cyan);
   padding:2px 8px;border-radius:4px;
   border:1px solid rgba(45,158,255,.2);
@@ -231,7 +332,7 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
 .compliance-card .cc-bar{height:8px;border-radius:20px;background:rgba(255,255,255,.06);overflow:hidden;margin:8px 0}
 .compliance-card .cc-bar-c{height:100%;border-radius:20px;display:inline-block;vertical-align:top;transition:.6s}
 .compliance-card .cc-bar-nc{height:100%;border-radius:0 20px 20px 0;display:inline-block;vertical-align:top}
-.compliance-card .cc-nums{display:flex;gap:16px;font-size:11px;flex-wrap:wrap;margin-top:4px}
+.compliance-card .cc-nums{display:flex;gap:16px;font-size:12px;flex-wrap:wrap;margin-top:4px}
 .cc-total{color:var(--muted);font-weight:600}
 .cc-c{color:var(--green);font-weight:700}
 .cc-nc{color:var(--red);font-weight:700}
@@ -253,7 +354,7 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
   transform:translateY(-1px);
 }
 .btn-success{
-  background:linear-gradient(135deg,#10DF8A,#0BB870);color:#000;border:none;
+  background:linear-gradient(135deg,#10DF8A,#0BB870);color:var(--text);border:none;
   font-weight:700;
 }
 .btn-success:hover{box-shadow:0 4px 16px rgba(16,223,138,.3);transform:translateY(-1px)}
@@ -272,14 +373,14 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
   border:1px solid rgba(255,176,32,.3);
 }
 .btn-amber:hover{background:rgba(255,176,32,.2);border-color:var(--amber)}
-.btn-sm{padding:5px 10px;font-size:10px;min-height:24px}
+.btn-sm{padding:5px 10px;font-size:12px;min-height:24px}
 .btn-icon{background:none;border:none;cursor:pointer;padding:4px;border-radius:4px;transition:.15s;min-width:24px;min-height:24px;display:inline-flex;align-items:center;justify-content:center}
 .btn-icon:hover{background:rgba(255,255,255,.08);color:var(--text)}
 
 /* ── FORMS ── */
 .form-group{margin-bottom:0}
 .form-label{
-  display:block;font-size:10px;font-weight:600;font-family:var(--font-head);
+  display:block;font-size:12px;font-weight:600;font-family:var(--font-head);
   color:var(--muted);margin-bottom:5px;text-transform:uppercase;letter-spacing:.6px;
 }
 .form-input,.form-select,.form-textarea{
@@ -307,7 +408,7 @@ h1,h2,h3{font-family:var(--font-head);font-weight:700}
 table{width:100%;border-collapse:collapse;font-size:12px}
 thead tr{background:var(--surface-2);border-bottom:1px solid var(--border)}
 thead th{
-  padding:10px 14px;text-align:left;font-size:10px;font-weight:700;
+  padding:10px 14px;text-align:left;font-size:12px;font-weight:700;
   font-family:var(--font-head);color:var(--muted);
   text-transform:uppercase;letter-spacing:.6px;
   border-bottom:1px solid var(--border);
@@ -319,7 +420,7 @@ tbody tr:hover{background:rgba(45,158,255,.04)}
 tbody td{padding:9px 14px;border-bottom:1px solid var(--border-light);color:var(--text-2);vertical-align:middle}
 
 /* ── BADGES ── */
-.badge{display:inline-block;font-size:10px;font-weight:700;padding:2px 8px;border-radius:20px;font-family:var(--font-head);letter-spacing:.3px}
+.badge{display:inline-block;font-size:12px;font-weight:700;padding:2px 8px;border-radius:20px;font-family:var(--font-head);letter-spacing:.3px}
 .badge-c{background:rgba(16,223,138,.12);color:var(--green);border:1px solid rgba(16,223,138,.2)}
 .badge-nc{background:rgba(255,45,58,.12);color:var(--red);border:1px solid rgba(255,45,58,.2)}
 .badge-pct-green{background:rgba(16,223,138,.12);color:var(--green)}
@@ -327,16 +428,16 @@ tbody td{padding:9px 14px;border-bottom:1px solid var(--border-light);color:var(
 .badge-pct-red{background:rgba(255,45,58,.12);color:var(--red)}
 .badge-gray{background:rgba(255,255,255,.06);color:var(--muted)}
 .badge-blue{background:rgba(45,158,255,.12);color:var(--blue);border:1px solid rgba(45,158,255,.2)}
-.dept-badge{display:inline-block;font-size:10px;font-weight:700;padding:2px 8px;border-radius:20px;color:#fff}
+.dept-badge{display:inline-block;font-size:12px;font-weight:700;padding:2px 8px;border-radius:20px;color:#fff}
 .ref-badge{
-  font-family:var(--font-mono);font-size:10px;font-weight:700;
+  font-family:var(--font-mono);font-size:12px;font-weight:700;
   padding:2px 8px;border-radius:4px;
   background:var(--surface-3);color:var(--text-2);
   border:1px solid var(--border);
 }
 .ref-badge-blue{background:rgba(45,158,255,.1);color:var(--blue);border:1px solid rgba(45,158,255,.2)}
 .emp-code{
-  font-family:var(--font-mono);font-size:10px;font-weight:700;
+  font-family:var(--font-mono);font-size:12px;font-weight:700;
   padding:2px 8px;border-radius:4px;
   background:rgba(0,229,255,.08);color:var(--cyan);
   border:1px solid rgba(0,229,255,.15);
@@ -344,7 +445,7 @@ tbody td{padding:9px 14px;border-bottom:1px solid var(--border-light);color:var(
 
 /* ── AVATAR ── */
 .avatar{border-radius:50%;display:inline-flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-family:var(--font-head);flex-shrink:0}
-.avatar-sm{width:32px;height:32px;font-size:11px}
+.avatar-sm{width:32px;height:32px;font-size:12px}
 .avatar-md{width:42px;height:42px;font-size:14px}
 .avatar-lg{width:56px;height:56px;font-size:20px}
 
@@ -359,7 +460,7 @@ tbody td{padding:9px 14px;border-bottom:1px solid var(--border-light);color:var(
 .mp-card.expanded{border-color:var(--red);box-shadow:0 6px 24px rgba(255,45,58,.15)}
 .mp-card-head{padding:14px 16px;display:flex;gap:12px;align-items:flex-start}
 .mp-ref{
-  font-family:var(--font-mono);font-size:10px;font-weight:700;
+  font-family:var(--font-mono);font-size:12px;font-weight:700;
   color:var(--cyan);
   background:rgba(0,229,255,.1);
   padding:4px 8px;border-radius:6px;
@@ -370,13 +471,13 @@ tbody td{padding:9px 14px;border-bottom:1px solid var(--border-light);color:var(
 .mp-body{font-family:var(--font-body);background:var(--bg);color:var(--text);font-size:13px;margin:0;-webkit-font-smoothing:antialiased}
 .mp-title{font-size:13px;font-weight:700;color:var(--text);line-height:1.4}
 .mp-tags{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
-.tag{display:inline-block;font-size:10px;padding:2px 8px;border-radius:20px;font-weight:600;background:rgba(255,255,255,.06);color:var(--text-2)}
+.tag{display:inline-block;font-size:12px;padding:2px 8px;border-radius:20px;font-weight:600;background:rgba(255,255,255,.06);color:var(--text-2)}
 .tag-blue{background:rgba(45,158,255,.1);color:var(--blue)}
 .tag-violet{background:rgba(139,92,246,.1);color:var(--violet)}
 .tag-green{background:rgba(16,223,138,.1);color:var(--green)}
 .tag-red{background:rgba(255,45,58,.1);color:var(--red)}
 .mp-owners{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
-.owner-chip{font-size:10px;font-weight:700;padding:2px 8px;border-radius:20px;color:#fff;cursor:pointer;transition:.15s}
+.owner-chip{font-size:12px;font-weight:700;padding:2px 8px;border-radius:20px;color:#fff;cursor:pointer;transition:.15s}
 .owner-chip:hover{opacity:.8;transform:scale(1.05)}
 .mp-expand{display:none;background:rgba(255,255,255,.02);border-top:1px solid var(--border);padding:16px}
 .mp-expand.open{display:block}
@@ -387,7 +488,7 @@ tbody td{padding:9px 14px;border-bottom:1px solid var(--border-light);color:var(
   border-radius:10px;padding:12px;transition:.15s;
 }
 .cp-card:hover{border-color:rgba(45,158,255,.3);background:var(--surface-3)}
-.cp-ref{font-family:var(--font-mono);font-size:10px;font-weight:700;background:rgba(45,158,255,.1);color:var(--blue);padding:2px 6px;border-radius:4px}
+.cp-ref{font-family:var(--font-mono);font-size:12px;font-weight:700;background:rgba(45,158,255,.1);color:var(--blue);padding:2px 6px;border-radius:4px}
 
 /* ── MODAL ── */
 .modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.75);backdrop-filter:blur(8px);z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px}
@@ -447,7 +548,7 @@ tbody td{padding:9px 14px;border-bottom:1px solid var(--border-light);color:var(
   background:var(--surface);border-radius:8px 8px 0 0;
 }
 .sub-tab{
-  font-family:var(--font-head);font-size:10px;font-weight:600;
+  font-family:var(--font-head);font-size:12px;font-weight:600;
   padding:10px 16px;border:none;background:transparent;
   color:var(--muted);cursor:pointer;
   border-bottom:2px solid transparent;
@@ -476,7 +577,7 @@ tbody td{padding:9px 14px;border-bottom:1px solid var(--border-light);color:var(
   border-radius:8px;padding:8px 16px;text-align:center;
 }
 .hod-stat .v{font-size:20px;font-weight:900;color:var(--text);font-family:var(--font-head)}
-.hod-stat .l{font-size:10px;color:var(--muted);margin-top:2px;font-weight:600;letter-spacing:.4px;text-transform:uppercase}
+.hod-stat .l{font-size:12px;color:var(--muted);margin-top:2px;font-weight:600;letter-spacing:.4px;text-transform:uppercase}
 .hod-stat.hl{border-color:rgba(255,45,58,.3);background:rgba(255,45,58,.06)}
 .hod-stat.hl .l{color:var(--red)}
 
@@ -507,14 +608,14 @@ tbody td{padding:9px 14px;border-bottom:1px solid var(--border-light);color:var(
   border-radius:10px;padding:14px 18px;margin-bottom:16px;
 }
 .sample-banner h4{font-size:12px;font-weight:800;color:var(--blue);font-family:var(--font-head);text-transform:uppercase;letter-spacing:.6px;margin-bottom:8px}
-.sample-banner p{font-size:11px;color:var(--text-2);line-height:1.6}
+.sample-banner p{font-size:12px;color:var(--text-2);line-height:1.6}
 .sample-files{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
 .sample-link{
   display:inline-flex;align-items:center;gap:5px;
   padding:5px 12px;
   background:rgba(255,255,255,.04);
   border:1px solid rgba(45,158,255,.2);
-  border-radius:6px;font-size:11px;font-weight:700;
+  border-radius:6px;font-size:12px;font-weight:700;
   color:var(--blue);text-decoration:none;transition:.15s;
 }
 .sample-link:hover{background:rgba(45,158,255,.1);border-color:var(--blue)}
@@ -527,7 +628,7 @@ tbody td{padding:9px 14px;border-bottom:1px solid var(--border-light);color:var(
 /* ── SECTION HEAD ── */
 .section-head{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:16px}
 .section-head h2{font-family:var(--font-head);font-size:16px;font-weight:800;color:var(--text);margin:0}
-.section-head p{font-size:11px;color:var(--muted);margin-top:2px}
+.section-head p{font-size:12px;color:var(--muted);margin-top:2px}
 
 /* ── TOAST / SPINNER / MISC ── */
 #toast{position:fixed;bottom:24px;right:24px;z-index:9999;pointer-events:none}
@@ -568,7 +669,7 @@ select option{background:#1A1F30;color:#F0F4FF}
 .gap-12{gap:12px}.gap-16{gap:16px}.gap-20{gap:20px}
 .mt-8{margin-top:8px}.mt-12{margin-top:12px}.mt-16{margin-top:16px}.mt-20{margin-top:20px}
 .mb-8{margin-bottom:8px}.mb-12{margin-bottom:12px}.mb-16{margin-bottom:16px}.mb-20{margin-bottom:20px}
-.text-sm{font-size:12px}.text-xs{font-size:11px}.text-xxs{font-size:10px}
+.text-sm{font-size:var(--fs-sm)}.text-xs{font-size:var(--fs-xs)}.text-xxs{font-size:var(--fs-xs)}
 .text-muted{color:var(--muted)}.font-bold{font-weight:700}.font-black{font-weight:900;font-family:var(--font-head)}
 .truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.italic{font-style:italic}
 .hidden{display:none!important}
@@ -588,12 +689,12 @@ select option{background:#1A1F30;color:#F0F4FF}
 .rollup-bar{height:4px;border-radius:4px;background:rgba(255,255,255,.06);overflow:hidden;margin-top:4px}
 .rollup-bar-fill{height:100%;border-radius:4px;transition:.6s}
 
-.level-badge{display:inline-block;font-size:9px;font-weight:900;padding:2px 7px;border-radius:20px;font-family:var(--font-head);letter-spacing:.4px;text-transform:uppercase}
+.level-badge{display:inline-block;font-size:12px;font-weight:900;padding:2px 7px;border-radius:20px;font-family:var(--font-head);letter-spacing:.4px;text-transform:uppercase}
 .level-1{background:linear-gradient(135deg,#2D9EFF,#1A7FD4);color:#fff}
 .level-2{background:linear-gradient(135deg,#FF2D3A,#D91F2A);color:#fff}
 .level-3{background:linear-gradient(135deg,#8B5CF6,#6D28D9);color:#fff}
-.level-4{background:linear-gradient(135deg,#10DF8A,#0BB870);color:#000}
-.level-5{background:linear-gradient(135deg,#FFB020,#E09000);color:#000}
+.level-4{background:linear-gradient(135deg,#10DF8A,#0BB870);color:var(--text)}
+.level-5{background:linear-gradient(135deg,#FFB020,#E09000);color:var(--text)}
 .bs-date-picker{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .bs-date-picker select,.bs-date-picker input[type=number]{border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;background:var(--bg-3);font-family:var(--font-body);color:var(--text)}
 .bs-date-picker input[type=number]{width:58px;text-align:center}
@@ -614,11 +715,11 @@ tbody tr:hover .row-actions{opacity:1}
 .kpi-bar{height:4px;border-radius:4px;background:rgba(255,255,255,.06);overflow:hidden;margin-top:6px}
 .kpi-bar-fill{height:100%;border-radius:4px;transition:.6s}
 .info-box{background:rgba(255,45,58,.06);border:1px solid rgba(255,45,58,.2);border-left:3px solid var(--red);border-radius:var(--radius);padding:14px 18px;color:var(--text);font-size:12px}
-.info-box p{font-size:11px;color:var(--text-2);line-height:1.6}
+.info-box p{font-size:12px;color:var(--text-2);line-height:1.6}
 #logout-btn:hover{background:rgba(220,38,38,.15)!important;color:var(--red)!important;border-color:rgba(220,38,38,.3)!important}
 
 #header-meta{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:4px}
-#header-meta span{font-family:var(--font-head);font-size:11px;font-weight:600;color:var(--text-2);white-space:nowrap}
+#header-meta span{font-family:var(--font-head);font-size:12px;font-weight:600;color:var(--text-2);white-space:nowrap}
 .fy-pill{background:rgba(255,140,66,.12);color:#FF8C42!important;padding:2px 8px;border-radius:4px;border:1px solid rgba(255,140,66,.25);font-family:var(--font-mono)!important}
 #header-meta .dot{color:var(--green)!important;font-weight:700}
 
@@ -633,21 +734,21 @@ tbody tr:hover .row-actions{opacity:1}
 .ts-wrapper.focus .ts-control{background:var(--surface-2)!important;border-color:var(--blue)!important}
 .ts-control{background:#0f1a2e;border:1px solid #1e3a5f;color:#e2e8f0;border-radius:6px;font-size:12px;min-height:32px;padding:4px 8px;box-shadow:none}
 .ts-control input{color:#e2e8f0;background:transparent;font-size:12px}
-.ts-control input::placeholder{color:#64748b}
+.ts-control input::placeholder{color:var(--muted)}
 .ts-dropdown{background:#0f1a2e;border:1px solid #1e3a5f;color:#e2e8f0;font-size:12px;z-index:9999;box-shadow:0 8px 24px rgba(0,0,0,.4)}
 .ts-dropdown .option{padding:7px 12px;color:#cbd5e1}
 .ts-dropdown .option:hover{background:rgba(237,28,36,.1);color:#fff}
 .ts-dropdown .option.active{background:rgba(237,28,36,.15);color:#fff}
-.ts-dropdown .option.selected{background:rgba(237,28,36,.2);color:#ED1C24}
+.ts-dropdown .option.selected{background:rgba(237,28,36,.2);color:var(--red)}
 .ts-dropdown-content{max-height:220px;overflow-y:auto}
-.ts-dropdown .no-results{color:#64748b;padding:8px 12px}
+.ts-dropdown .no-results{color:var(--muted);padding:8px 12px}
 </style>
 </head>
 <body>
 
 <div id="header">
   <div id="header-top">
-    <div class="logo"><span style="font-family:var(--font-head);font-size:17px;font-weight:900;letter-spacing:-.3px">SIPRADI TRADING PVT. LTD.</span><span style="font-size:10px;font-weight:600;color:var(--muted);margin-left:10px;font-family:var(--font-head);letter-spacing:1px;text-transform:uppercase">MPCP Management System</span></div>
+    <div class="logo"><span style="font-family:var(--font-head);font-size:17px;font-weight:900;letter-spacing:-.3px">SIPRADI TRADING PVT. LTD.</span><span style="font-size:12px;font-weight:600;color:var(--muted);margin-left:10px;font-family:var(--font-head);letter-spacing:1px;text-transform:uppercase">MPCP Management System</span></div>
     <div>
       <div id="header-meta" style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
         <span id="hdr-emps">— members</span>
@@ -664,7 +765,7 @@ tbody tr:hover .row-actions{opacity:1}
       <button class="hbtn" onclick="switchFY()">⇄ Switch FY</button>
     </div>
   </div>
-  <div style="display:flex;align-items:center;justify-content:space-between;background:transparent">
+  <div id="nav-row" style="display:flex;align-items:center;justify-content:space-between;background:transparent">
   <div id="nav">
     <button class="nav-tab active" onclick="switchTab('dashboard')">&#128202; Dashboard</button>
     <button class="nav-tab" onclick="switchTab('team')">&#128101; Team</button>
@@ -695,7 +796,7 @@ tbody tr:hover .row-actions{opacity:1}
         <button class="btn btn-ghost btn-sm" onclick="setTeamView('cards')">⊞ Cards</button>
         <button class="btn btn-ghost btn-sm" onclick="setTeamView('org')">⑂ Org Chart</button>
         <button class="btn btn-ghost btn-sm" id="emp-bulk-toggle" onclick="toggleEmpBulk()" style="display:none">☑ Select</button>
-        <button class="btn btn-sm" id="emp-bulk-delete-btn" onclick="bulkDeleteEmps()" style="display:none;background:#fee2e2;color:#b91c1c">🗑 Delete Selected (<span id="emp-bulk-count">0</span>)</button>
+        <button class="btn btn-sm" id="emp-bulk-delete-btn" onclick="bulkDeleteEmps()" style="display:none;background:var(--tint-red);color:var(--red)">🗑 Delete Selected (<span id="emp-bulk-count">0</span>)</button>
         <button class="btn btn-primary btn-sm" onclick="openEmpForm()">+ Add Member</button>
       </div>
     </div>
@@ -1112,15 +1213,15 @@ function renderCascadeMPCP() {
       html += '<div class="card">';
       html += '<div class="card-head" style="background:linear-gradient(135deg,#1d4ed808,#15803d08);border-left:4px solid #15803d">';
       html += '<div style="display:flex;align-items:center;gap:10px;flex:1">';
-      html += '<span style="background:#15803d;color:#fff;padding:2px 8px;border-radius:4px;font-size:10px;font-weight:700">AUTO MP</span>';
-      html += '<span style="font-family:monospace;font-size:12px;font-weight:700;color:#15803d">' + esc(mp.ref) + '</span>';
+      html += '<span style="background:#15803d;color:#fff;padding:2px 8px;border-radius:4px;font-size:12px;font-weight:700">AUTO MP</span>';
+      html += '<span style="font-family:monospace;font-size:12px;font-weight:700;color:var(--green)">' + esc(mp.ref) + '</span>';
       html += '<span style="font-weight:700;flex:1">' + esc(mp.title) + '</span>';
       if(owner) html += '<div class="avatar avatar-sm" style="background:' + dc(owner.dept) + '">' + av(owner.name) + '</div>'
-        + '<div><p style="font-size:11px;font-weight:700">' + esc(owner.name) + '</p>'
+        + '<div><p style="font-size:12px;font-weight:700">' + esc(owner.name) + '</p>'
         + '<p class="text-xxs text-muted">' + esc(owner.emp_code||'') + ' · L' + owner.level + '</p></div>';
       html += '</div></div>';
       if(src) {
-        html += '<div style="padding:8px 16px;background:#f0f9ff;border-bottom:1px solid var(--border);font-size:11px;color:#1d4ed8">';
+        html += '<div style="padding:8px 16px;background:var(--tint-blue);border-bottom:1px solid var(--border);font-size:12px;color:var(--blue)">';
         html += '&#128279; Cascaded from <strong>' + esc(src.superior_name||'') + '</strong> (' + esc(src.superior_code||'') + ')';
         html += '</div>';
       }
@@ -1130,7 +1231,7 @@ function renderCascadeMPCP() {
         html += '<thead><tr style="background:#0a1628;color:#fff"><th style="padding:6px 10px;text-align:left">CP Ref</th><th style="padding:6px 10px;text-align:left">Checking Point</th><th style="padding:6px 10px">Target</th><th style="padding:6px 10px">Freq</th></tr></thead><tbody>';
         mp.cps.forEach((cp,i) => {
           html += '<tr style="background:' + (i%2?'#f8fafc':'#fff') + '">';
-          html += '<td style="padding:6px 10px;font-family:monospace;color:#1d4ed8;font-weight:700">' + esc(cp.ref) + '</td>';
+          html += '<td style="padding:6px 10px;font-family:monospace;color:var(--blue);font-weight:700">' + esc(cp.ref) + '</td>';
           html += '<td style="padding:6px 10px">' + esc(cp.title) + '</td>';
           html += '<td style="padding:6px 10px;text-align:center">' + esc(cp.target||'—') + '</td>';
           html += '<td style="padding:6px 10px;text-align:center">' + esc(cp.freq||'Monthly') + '</td>';
@@ -1187,7 +1288,7 @@ function addReportExportBar(fy){
   if(!bar)return
   bar.innerHTML=`
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 0 4px">
-    <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.5px">Export:</span>
+    <span style="font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.5px">Export:</span>
     <button class="btn btn-ghost btn-sm" onclick="exportXL('/api/export/compliance_excel?fy=${fy}')">&#128196; Compliance Excel</button>
     <button class="btn btn-ghost btn-sm" onclick="exportXL('/api/export/team_mpcp_excel?fy=${fy}')">&#128196; Team MPCP Book</button>
     <button class="btn btn-ghost btn-sm" onclick="exportXL('/api/export/sector_summary_excel?fy=${fy}')">&#128196; Sector Summary</button>
@@ -1366,7 +1467,7 @@ function renderHODRollup(data){
     html += '<span class="ref-badge">'+esc(mp.ref)+'</span>'
     html += '<span style="font-weight:700;font-size:13px;flex:1">'+esc(mp.title)+'</span>'
     if(pct!=null) html += '<span style="font-weight:900;color:'+pc(pct)+'">'+pct+'%</span>'
-    if(mp.cascade_count) html += '<span class="badge" style="background:#d97706;color:#fff;font-size:9px">'+mp.cascade_count+' delegated</span>'
+    if(mp.cascade_count) html += '<span class="badge" style="background:#d97706;color:#fff;font-size:12px">'+mp.cascade_count+' delegated</span>'
     html += '</div>'
     // Delegations
     if(mp.delegations && mp.delegations.length){
@@ -1376,30 +1477,30 @@ function renderHODRollup(data){
         const dpct = dp.score_pct
         html += '<div style="background:var(--bg-2);border-radius:8px;padding:10px;border:1px solid var(--border)">'
         html += '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">'
-        html += '<div class="avatar avatar-sm" style="background:var(--accent)20;color:var(--accent);font-size:9px;font-weight:900">'+av(d.sub_name)+'</div>'
-        html += '<div><p style="font-size:11px;font-weight:700">'+esc(d.sub_name)+'</p>'
-        html += '<p style="font-size:9px;color:var(--muted)">'+esc(d.sub_code)+'</p></div>'
+        html += '<div class="avatar avatar-sm" style="background:var(--accent)20;color:var(--accent);font-size:12px;font-weight:900">'+av(d.sub_name)+'</div>'
+        html += '<div><p style="font-size:12px;font-weight:700">'+esc(d.sub_name)+'</p>'
+        html += '<p style="font-size:12px;color:var(--muted)">'+esc(d.sub_code)+'</p></div>'
         if(dpct!=null) html += '<span style="margin-left:auto;font-weight:900;font-size:13px;color:'+pc(dpct)+'">'+dpct+'%</span>'
         html += '</div>'
-        html += '<div style="font-size:10px;color:var(--muted)">'
-        html += '<span class="ref-badge ref-badge-blue" style="font-size:8px">'+esc(d.sub_mp_ref)+'</span> '
+        html += '<div style="font-size:12px;color:var(--muted)">'
+        html += '<span class="ref-badge ref-badge-blue" style="font-size:12px">'+esc(d.sub_mp_ref)+'</span> '
         html += esc(d.sub_mp_title||'')
         if(d.sub_cp_count) html += ' <span style="color:var(--muted)">· '+d.sub_cp_count+' CPs</span>'
         html += '</div>'
         if(dp.total){
           html += '<div class="kpi-bar mt-6"><div class="kpi-bar-fill" style="width:'+Math.min(dpct||0,100)+'%;background:'+pc(dpct)+'"></div></div>'
-          html += '<div style="font-size:9px;margin-top:3px;display:flex;gap:6px">'
+          html += '<div style="font-size:12px;margin-top:3px;display:flex;gap:6px">'
           html += '<span style="color:var(--green)">✓'+dp.compliant+'</span>'
           html += '<span style="color:var(--red)">✗'+dp.non_compliant+'</span>'
           html += '<span style="color:var(--muted)">/'+dp.total+'</span></div>'
         } else {
-          html += '<p style="font-size:9px;color:var(--muted);margin-top:4px">No perf data yet</p>'
+          html += '<p style="font-size:12px;color:var(--muted);margin-top:4px">No perf data yet</p>'
         }
         html += '</div>'
       })
       html += '</div>'
     } else {
-      html += '<p style="font-size:11px;color:var(--muted);font-style:italic">No delegations set for this MP. In MPCP Creator, set "Delegate to" on CPs under this MP.</p>'
+      html += '<p style="font-size:12px;color:var(--muted);font-style:italic">No delegations set for this MP. In MPCP Creator, set "Delegate to" on CPs under this MP.</p>'
     }
     html += '</div>'
   })
@@ -1476,7 +1577,7 @@ function renderTeam() {
                 <input type="file" accept="image/*" style="display:none" onchange="uploadEmpPhoto('${emp.id}',this.files[0])">
               </label>
               ${S.photos&&S.photos[emp.id]
-                ? `<button onclick="deleteEmpPhoto('${emp.id}')" title="Remove photo" style="width:20px;height:20px;background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;border-radius:5px;cursor:pointer;font-size:11px;font-weight:700;padding:0">✕</button>`
+                ? `<button onclick="deleteEmpPhoto('${emp.id}')" title="Remove photo" style="width:20px;height:20px;background:var(--tint-red);color:var(--red);border:1px solid #fecaca;border-radius:5px;cursor:pointer;font-size:12px;font-weight:700;padding:0">✕</button>`
                 : ''}
             </div>
           </div>
@@ -1497,8 +1598,8 @@ function renderTeam() {
           <input type="checkbox" class="emp-bulk-cb" value="${emp.id}" onchange="updateEmpBulkCount()" style="display:none;width:16px;height:16px;margin-right:4px;cursor:pointer">
           <button class="btn btn-ghost btn-sm flex-1" onclick="openEmpForm('${emp.id}')">Edit</button>
           <button class="btn btn-ghost btn-sm flex-1" onclick="openProfile('${emp.id}')">Profile</button>
-          <button class="btn btn-sm" style="background:#EFF6FF;color:#1D4ED8" onclick="openEmpTrendChart('${emp.emp_code}','${emp.name}')">📈 Trend</button>
-          <button class="btn btn-sm emp-single-del" style="background:#fee2e2;color:#b91c1c" onclick="delEmp('${emp.id}')">Del</button>
+          <button class="btn btn-sm" style="background:var(--tint-blue);color:var(--blue)" onclick="openEmpTrendChart('${emp.emp_code}','${emp.name}')">📈 Trend</button>
+          <button class="btn btn-sm emp-single-del" style="background:var(--tint-red);color:var(--red)" onclick="delEmp('${emp.id}')">Del</button>
         </div>
       </div>`
     })
@@ -1514,12 +1615,12 @@ function renderOrgChart() {
     const myMPs = S.mps.filter(m=>(m.owner_ids||[]).includes(emp.id)).length
     return `<div style="display:flex;flex-direction:column;align-items:center">
       <button onclick="openProfile('${emp.id}')"
-        style="display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 14px;border:2px solid ${dc(emp.dept)}40;border-radius:12px;background:#fff;cursor:pointer;min-width:120px;max-width:148px;transition:.2s"
+        style="display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 14px;border:2px solid ${dc(emp.dept)}40;border-radius:12px;background:var(--surface-2);cursor:pointer;min-width:120px;max-width:148px;transition:.2s"
         onmouseover="this.style.boxShadow='0 4px 16px rgba(0,0,0,.1)'" onmouseout="this.style.boxShadow=''">
         <div class="avatar avatar-sm" style="background:${dc(emp.dept)}">${av(emp.name)}</div>
-        <div style="font-size:11px;font-weight:700;text-align:center;line-height:1.3">${esc(emp.name.split(' ')[0])}</div>
+        <div style="font-size:12px;font-weight:700;text-align:center;line-height:1.3">${esc(emp.name.split(' ')[0])}</div>
         <div class="text-xxs text-muted">${esc(emp.dept)}</div>
-        <div class="emp-code" style="font-size:9px">${esc(emp.emp_code||'')}</div>
+        <div class="emp-code" style="font-size:12px">${esc(emp.emp_code||'')}</div>
         ${myMPs?`<span class="badge badge-blue text-xxs">${myMPs} MPs</span>`:''}
       </button>
       ${reports.length?`<div style="width:2px;height:16px;background:var(--border)"></div>
@@ -1661,13 +1762,13 @@ function openProfile(id, e) {
         <div class="stat-box" style="padding:10px 16px"><div class="val" style="color:var(--blue)">${myMPs.length}</div><div class="lbl">MPs</div></div>
         <div class="stat-box" style="padding:10px 16px"><div class="val" style="color:var(--violet)">${myCPs.length}</div><div class="lbl">CPs</div></div>
         <div style="display:flex;flex-direction:column;gap:5px;justify-content:center;margin-left:8px">
-          `+`<button class="btn btn-ghost btn-sm" style="font-size:10px;white-space:nowrap" onclick="exportOpen('/api/export/employee_mpcp_html/${id}')">&#128438; PDF Print</button>`
-          +`<button class="btn btn-ghost btn-sm" style="font-size:10px;white-space:nowrap" onclick="exportXL('/api/export/employee_mpcp_excel/${id}')">&#128196; Excel</button>`+`
+          `+`<button class="btn btn-ghost btn-sm" style="font-size:12px;white-space:nowrap" onclick="exportOpen('/api/export/employee_mpcp_html/${id}')">&#128438; PDF Print</button>`
+          +`<button class="btn btn-ghost btn-sm" style="font-size:12px;white-space:nowrap" onclick="exportXL('/api/export/employee_mpcp_excel/${id}')">&#128196; Excel</button>`+`
         </div>
       </div>
     </div>
     ${reports.length?`<p class="text-xxs text-muted font-bold" style="text-transform:uppercase;margin-bottom:8px">Direct Reports (${reports.length})</p>
-    <div class="flex gap-8 mb-16" style="flex-wrap:wrap">${reports.map(r=>`<div class="flex gap-8 items-center" style="background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:6px 12px">
+    <div class="flex gap-8 mb-16" style="flex-wrap:wrap">${reports.map(r=>`<div class="flex gap-8 items-center" style="background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:6px 12px">
       <div class="avatar avatar-sm" style="background:${dc(r.dept)}">${av(r.name)}</div>
       <div><p class="text-xs font-bold">${esc(r.name.split(' ')[0])}</p><p class="text-xxs text-muted">${esc(r.emp_code||'')}</p></div>
     </div>`).join('')}</div>`:''}
@@ -1803,11 +1904,11 @@ function renderMPs() {
   </div>
   <div class="mb-16"><div class="search-wrap"><span class="search-icon">🔍</span>
     <input class="form-input" id="mp-search" placeholder="Search MPs…" oninput="filterMPs()"></div></div>
-  <div id="mp-bulk-bar" style="display:none;align-items:center;gap:10px;margin-bottom:12px;background:#fff3cd;border:1.5px solid #fcd34d;border-radius:10px;padding:10px 14px">
+  <div id="mp-bulk-bar" style="display:none;align-items:center;gap:10px;margin-bottom:12px;background:var(--tint-amber);border:1.5px solid #fcd34d;border-radius:10px;padding:10px 14px">
     <input type="checkbox" id="mp-select-all" onchange="toggleAllMPs(this.checked)" style="width:16px;height:16px;cursor:pointer">
     <span style="font-size:12px;font-weight:700">Select All</span>
-    <span id="mp-bulk-count-label" style="font-size:12px;color:#92400e;font-weight:700;margin-left:8px"></span>
-    <button class="btn btn-sm" onclick="bulkDeleteMPs()" style="margin-left:auto;background:#fee2e2;color:#b91c1c">🗑 Delete Selected</button>
+    <span id="mp-bulk-count-label" style="font-size:12px;color:var(--amber);font-weight:700;margin-left:8px"></span>
+    <button class="btn btn-sm" onclick="bulkDeleteMPs()" style="margin-left:auto;background:var(--tint-red);color:var(--red)">🗑 Delete Selected</button>
     <button class="btn btn-ghost btn-sm" onclick="toggleMPBulk(false)">Cancel</button>
   </div>
   <div id="mp-list">`
@@ -1818,7 +1919,7 @@ function renderMPs() {
     html += `<div class="card mb-12" style="padding:14px 16px" data-s="${esc(mp.ref)} ${esc(mp.title)}">
       <div class="flex gap-12 items-start">
         <div style="text-align:center;min-width:68px">
-          <span class="ref-badge" style="display:block;font-size:11px;font-weight:900">${esc(mp.ref)}</span>
+          <span class="ref-badge" style="display:block;font-size:12px;font-weight:900">${esc(mp.ref)}</span>
           <div style="font-size:18px;font-weight:900;color:${pc(f.score_pct)};font-family:'Syne',sans-serif;margin-top:4px" title="${esc(subNote(f))}">${f.score_pct!=null?f.score_pct+'%':'—'}</div>
           <div class="text-xxs text-muted">FY ${esc(S.currentFY)}</div>
         </div>
@@ -1827,16 +1928,16 @@ function renderMPs() {
           <div class="flex gap-4 mt-8" style="flex-wrap:wrap">
             <span class="badge badge-gray">${esc(mp.freq)}</span>
             <span class="badge badge-blue">⌖ ${esc(mp.target)}</span>
-            <span class="badge" style="background:#ede9fe;color:#5b21b6">${cpCount} CPs</span>
+            <span class="badge" style="background:var(--tint-violet);color:var(--violet)">${cpCount} CPs</span>
             ${mp.kpi_total>0?`<span class="badge badge-gray" title="Counts typed on the MP master. They are not the MP's score: that comes from the scored results.">KPI baseline: ${mp.kpi_c}C / ${mp.kpi_nc}NC of ${mp.kpi_total.toLocaleString()}</span>`:''}
           </div>
-          <div class="mp-owners mt-8">${owners.map(o=>`<span class="owner-chip" style="background:${dc(o.dept)}">${o.name.split(' ')[0]}<span style="font-size:9px;opacity:.7;margin-left:3px">(${o.emp_code||''})</span></span>`).join('')}
+          <div class="mp-owners mt-8">${owners.map(o=>`<span class="owner-chip" style="background:${dc(o.dept)}">${o.name.split(' ')[0]}<span style="font-size:12px;opacity:.7;margin-left:3px">(${o.emp_code||''})</span></span>`).join('')}
           ${owners.length===0?'<span class="text-xs text-muted italic">No owners assigned</span>':''}</div>
         </div>
         <div class="flex gap-6" style="align-items:center">
           <input type="checkbox" class="mp-bulk-cb" value="${mp.id}" onchange="updateMPBulkCount()" style="display:none;width:16px;height:16px;cursor:pointer">
           <button class="btn btn-ghost btn-sm" onclick="openMPForm('${mp.id}')">Edit</button>
-          <button class="btn btn-sm mp-single-del" style="background:#fee2e2;color:#b91c1c" onclick="delMP('${mp.id}')">Del</button>
+          <button class="btn btn-sm mp-single-del" style="background:var(--tint-red);color:var(--red)" onclick="delMP('${mp.id}')">Del</button>
         </div>
       </div>
     </div>`
@@ -1873,13 +1974,13 @@ function renderUserBadge() {
   b.innerHTML =
     '<div style="display:flex;align-items:center;gap:8px">'
     + (isMaster
-        ? '<select id="dept-switcher" onchange="switchDept(this.value)" style="font-size:11px;padding:4px 10px;height:30px;width:180px;background:#1A1F30;color:#F0F4FF;border:1px solid rgba(45,158,255,.3);border-radius:6px;font-family:var(--font-body);outline:none;cursor:pointer;transition:all .2s;appearance:none;-webkit-appearance:none;background-image:url(\'data:image/svg+xml,<svg xmlns=\\\'http://www.w3.org/2000/svg\\\' width=\\\'10\\\' height=\\\'6\\\' viewBox=\\\'0 0 10 6\\\'><path d=\\\'M0 0l5 6 5-6z\\\' fill=\\\'%232D9EFF\\\'/></svg>\');background-repeat:no-repeat;background-position:right 8px center"><option value="" style="background:#1A1F30;color:#F0F4FF">All Departments</option></select>'
-        : '<div style="background:rgba(255,45,58,.1);border-radius:6px;padding:4px 10px;font-size:10px;color:#FF6B74;font-weight:700;font-family:var(--font-head);letter-spacing:.4px;border:1px solid rgba(255,45,58,.25);text-transform:uppercase">&#127970; '+esc(deptLabel)+'</div>')
+        ? '<select id="dept-switcher" onchange="switchDept(this.value)" style="font-size:12px;padding:4px 10px;height:30px;width:180px;background:#1A1F30;color:#F0F4FF;border:1px solid rgba(45,158,255,.3);border-radius:6px;font-family:var(--font-body);outline:none;cursor:pointer;transition:all .2s;appearance:none;-webkit-appearance:none;background-image:url(\'data:image/svg+xml,<svg xmlns=\\\'http://www.w3.org/2000/svg\\\' width=\\\'10\\\' height=\\\'6\\\' viewBox=\\\'0 0 10 6\\\'><path d=\\\'M0 0l5 6 5-6z\\\' fill=\\\'%232D9EFF\\\'/></svg>\');background-repeat:no-repeat;background-position:right 8px center"><option value="" style="background:#1A1F30;color:#F0F4FF">All Departments</option></select>'
+        : '<div style="background:rgba(255,45,58,.1);border-radius:6px;padding:4px 10px;font-size:12px;color:#FF6B74;font-weight:700;font-family:var(--font-head);letter-spacing:.4px;border:1px solid rgba(255,45,58,.25);text-transform:uppercase">&#127970; '+esc(deptLabel)+'</div>')
     + '<div style="display:flex;align-items:center;gap:8px;background:rgba(255,255,255,.05);border-radius:6px;padding:3px 10px 3px 4px;border:1px solid rgba(255,255,255,.08);transition:border-color .2s" onmouseover="this.style.borderColor=\'rgba(45,158,255,.3)\'" onmouseout="this.style.borderColor=\'rgba(255,255,255,.08)\'">'
-    + '<div style="width:28px;height:28px;border-radius:50%;background:linear-gradient(135deg,#FF2D3A,#FF6B3D);color:#fff;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:800;flex-shrink:0;font-family:var(--font-head);box-shadow:0 0 10px rgba(255,45,58,.4)">'+initials+'</div>'
+    + '<div style="width:28px;height:28px;border-radius:50%;background:linear-gradient(135deg,#FF2D3A,#FF6B3D);color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;flex-shrink:0;font-family:var(--font-head);box-shadow:0 0 10px rgba(255,45,58,.4)">'+initials+'</div>'
     + '<div style="line-height:1.3">'
-    + '<div style="font-size:11px;font-weight:700;color:#F0F4FF;font-family:var(--font-head)">'+esc(u.full_name||u.username)+'</div>'
-    + '<div style="font-size:9px;color:#FF6B74;text-transform:uppercase;letter-spacing:.5px;font-weight:700;font-family:var(--font-head)">'+esc((u.role||'').replace(/_/g,' '))+'</div>'
+    + '<div style="font-size:12px;font-weight:700;color:#F0F4FF;font-family:var(--font-head)">'+esc(u.full_name||u.username)+'</div>'
+    + '<div style="font-size:12px;color:#FF6B74;text-transform:uppercase;letter-spacing:.5px;font-weight:700;font-family:var(--font-head)">'+esc((u.role||'').replace(/_/g,' '))+'</div>'
     + '</div></div>'
     + (canAdmin() ? '<a href="/admin" target="_blank" title="User Management" style="display:flex;align-items:center;justify-content:center;width:30px;height:30px;background:rgba(255,255,255,.05);border-radius:6px;color:#B8C4E0;font-size:14px;text-decoration:none;border:1px solid rgba(255,255,255,.08);flex-shrink:0;transition:all .2s" onmouseover="this.style.borderColor=\'rgba(45,158,255,.4)\';this.style.color=\'#2D9EFF\'" onmouseout="this.style.borderColor=\'rgba(255,255,255,.08)\';this.style.color=\'#B8C4E0\'">&#128101;</a>' : '')
     + '<a href="/login" id="logout-btn" onclick="doLogout();return false" title="Sign Out" style="display:flex;align-items:center;justify-content:center;width:30px;height:30px;background:rgba(255,45,58,.08);border-radius:6px;color:#FF6B74;font-size:14px;text-decoration:none;border:1px solid rgba(255,45,58,.2);flex-shrink:0;transition:all .2s" onmouseover="this.style.background=\'rgba(255,45,58,.2)\';this.style.borderColor=\'rgba(255,45,58,.5)\'" onmouseout="this.style.background=\'rgba(255,45,58,.08)\';this.style.borderColor=\'rgba(255,45,58,.2)\'">&#128682;</a>'
@@ -1924,7 +2025,7 @@ function showDeptPickerOverlay() {
     inner.innerHTML = '<div style="text-align:center;margin-bottom:24px">'
       + '<div style="width:52px;height:52px;background:linear-gradient(135deg,#FF2D3A,#FF6B3D);border-radius:12px;display:flex;align-items:center;justify-content:center;margin:0 auto 12px;font-size:24px;box-shadow:0 8px 20px rgba(255,45,58,.35)">&#127970;</div>'
       + '<h2 style="font-family:var(--font-head);font-size:17px;font-weight:800;color:#F0F4FF;margin-bottom:6px">Select Department</h2>'
-      + '<p style="color:#6B7A9F;font-size:12px">Choose a department to view its dashboard</p>'
+      + '<p style="color:var(--muted);font-size:12px">Choose a department to view its dashboard</p>'
       + '</div>'
     var list = document.createElement('div')
     list.style.cssText = 'max-height:400px;overflow-y:auto;display:flex;flex-direction:column;gap:6px'
@@ -2045,7 +2146,7 @@ function openMPForm(id){
     <div class="form-group"><label class="form-label">Managing Point Title</label><input class="form-input" id="mf-title" value="${esc(mp?.title||'')}" placeholder="Objective description…"></div>
     <div class="form-group"><label class="form-label">Target / SLA</label><input class="form-input" id="mf-target" value="${esc(mp?.target||'')}" placeholder="e.g. 3 Days, 24 Hours, 100%"></div>
     <div class="form-group"><label class="form-label">Responsible Owners</label>${buildOwnerPicker('mf-owners',mp?.owner_ids||[])}</div>
-    <p style="font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);border-top:1px dashed var(--border);padding-top:14px;margin-top:4px">KPI / Compliance Figures</p>
+    <p style="font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);border-top:1px dashed var(--border);padding-top:14px;margin-top:4px">KPI / Compliance Figures</p>
     <div class="form-grid-3 mt-8">
       <div class="form-group"><label class="form-label">Total</label><input class="form-input" type="number" id="mf-total" value="${mp?.kpi_total||0}"></div>
       <div class="form-group"><label class="form-label">Compliant (C)</label><input class="form-input" type="number" id="mf-c" value="${mp?.kpi_c||0}"></div>
@@ -2096,11 +2197,11 @@ function renderCPs() {
       <option value="">All MPs</option>${S.mps.map(m=>`<option value="${m.id}">${esc(m.ref)}</option>`).join('')}
     </select>
   </div>
-  <div id="cp-bulk-bar" style="display:none;align-items:center;gap:10px;margin-bottom:12px;background:#fff3cd;border:1.5px solid #fcd34d;border-radius:10px;padding:10px 14px">
+  <div id="cp-bulk-bar" style="display:none;align-items:center;gap:10px;margin-bottom:12px;background:var(--tint-amber);border:1.5px solid #fcd34d;border-radius:10px;padding:10px 14px">
     <input type="checkbox" id="cp-select-all" onchange="toggleAllCPs(this.checked)" style="width:16px;height:16px;cursor:pointer">
     <span style="font-size:12px;font-weight:700">Select All Visible</span>
-    <span id="cp-bulk-count-label" style="font-size:12px;color:#92400e;font-weight:700;margin-left:8px"></span>
-    <button class="btn btn-sm" onclick="bulkDeleteCPs()" style="margin-left:auto;background:#fee2e2;color:#b91c1c">🗑 Delete Selected</button>
+    <span id="cp-bulk-count-label" style="font-size:12px;color:var(--amber);font-weight:700;margin-left:8px"></span>
+    <button class="btn btn-sm" onclick="bulkDeleteCPs()" style="margin-left:auto;background:var(--tint-red);color:var(--red)">🗑 Delete Selected</button>
     <button class="btn btn-ghost btn-sm" onclick="toggleCPBulk(false)">Cancel</button>
   </div>
   <div class="tbl-wrap"><table>
@@ -2113,11 +2214,11 @@ function renderCPs() {
       <td><input type="checkbox" class="cp-bulk-cb" value="${cp.id}" onchange="updateCPBulkCount()" style="display:none;width:16px;height:16px;cursor:pointer"></td>
       <td><span class="ref-badge ref-badge-blue">${esc(cp.ref)}</span></td>
       <td style="max-width:240px"><p class="font-bold text-sm" style="line-height:1.4">${esc(cp.title)}</p></td>
-      <td>${mp?`<span class="ref-badge">${esc(mp.ref)}</span>`:'<span style="color:var(--red);font-size:10px">Unlinked</span>'}</td>
+      <td>${mp?`<span class="ref-badge">${esc(mp.ref)}</span>`:'<span style="color:var(--red);font-size:12px">Unlinked</span>'}</td>
       <td class="text-xs">${scoringRuleHtml(cp)}</td>
       <td class="text-muted text-xs">${cp.weight!=null?cp.weight:'<span title="No weight set: the CPs under this MP share their MP equally (policy 3.4)">equal share</span>'}</td>
       <td class="text-muted">${esc(cp.freq)}</td>
-      <td>${cp.source?`<span class="badge" style="background:#d1fae5;color:#065f46">${esc(cp.source)}</span>`:''}</td>
+      <td>${cp.source?`<span class="badge" style="background:var(--tint-green);color:var(--green)">${esc(cp.source)}</span>`:''}</td>
       <td>${owners.map(o=>`<span class="owner-chip" style="background:${dc(o.dept)}">${o.name.split(' ')[0]}</span>`).join('')}</td>
       <td><div class="row-actions">
         <button class="btn-icon" onclick="openCPForm('${cp.id}')">✏</button>
@@ -2233,7 +2334,7 @@ function renderRoles(){
         <div class="flex gap-8 items-center"><span class="color-swatch" style="background:${r.color}"></span><span class="ref-badge">${esc(r.code)}</span></div>
         <div class="flex gap-6">
           <button class="btn btn-ghost btn-sm" onclick="openRoleForm('${r.id}')">Edit</button>
-          <button class="btn btn-sm" style="background:#fee2e2;color:#b91c1c" onclick="delRole('${r.id}')">Del</button>
+          <button class="btn btn-sm" style="background:var(--tint-red);color:var(--red)" onclick="delRole('${r.id}')">Del</button>
         </div>
       </div>
       <p class="font-black" style="font-size:14px">${esc(r.name)}</p>
@@ -2296,7 +2397,7 @@ function renderLinks(){
           <div class="flex gap-8 mt-4"><span class="emp-code">${esc(emp.emp_code||'')}</span><span class="text-xs text-muted">${esc(emp.dept)}</span></div>
         </div>
         <button class="btn btn-ghost btn-sm" onclick="openLinkForm('${emp.id}')">Edit</button>
-        <button class="btn btn-sm" style="background:#fee2e2;color:#b91c1c" onclick="removeLink('${emp.id}')">Remove</button>
+        <button class="btn btn-sm" style="background:var(--tint-red);color:var(--red)" onclick="removeLink('${emp.id}')">Remove</button>
       </div>
       <div class="grid-3 text-xs">
         <div><p class="text-xxs text-muted font-bold" style="text-transform:uppercase;margin-bottom:6px">Roles</p>
@@ -2518,7 +2619,7 @@ async function dsRenderBatch(b){
     ef.months_held.forEach(m=>{ html+='<label class="text-sm"><input type="checkbox" '+(manage?'':'disabled')+' onchange="dsDecide([{record_key:\''+esc(m)+'\',kind:\'reviewed_month\',value:this.checked}])" aria-label="Apply changes to '+esc(m)+'"> Apply the changes to '+esc(m)+'</label><br>' })
     html+='</div>'
   }
-  if(blocks.length) html+='<div class="info-box" style="border-color:var(--red);background:#fef2f2"><p><strong>Blocks commit:</strong></p><ul>'+blocks.map(x=>'<li>'+esc(x.detail||x.code)+'</li>').join('')+'</ul></div>'
+  if(blocks.length) html+='<div class="info-box" style="border-color:var(--red);background:var(--tint-red)"><p><strong>Blocks commit:</strong></p><ul>'+blocks.map(x=>'<li>'+esc(x.detail||x.code)+'</li>').join('')+'</ul></div>'
   if(open && (skipped.length || drop)){
     html+='<div class="info-box"><p><strong>Needs your decision</strong></p>'
     if(drop){ const f=(b.summary.file_findings||[]).find(x=>x.code==='row_drop')||{}
@@ -2732,7 +2833,7 @@ function renderBulkDelete() {
   S.cache.forEach(c=>{ cacheMap[c.fy]=c })
 
   let html = `
-  <div class="info-box mb-16" style="border-color:#fcd34d;background:#fffbeb">
+  <div class="info-box mb-16" style="border-color:#fcd34d;background:var(--tint-amber)">
     <p>⚠️ <strong>Bulk Delete removes performance records permanently.</strong>
     MPs and CPs are master data and are NOT affected — only monthly performance entries are deleted.
     Locked FYs cannot be modified. Always export a backup before deleting.</p>
@@ -2756,11 +2857,11 @@ function renderBulkDelete() {
       <td class="font-bold">${fy}</td>
       <td><span class="font-black" style="color:${col}">${cnt}</span> records</td>
       <td>${locked
-        ? '<span class="badge" style="background:#fef3c7;color:#92400e">🔒 Locked</span>'
+        ? '<span class="badge" style="background:var(--tint-amber);color:var(--amber)">🔒 Locked</span>'
         : '<span class="badge badge-c">Unlocked</span>'}</td>
       <td><div style="display:flex;gap:6px">
-        <a href="/api/perf/export?fy=${encodeURIComponent(fy)}" class="btn btn-ghost btn-sm" style="font-size:10px">⬇ Export</a>
-        ${locked ? '' : `<button class="btn btn-sm" style="background:#fee2e2;color:#b91c1c;font-size:10px"
+        <a href="/api/perf/export?fy=${encodeURIComponent(fy)}" class="btn btn-ghost btn-sm" style="font-size:12px">⬇ Export</a>
+        ${locked ? '' : `<button class="btn btn-sm" style="background:var(--tint-red);color:var(--red);font-size:12px"
           onclick="wipeEntireFY('${fy}',${cnt})">🗑 Wipe FY</button>`}
       </div></td>
     </tr>`
@@ -2798,13 +2899,13 @@ function renderBulkDelete() {
               <option value="">All CPs</option>${cpOpts}
             </select></div>
         </div>
-        <div id="bd-preview-box" style="border:1.5px solid var(--border);border-radius:10px;padding:14px;background:#f8fafc;margin-bottom:14px;min-height:60px">
+        <div id="bd-preview-box" style="border:1.5px solid var(--border);border-radius:10px;padding:14px;background:var(--surface-2);margin-bottom:14px;min-height:60px">
           <p class="text-sm text-muted italic">Select a Fiscal Year to preview records.</p>
         </div>
         <div style="display:flex;gap:8px">
           <button class="btn btn-ghost btn-sm flex-1" onclick="bdReset()">↺ Reset</button>
           <button class="btn btn-sm flex-1" id="bd-delete-btn"
-            style="background:#fee2e2;color:#b91c1c;font-weight:700;opacity:0.4;pointer-events:none"
+            style="background:var(--tint-red);color:var(--red);font-weight:700;opacity:0.4;pointer-events:none"
             onclick="bdConfirmDelete()">🗑 Delete Matching</button>
         </div>
       </div>
@@ -3009,13 +3110,13 @@ function renderPerfData() {
   <div style="background:linear-gradient(135deg,#f0fdf4,#dcfce7);border:1.5px solid #86efac;border-radius:14px;padding:18px 20px;margin-bottom:16px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px">
       <div style="flex:1;min-width:260px">
-        <h4 style="font-size:12px;font-weight:800;color:#15803d;font-family:'Syne',sans-serif;text-transform:uppercase;letter-spacing:.6px;margin-bottom:6px">
+        <h4 style="font-size:12px;font-weight:800;color:var(--green);font-family:'Syne',sans-serif;text-transform:uppercase;letter-spacing:.6px;margin-bottom:6px">
           ✅ Simplified Upload — Just 5 Columns
         </h4>
-        <p style="font-size:12px;color:#166534;line-height:1.7;margin-bottom:10px">
+        <p style="font-size:12px;color:var(--green);line-height:1.7;margin-bottom:10px">
           Fill only: <strong>Date · Emp_Code · CP_Ref · Total · Compliant</strong><br>
           FY, Month, Target, Unit, Status &amp; MP are <strong>auto-calculated</strong> from your masters.<br>
-          <span style="color:#15803d;font-weight:700">⬇ Download Template</span> to get a pre-filled xlsx with your real employees &amp; CPs.
+          <span style="color:var(--green);font-weight:700">⬇ Download Template</span> to get a pre-filled xlsx with your real employees &amp; CPs.
         </p>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <a href="/api/perf/simple_template" class="sample-link" style="background:#15803d;color:#fff;border:none">⬇ Download Template (xlsx)</a>
@@ -3029,14 +3130,14 @@ function renderPerfData() {
           <input type="file" accept=".xlsx,.xls,.csv" style="display:none" onchange="uploadPerfSimple(this)">
         </label>
         <button class="btn btn-ghost btn-sm" onclick="openQuickEntry()">⚡ Quick Entry</button>
-        <button class="btn btn-ghost btn-sm" style="font-size:10px;color:var(--muted)" onclick="q('#legacy-upload').classList.toggle('hidden')">Advanced / Legacy Upload ▾</button>
+        <button class="btn btn-ghost btn-sm" style="font-size:12px;color:var(--muted)" onclick="q('#legacy-upload').classList.toggle('hidden')">Advanced / Legacy Upload ▾</button>
       </div>
     </div>
   </div>
 
   <!-- Legacy upload - hidden by default -->
-  <div id="legacy-upload" class="hidden" style="background:#fafafa;border:1px dashed var(--border);border-radius:10px;padding:14px;margin-bottom:14px">
-    <p style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:10px">LEGACY FORMAT — FY, Month, Emp, MP, CP, Counts, Percentages required</p>
+  <div id="legacy-upload" class="hidden" style="background:var(--surface-2);border:1px dashed var(--border);border-radius:10px;padding:14px;margin-bottom:14px">
+    <p style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:10px">LEGACY FORMAT — FY, Month, Emp, MP, CP, Counts, Percentages required</p>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <label class="upload-zone">⬆ Upload CSV<input type="file" accept=".csv" onchange="uploadPerf(this)"></label>
       <a href="/api/perf/template" class="sample-link">⬇ Legacy Template</a>
@@ -3146,7 +3247,7 @@ function openPerfForm(id){
       <div class="form-group"><label class="form-label">BS Month</label>
         <select class="form-select" id="pf-mo-in" onchange="autoQ()">${BS_MONTHS.map(m=>`<option ${rec?.bs_month===m?'selected':''}>${m}</option>`).join('')}</select></div>
       <div class="form-group"><label class="form-label">Quarter (auto)</label>
-        <input class="form-input" id="pf-q-in" value="${rec?.quarter||'Q1'}" readonly style="background:#f1f5f9"></div>
+        <input class="form-input" id="pf-q-in" value="${rec?.quarter||'Q1'}" readonly style="background:var(--surface-2)"></div>
     </div>
     <div class="form-group"><label class="form-label">Employee (by code)</label>
       <select class="form-select" id="pf-emp-in">
@@ -3166,7 +3267,7 @@ function openPerfForm(id){
         </select></div>
     </div>
     <div class="form-group"><label class="form-label">Metric Name</label><input class="form-input" id="pf-metric-in" value="${esc(rec?.metric||'')}"></div>
-    <p style="font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);border-top:1px dashed var(--border);padding-top:14px;margin-top:4px">Compliance Counts</p>
+    <p style="font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);border-top:1px dashed var(--border);padding-top:14px;margin-top:4px">Compliance Counts</p>
     <div class="form-grid-3 mt-8">
       <div class="form-group"><label class="form-label">Total Count</label><input class="form-input" type="number" id="pf-tot-in" value="${rec?.total||0}" oninput="autoCalcPct()"></div>
       <div class="form-group"><label class="form-label">✓ Compliant</label><input class="form-input" type="number" id="pf-c-in" value="${rec?.compliant||0}" oninput="autoCalcPct()"></div>
@@ -3238,7 +3339,7 @@ async function delPerf(id){if(!hasCap('perf.delete')){toast(needs('perf.delete')
 async function uploadPerfSimple(input) {
   const fd = new FormData(); fd.append('file', input.files[0])
   const msg = q('#upload-msg')
-  msg.style.cssText = 'padding:12px 16px;border-radius:10px;font-size:12px;font-weight:600;background:#dbeafe;color:#1e40af;margin-bottom:16px'
+  msg.style.cssText = 'padding:12px 16px;border-radius:10px;font-size:12px;font-weight:600;background:var(--tint-blue);color:var(--blue);margin-bottom:16px'
   msg.className = 'mb-16'
   msg.textContent = '⏳ Uploading and auto-calculating…'
   try {
@@ -3345,13 +3446,13 @@ function renderQuickEntry(){
   : '<tr><td colspan="9" style="text-align:center;padding:20px;color:var(--muted);font-style:italic">No entries yet.</td></tr>'
 
   const linkMsg = isSelf && !myEmp
-    ? '<div class="info-box" style="border-color:#fcd34d;background:#fffbeb;margin-bottom:16px"><p>Your account is not linked to an employee record; contact your department admin.</p></div>'
+    ? '<div class="info-box" style="border-color:#fcd34d;background:var(--tint-amber);margin-bottom:16px"><p>Your account is not linked to an employee record; contact your department admin.</p></div>'
     : (isSelf && !myCPs.length ? '<div class="info-box" style="margin-bottom:16px"><p>No active CPs assigned to you.</p></div>' : '')
   const noWriteMsg = linkMsg + (!canWrite
-    ? '<div class="info-box" style="border-color:#fcd34d;background:#fffbeb;margin-bottom:16px"><p>&#9888; You have <strong>read-only</strong> access to Data Manager. Contact your admin to enable write access.</p></div>'
+    ? '<div class="info-box" style="border-color:#fcd34d;background:var(--tint-amber);margin-bottom:16px"><p>&#9888; You have <strong>read-only</strong> access to Data Manager. Contact your admin to enable write access.</p></div>'
     : '')
   const selfNote = isSelf && myEmp
-    ? '<p style="font-size:10px;color:var(--muted);margin-top:4px">Showing your assigned checking points only.</p>'
+    ? '<p style="font-size:12px;color:var(--muted);margin-top:4px">Showing your assigned checking points only.</p>'
     : ''
   const empDisabled = isSelf ? ' disabled' : ''
   const saveDisabled = !canWrite ? ' disabled style="opacity:0.5;cursor:not-allowed"' : ''
@@ -3364,7 +3465,7 @@ function renderQuickEntry(){
     + '<div class="card-head" style="background:linear-gradient(135deg,var(--accent)15,transparent)">'
     + '<div>'
     + '<p style="font-size:15px;font-weight:800">&#9889; Quick Performance Entry</p>'
-    + '<p style="font-size:11px;color:var(--muted);margin-top:2px">'
+    + '<p style="font-size:12px;color:var(--muted);margin-top:2px">'
     + (isSelf ? 'Enter your daily checking point results below.' : 'Enter performance data for any employee.')
     + '</p></div></div>'
     + '<div class="card-body" style="padding:20px">'
@@ -3414,17 +3515,17 @@ function renderQuickEntry(){
     + '<div class="form-group" style="margin:0"><label class="form-label">Actual value *</label>'
     + '<input type="number" step="any" id="qe-actual" class="form-input" placeholder="e.g. 96.5"></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">How this is scored</label>'
-    + '<input type="text" id="qe-status" class="form-input" readonly style="font-weight:700;background:#F8F8F8;color:#666"></div>'
+    + '<input type="text" id="qe-status" class="form-input" readonly style="font-weight:700;background:var(--surface-2);color:var(--muted)"></div>'
     + '</div>'
 
     // Row 5: Auto-calc
     + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:14px">'
     + '<div class="form-group" style="margin:0"><label class="form-label">% Compliant</label>'
-    + '<input type="text" id="qe-pct-c" class="form-input" readonly style="background:#f0fdf4;color:#16a34a;font-weight:700;text-align:center"></div>'
+    + '<input type="text" id="qe-pct-c" class="form-input" readonly style="background:var(--tint-green);color:#16a34a;font-weight:700;text-align:center"></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">&#10007; Non-Compliant</label>'
-    + '<input type="text" id="qe-nc" class="form-input" readonly style="background:#fff0f0;color:#ed1c24;text-align:center"></div>'
+    + '<input type="text" id="qe-nc" class="form-input" readonly style="background:var(--tint-red);color:var(--red);text-align:center"></div>'
     + '<div class="form-group" style="margin:0"><label class="form-label">% NC</label>'
-    + '<input type="text" id="qe-pct-nc" class="form-input" readonly style="background:#fff0f0;color:#ed1c24;text-align:center"></div>'
+    + '<input type="text" id="qe-pct-nc" class="form-input" readonly style="background:var(--tint-red);color:var(--red);text-align:center"></div>'
     + '</div>'
 
     // Row 6: Metric + Notes
@@ -3436,7 +3537,7 @@ function renderQuickEntry(){
     + '</div>'
 
     // Buttons
-    + '<div id="qe-lock" class="info-box hidden" role="status" style="margin-bottom:12px;border-color:#fcd34d;background:#fffbeb;color:#78350f;font-weight:600"></div>'
+    + '<div id="qe-lock" class="info-box hidden" role="status" style="margin-bottom:12px;border-color:#fcd34d;background:var(--tint-amber);color:var(--amber);font-weight:600"></div>'
     + '<div id="qe-preview" aria-live="polite" style="font-size:12px;font-weight:700;margin-bottom:12px;color:var(--text)"></div>'
     + '<div style="display:flex;gap:10px;align-items:center">'
     + '<button class="btn btn-primary" id="qe-save-btn"'+saveDisabled+' onclick="qeSubmit(false)">&#128190; Add entry</button>'
@@ -3663,15 +3764,15 @@ async function openQuickEntry() {
       </div>
       <div class="form-group">
         <label class="form-label">% C</label>
-        <input type="text" id="qe-pct-c" class="form-input" readonly style="background:#F0FDF4;color:#16A34A;font-weight:700">
+        <input type="text" id="qe-pct-c" class="form-input" readonly style="background:var(--tint-green);color:#16A34A;font-weight:700">
       </div>
       <div class="form-group">
         <label class="form-label">✗ Non-Compliant</label>
-        <input type="text" id="qe-nc" class="form-input" readonly style="background:#FFF0F0;color:#ED1C24">
+        <input type="text" id="qe-nc" class="form-input" readonly style="background:var(--tint-red);color:var(--red)">
       </div>
       <div class="form-group">
         <label class="form-label">% NC</label>
-        <input type="text" id="qe-pct-nc" class="form-input" readonly style="background:#FFF0F0;color:#ED1C24">
+        <input type="text" id="qe-pct-nc" class="form-input" readonly style="background:var(--tint-red);color:var(--red)">
       </div>
     </div>
 
@@ -3682,7 +3783,7 @@ async function openQuickEntry() {
       </div>
       <div class="form-group">
         <label class="form-label">How this is scored</label>
-        <input type="text" id="qe-status" class="form-input" readonly style="background:#F8F8F8;font-weight:700;text-align:center">
+        <input type="text" id="qe-status" class="form-input" readonly style="background:var(--surface-2);font-weight:700;text-align:center">
       </div>
       <div class="form-group">
         <label class="form-label">Notes</label>
@@ -3758,7 +3859,7 @@ function qeAutoCalc() {
 
 async function uploadPerf(input){
   const fd=new FormData();fd.append('file',input.files[0])
-  const msg=q('#upload-msg');msg.className='mb-16';msg.style.cssText='padding:12px 16px;border-radius:10px;font-size:12px;font-weight:600;background:#dbeafe;color:#1e40af;margin-bottom:16px'
+  const msg=q('#upload-msg');msg.className='mb-16';msg.style.cssText='padding:12px 16px;border-radius:10px;font-size:12px;font-weight:600;background:var(--tint-blue);color:var(--blue);margin-bottom:16px'
   msg.textContent='Uploading…'
   const r=await apiFetch('/api/perf/import',{method:'POST',body:fd}).then(r=>r.json())
   if(r.imported!=null){
@@ -3814,7 +3915,7 @@ function renderCacheManager(){
           ${locked?'🔓 Unlock':'🔒 Lock'}
         </button>`:''}
         ${!locked && hasCap('fy.delete')?`<button class="btn btn-ghost btn-sm" onclick="clearFY('${c.fy}', ${c.record_count||0})">Clear Data</button>
-        <button class="btn btn-sm" style="background:#fee2e2;color:#b91c1c" onclick="deleteFY('${c.fy}', ${c.record_count||0})">Delete</button>`:''}
+        <button class="btn btn-sm" style="background:var(--tint-red);color:var(--red)" onclick="deleteFY('${c.fy}', ${c.record_count||0})">Delete</button>`:''}
       </div>
       ${locked?`<p class="text-xxs text-muted" style="margin-top:8px">Locked by ${esc(c.locked_by||'an administrator')}${c.locked_at?' on '+esc(String(c.locked_at).slice(0,10)):''}: ${esc(c.lock_reason||'no reason recorded')}</p>`:''}
       <div>
@@ -3847,7 +3948,7 @@ async function toggleFYLock(fy, isLocked){
     <p style="margin:0 0 10px;font-size:12px">${isLocked?'Unlocking allows results for this FY to be entered and changed again.':'Locking makes every entry, import, edit and delete for this FY read-only.'}</p>
     <div class="form-group"><label class="form-label" for="fy-lock-reason">Reason (required)</label>
       <input class="form-input" id="fy-lock-reason" placeholder="e.g. Year-end close approved"></div>
-    <details style="margin-top:8px"><summary style="cursor:pointer;font-size:11px">Lock history</summary><div id="fy-lock-hist" style="font-size:11px;margin-top:6px">Loading…</div></details>`,
+    <details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px">Lock history</summary><div id="fy-lock-hist" style="font-size:12px;margin-top:6px">Loading…</div></details>`,
     [{label:isLocked?'Unlock':'Lock', cls:'btn-primary', fn: async()=>{
       const reason=q('#fy-lock-reason').value.trim()
       if(!reason){ toast('A reason is required','err'); return }
@@ -3940,12 +4041,12 @@ function renderOverviewReport(){
     html += `<div class="card mb-20" style="border-left:4px solid var(--red)">
       <div class="card-head"><p>🚨 Top Risk MPs — Lowest Score this FY</p></div>
       <div class="card-body" style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px">
-        ${riskMPs.map(m=>`<div style="background:#fff5f5;border:1.5px solid #fecaca;border-radius:10px;padding:14px">
+        ${riskMPs.map(m=>`<div style="background:var(--tint-red);border:1.5px solid #fecaca;border-radius:10px;padding:14px">
           <div style="display:flex;justify-content:space-between;margin-bottom:6px">
             <span class="ref-badge" style="background:#0f2540;color:#fff">${esc(m.ref)}</span>
             <span style="font-size:22px;font-weight:900;font-family:'Syne',sans-serif;color:var(--red)">${m.f.score_pct}%</span>
           </div>
-          <p class="text-xs font-bold" style="color:#7f1d1d;margin-bottom:4px">${esc(m.title.slice(0,50))}</p>
+          <p class="text-xs font-bold" style="color:var(--red);margin-bottom:4px">${esc(m.title.slice(0,50))}</p>
           <div class="cc-bar"><span class="cc-bar-c" style="width:${Math.min(m.f.score_pct,100)}%;background:var(--red)"></span></div>
           <p class="text-xxs text-muted mt-6">${m.f.non_compliant} NC · ${subNote(m.f)}</p>
         </div>`).join('')}
@@ -3982,11 +4083,11 @@ function renderOverviewReport(){
             </div>
             <p class="text-xs font-bold mb-8">${esc(m.title.slice(0,55))}</p>
             <div class="cc-bar mb-8"><span class="cc-bar-c" style="width:${Math.min(m.f.score_pct,100)}%;background:${col}"></span></div>
-            <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted)">
+            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted)">
               <span>${subNote(m.f)}</span>
               ${cpFails>0?`<span style="color:var(--red);font-weight:700">${cpFails} CP${cpFails>1?'s':''} at risk</span>`:'<span style="color:var(--green)">All CPs on track</span>'}
             </div>
-            <button class="btn btn-ghost btn-sm" style="width:100%;margin-top:10px;font-size:11px"
+            <button class="btn btn-ghost btn-sm" style="width:100%;margin-top:10px;font-size:12px"
               onclick="S.reportSub='mpcp';document.querySelectorAll('#tab-reports .sub-tab').forEach(t=>t.classList.remove('active'));renderReport()">
               Drill into CPs →
             </button>
@@ -4001,7 +4102,7 @@ function renderOverviewReport(){
   html += `<div class="card mb-20" id="exception-panel">
     <div class="card-head">
       <p>🚨 Exception Dashboard — Non-Compliant Records</p>
-      <button class="btn btn-ghost btn-sm" style="font-size:11px" onclick="loadExceptions()">Refresh</button>
+      <button class="btn btn-ghost btn-sm" style="font-size:12px" onclick="loadExceptions()">Refresh</button>
     </div>
     <div class="card-body" id="exception-body">
       <p class="text-xs text-muted italic">Click Refresh to load exceptions.</p>
@@ -4046,11 +4147,11 @@ async function loadExceptions() {
     if (!r.exceptions.length) { body.innerHTML = '<p class="text-xs text-muted italic" style="color:var(--green)">✅ Nothing non-compliant and nothing unfiled for FY '+esc(S.currentFY)+'</p>'; return }
     const repeats = (r.repeat_failures||[])
     let html = `<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px">
-      <div style="background:#fee2e2;border-radius:10px;padding:14px">
+      <div style="background:var(--tint-red);border-radius:10px;padding:14px">
         <div style="font-size:28px;font-weight:900;font-family:'Syne',sans-serif;color:var(--red)">${r.total_nc}</div>
         <div class="text-xs text-muted">Non-compliant results this FY</div>
       </div>
-      <div style="background:#fef3c7;border-radius:10px;padding:14px">
+      <div style="background:var(--tint-amber);border-radius:10px;padding:14px">
         <div style="font-size:28px;font-weight:900;font-family:'Syne',sans-serif;color:var(--amber)">${r.total_missing}</div>
         <div class="text-xs text-muted" title="Expected results that were never submitted (policy 3.3)">Months never filed</div>
       </div>
@@ -4058,7 +4159,7 @@ async function loadExceptions() {
     if(repeats.length) {
       html += `<p class="text-xxs text-muted font-bold" style="text-transform:uppercase;margin-bottom:8px">🔁 Repeat Failures</p>
       <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px">
-        ${repeats.slice(0,8).map(x=>`<span style="background:#fee2e2;color:#b91c1c;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700" title="${esc(x.emp_name||x.emp_code)} failed ${esc(x.cp_ref)} ${x.count} times this FY">${esc(x.cp_ref)} · ${esc(x.emp_name||x.emp_code)} ×${x.count}</span>`).join('')}
+        ${repeats.slice(0,8).map(x=>`<span style="background:var(--tint-red);color:var(--red);border-radius:6px;padding:4px 10px;font-size:12px;font-weight:700" title="${esc(x.emp_name||x.emp_code)} failed ${esc(x.cp_ref)} ${x.count} times this FY">${esc(x.cp_ref)} · ${esc(x.emp_name||x.emp_code)} ×${x.count}</span>`).join('')}
       </div>`
     }
     html += `<div class="tbl-wrap"><table>
@@ -4071,7 +4172,7 @@ async function loadExceptions() {
           : e.direction==='lower_better' ? (gap>0?'var(--red)':'var(--green)')
           : (gap<0?'var(--red)':'var(--green)')
         const missing = e.status==='MISSING'
-        return `<tr${missing?' style="background:#fffbeb"':''}>
+        return `<tr${missing?' style="background:var(--tint-amber)"':''}>
           <td class="text-xs text-muted">${esc(e.bs_month||'')}</td>
           <td class="font-bold">${esc(e.emp_name||e.emp_code)}</td>
           <td><span class="ref-badge ref-badge-blue">${esc(e.cp_ref)}</span></td>
@@ -4528,15 +4629,15 @@ function renderMPCPReport(){
       .map(cp=>({cp,f:fig('by_cp',fy,cp.ref)})).filter(x=>x.f.expected)
 
     html+=`<div class="card mb-12">
-      <div class="card-head" style="background:#f8fafc">
+      <div class="card-head" style="background:var(--surface-2)">
         <div class="flex gap-10 items-center flex-1">
-          <span class="ref-badge" style="font-size:11px;font-weight:900">${esc(mp.ref)}</span>
+          <span class="ref-badge" style="font-size:12px;font-weight:900">${esc(mp.ref)}</span>
           <p class="flex-1 font-bold" style="font-size:13px">${esc(mp.title)}</p>
         </div>
         <div class="flex gap-12 items-center">
-          <span style="font-size:11px;color:var(--green);font-weight:700">✓${f.compliant.toLocaleString()}</span>
-          <span style="font-size:11px;color:var(--red)">✗${f.non_compliant.toLocaleString()}</span>
-          <span style="font-size:11px;color:var(--muted)">${esc(subNote(f))}</span>
+          <span style="font-size:12px;color:var(--green);font-weight:700">✓${f.compliant.toLocaleString()}</span>
+          <span style="font-size:12px;color:var(--red)">✗${f.non_compliant.toLocaleString()}</span>
+          <span style="font-size:12px;color:var(--muted)">${esc(subNote(f))}</span>
           <span style="font-size:18px;font-weight:900;color:${pc(f.score_pct)};font-family:'Syne',sans-serif">${f.score_pct!=null?f.score_pct+'%':'—'}</span>
         </div>
       </div>
@@ -4678,7 +4779,7 @@ function renderSectors() {
           <div class="avatar avatar-sm" style="background:#94a3b8">${av(e.name)}</div>
           <div><p class="text-xs font-bold">${esc(e.name)}</p>
           <p class="text-xxs text-muted">${esc(e.emp_code||'')} · <strong>${esc(e.dept)}</strong></p></div>
-          <button class="btn btn-ghost btn-sm" style="font-size:10px" onclick="openEmpForm('${e.id}')">Fix →</button>
+          <button class="btn btn-ghost btn-sm" style="font-size:12px" onclick="openEmpForm('${e.id}')">Fix →</button>
         </div>`).join('')}
       </div></div></div>`
   }
@@ -4740,7 +4841,7 @@ function renderDepartments() {
     let html='<div class="card"><div class="card-head"><p>Departments ('+depts.length+' / 15)</p>'
     html+='<button class="btn btn-primary btn-sm" onclick="openDeptForm()">+ New Department</button></div>'
     html+='<div class="card-body">'
-    html+='<p style="font-size:11px;color:var(--muted);margin-bottom:16px">Each department has its own isolated database. Create a department, then assign a Dept Admin in the Users tab.</p>'
+    html+='<p style="font-size:12px;color:var(--muted);margin-bottom:16px">Each department has its own isolated database. Create a department, then assign a Dept Admin in the Users tab.</p>'
     html+='<div class="grid-3">'
     depts.forEach(function(d){
       const pct=d.compliance!==null&&d.compliance!==undefined?d.compliance:null
@@ -4748,27 +4849,27 @@ function renderDepartments() {
       html+='<div class="stat-box" data-id="'+d.id+'" style="border-top:4px solid '+barCol+';text-align:left;padding:14px">'
       html+='<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">'
       html+='<div>'
-      html+='<div style="font-size:10px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-family:monospace">'+esc(d.code)+'</div>'
+      html+='<div style="font-size:12px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-family:monospace">'+esc(d.code)+'</div>'
       html+='<div style="font-size:14px;font-weight:700;color:var(--text);margin-top:2px">'+esc(d.name)+'</div>'
       html+='</div>'
-      html+='<span style="background:'+(d.active?'#dcfce7':'#fee2e2')+';color:'+(d.active?'#16a34a':'#dc2626')+';padding:2px 8px;border-radius:4px;font-size:9px;font-weight:700">'+(d.active?'ACTIVE':'INACTIVE')+'</span>'
+      html+='<span style="background:'+(d.active?'#dcfce7':'#fee2e2')+';color:'+(d.active?'#16a34a':'#dc2626')+';padding:2px 8px;border-radius:4px;font-size:12px;font-weight:700">'+(d.active?'ACTIVE':'INACTIVE')+'</span>'
       html+='</div>'
-      html+='<div style="display:flex;gap:16px;font-size:11px;color:var(--muted);margin-bottom:10px">'
+      html+='<div style="display:flex;gap:16px;font-size:12px;color:var(--muted);margin-bottom:10px">'
       html+='<span>&#128100; '+d.user_count+' users</span>'
       html+='<span id="emp-count-'+d.id+'">&#128106; '+(d.employees||'?')+' employees</span>'
       html+='</div>'
       if(pct!==null){
-        html+='<div style="display:flex;justify-content:space-between;font-size:10px;margin-bottom:3px">'
+        html+='<div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px">'
         html+='<span style="color:var(--muted)">Compliance</span>'
         html+='<span style="font-weight:700;color:'+barCol+'">'+pct+'%</span></div>'
-        html+='<div style="height:4px;background:#f1f5f9;border-radius:2px;overflow:hidden">'
+        html+='<div style="height:4px;background:var(--surface-2);border-radius:2px;overflow:hidden">'
         html+='<div style="height:4px;width:'+Math.min(pct,100)+'%;background:'+barCol+';border-radius:2px"></div></div>'
       } else {
-        html+='<div style="font-size:10px;color:var(--muted);font-style:italic">No performance data yet</div>'
+        html+='<div style="font-size:12px;color:var(--muted);font-style:italic">No performance data yet</div>'
       }
       html+='<div style="display:flex;gap:6px;margin-top:12px">'
-      html+='<button class="btn btn-ghost btn-sm" style="font-size:10px" data-action="edit" data-id="'+d.id+'" data-name="'+encodeURIComponent(d.name)+'" data-active="'+d.active+'">&#9998; Edit</button>'
-      html+='<button class="btn btn-ghost btn-sm" style="font-size:10px;color:#dc2626;border-color:#fca5a5" data-action="delete" data-id="'+d.id+'" data-name="'+encodeURIComponent(d.name)+'">&#128465; Delete</button>'
+      html+='<button class="btn btn-ghost btn-sm" style="font-size:12px" data-action="edit" data-id="'+d.id+'" data-name="'+encodeURIComponent(d.name)+'" data-active="'+d.active+'">&#9998; Edit</button>'
+      html+='<button class="btn btn-ghost btn-sm" style="font-size:12px;color:var(--red);border-color:#fca5a5" data-action="delete" data-id="'+d.id+'" data-name="'+encodeURIComponent(d.name)+'">&#128465; Delete</button>'
       html+='</div>'
       html+='</div>'
     })
@@ -4793,8 +4894,8 @@ function renderDepartments() {
       const statsHtml='<div style="display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap">'
         +'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:var(--blue)">'+depts.length+'</div><div class="lbl">Departments</div></div>'
         +'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:var(--violet)">'+totalEmps+'</div><div class="lbl">Total Employees</div></div>'
-        +'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:#047857">'+totalMPs+'</div><div class="lbl">Total MPs</div></div>'
-        +'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:#d97706">'+totalCPs+'</div><div class="lbl">Total CPs</div></div>'
+        +'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:var(--green)">'+totalMPs+'</div><div class="lbl">Total MPs</div></div>'
+        +'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:var(--amber)">'+totalCPs+'</div><div class="lbl">Total CPs</div></div>'
         +(avgComp!==null?'<div class="stat-box" style="padding:10px 16px;flex:1;min-width:100px"><div class="val" style="color:'+pc(avgComp)+'">'+avgComp+'%</div><div class="lbl">Avg Compliance</div></div>':'')
         +'</div>'
       // Rebuild dept cards with real employee counts from summary
@@ -4806,19 +4907,19 @@ function renderDepartments() {
         var pct2=s.compliance!==null&&s.compliance!==undefined?s.compliance:null;
         var bc=pc(pct2);
         html2+='<div class="stat-box" style="border-top:4px solid '+bc+';text-align:left;padding:14px">';
-        html2+='<div style="font-size:10px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-family:monospace">'+esc(d.code)+'</div>';
+        html2+='<div style="font-size:12px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-family:monospace">'+esc(d.code)+'</div>';
         html2+='<div style="font-size:14px;font-weight:700;color:var(--text);margin-top:2px">'+esc(d.name)+'</div>';
-        html2+='<div style="display:flex;gap:16px;font-size:11px;color:var(--muted);margin:8px 0">';
+        html2+='<div style="display:flex;gap:16px;font-size:12px;color:var(--muted);margin:8px 0">';
         html2+='<span>&#128100; '+d.user_count+' users</span>';
         html2+='<span>&#128106; '+empCount+' employees</span></div>';
-        html2+=(pct2!==null?'<div style="font-size:10px;color:'+bc+';font-weight:700">'+pct2+'% compliance</div>':'<div style="font-size:10px;color:var(--muted);font-style:italic">No performance data yet</div>');
+        html2+=(pct2!==null?'<div style="font-size:12px;color:'+bc+';font-weight:700">'+pct2+'% compliance</div>':'<div style="font-size:12px;color:var(--muted);font-style:italic">No performance data yet</div>');
         html2+='<div style="display:flex;gap:6px;margin-top:12px">';
-        html2+='<button class="btn btn-ghost btn-sm" style="font-size:10px" data-action="edit" data-id="'+d.id+'" data-name="'+encodeURIComponent(d.name)+'" data-active="'+d.active+'">&#9998; Edit</button>';
-        html2+='<button class="btn btn-ghost btn-sm" style="font-size:10px;color:#dc2626;border-color:#fca5a5" data-action="delete" data-id="'+d.id+'" data-name="'+encodeURIComponent(d.name)+'">&#128465; Delete</button>';
+        html2+='<button class="btn btn-ghost btn-sm" style="font-size:12px" data-action="edit" data-id="'+d.id+'" data-name="'+encodeURIComponent(d.name)+'" data-active="'+d.active+'">&#9998; Edit</button>';
+        html2+='<button class="btn btn-ghost btn-sm" style="font-size:12px;color:var(--red);border-color:#fca5a5" data-action="delete" data-id="'+d.id+'" data-name="'+encodeURIComponent(d.name)+'">&#128465; Delete</button>';
         html2+='</div></div>';
       });
       html2+='</div>';
-      q('#master-content').innerHTML=statsHtml+'<div class="card"><div class="card-head"><p>Departments ('+depts.length+' / 15)</p><button class="btn btn-primary btn-sm" onclick="openDeptForm()">+ New Department</button></div><div class="card-body"><p style="font-size:11px;color:var(--muted);margin-bottom:16px">Each department has its own isolated database. Create a department, then assign a Dept Admin in the Users tab.</p>'+html2+'</div></div>';
+      q('#master-content').innerHTML=statsHtml+'<div class="card"><div class="card-head"><p>Departments ('+depts.length+' / 15)</p><button class="btn btn-primary btn-sm" onclick="openDeptForm()">+ New Department</button></div><div class="card-body"><p style="font-size:12px;color:var(--muted);margin-bottom:16px">Each department has its own isolated database. Create a department, then assign a Dept Admin in the Users tab.</p>'+html2+'</div></div>';
     }).catch(function(){q('#master-content').innerHTML=html})
     // Event delegation for dept buttons
     setTimeout(function(){
@@ -4898,25 +4999,25 @@ function renderUsers() {
     let html='<div class="card"><div class="card-head"><p>User Management</p>'
     html+='<button class="btn btn-primary btn-sm" onclick="openUserForm()">+ New User</button></div>'
     html+='<div class="card-body"><table style="width:100%;border-collapse:collapse;font-size:12px">'
-    html+='<thead><tr style="background:#f8fafc">'
-    html+='<th style="padding:8px 10px;text-align:left;font-size:10px;font-weight:700;color:#6b7a99;text-transform:uppercase;border-bottom:2px solid var(--border)">User</th>'
-    html+='<th style="padding:8px 10px;text-align:left;font-size:10px;font-weight:700;color:#6b7a99;text-transform:uppercase;border-bottom:2px solid var(--border)">Department</th>'
-    html+='<th style="padding:8px 10px;text-align:left;font-size:10px;font-weight:700;color:#6b7a99;text-transform:uppercase;border-bottom:2px solid var(--border)">Role</th>'
-    html+='<th style="padding:8px 10px;text-align:left;font-size:10px;font-weight:700;color:#6b7a99;text-transform:uppercase;border-bottom:2px solid var(--border)">Emp Code</th>'
-    html+='<th style="padding:8px 10px;text-align:center;font-size:10px;font-weight:700;color:#6b7a99;text-transform:uppercase;border-bottom:2px solid var(--border)">Actions</th>'
+    html+='<thead><tr style="background:var(--surface-2)">'
+    html+='<th style="padding:8px 10px;text-align:left;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;border-bottom:2px solid var(--border)">User</th>'
+    html+='<th style="padding:8px 10px;text-align:left;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;border-bottom:2px solid var(--border)">Department</th>'
+    html+='<th style="padding:8px 10px;text-align:left;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;border-bottom:2px solid var(--border)">Role</th>'
+    html+='<th style="padding:8px 10px;text-align:left;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;border-bottom:2px solid var(--border)">Emp Code</th>'
+    html+='<th style="padding:8px 10px;text-align:center;font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;border-bottom:2px solid var(--border)">Actions</th>'
     html+='</tr></thead><tbody>'
     users.forEach(function(u){
       const rc=u.role==='master_admin'?'#7c3aed':u.role==='dept_admin'?'#ED1C24':'#047857'
       html+='<tr style="border-bottom:1px solid var(--border)">'
       html+='<td style="padding:8px 10px"><div style="font-weight:700;font-size:12px">'+esc(u.full_name)+'</div>'
-      html+='<div style="font-size:10px;color:#6b7a99">@'+esc(u.username)+'</div></td>'
-      html+='<td style="padding:8px 10px;font-size:11px">'+esc(u.dept_name||u.dept_code||'All')+'</td>'
-      html+='<td style="padding:8px 10px"><span style="background:'+rc+'20;color:'+rc+';padding:2px 8px;border-radius:4px;font-size:10px;font-weight:700">'+esc(u.role.replace('_',' ').toUpperCase())+'</span></td>'
-      html+='<td style="padding:8px 10px;font-size:11px;font-family:monospace">'+esc(u.emp_code||'—')+'</td>'
+      html+='<div style="font-size:12px;color:var(--muted)">@'+esc(u.username)+'</div></td>'
+      html+='<td style="padding:8px 10px;font-size:12px">'+esc(u.dept_name||u.dept_code||'All')+'</td>'
+      html+='<td style="padding:8px 10px"><span style="background:'+rc+'20;color:'+rc+';padding:2px 8px;border-radius:4px;font-size:12px;font-weight:700">'+esc(u.role.replace('_',' ').toUpperCase())+'</span></td>'
+      html+='<td style="padding:8px 10px;font-size:12px;font-family:monospace">'+esc(u.emp_code||'—')+'</td>'
       html+='<td style="padding:8px 10px;text-align:center">'
-      html+='<button class="btn btn-ghost btn-sm" onclick="openUserForm('+JSON.stringify(u.id)+')" style="font-size:10px;margin-right:4px">Edit</button>'
-      html+='<button class="btn btn-ghost btn-sm" style="color:var(--red);font-size:10px;margin-right:4px" onclick="resetUserPw('+JSON.stringify(u.id)+','+JSON.stringify(u.username)+')">Reset PW</button>'
-      html+=(u.username!=='admin'?'<button class="btn btn-ghost btn-sm" style="color:#dc2626;font-size:10px;border-color:#fca5a5" onclick="deleteUser('+JSON.stringify(u.id)+','+JSON.stringify(u.username)+')">&#128465; Delete</button>':'')
+      html+='<button class="btn btn-ghost btn-sm" onclick="openUserForm('+JSON.stringify(u.id)+')" style="font-size:12px;margin-right:4px">Edit</button>'
+      html+='<button class="btn btn-ghost btn-sm" style="color:var(--red);font-size:12px;margin-right:4px" onclick="resetUserPw('+JSON.stringify(u.id)+','+JSON.stringify(u.username)+')">Reset PW</button>'
+      html+=(u.username!=='admin'?'<button class="btn btn-ghost btn-sm" style="color:var(--red);font-size:12px;border-color:#fca5a5" onclick="deleteUser('+JSON.stringify(u.id)+','+JSON.stringify(u.username)+')">&#128465; Delete</button>':'')
       html+='</td></tr>'
     })
     html+='</tbody></table></div></div>'
@@ -5012,9 +5113,9 @@ function renderLevels(){
         html+='<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--border)">'
         html+='<div class="avatar avatar-sm" style="background:'+d.col+';flex-shrink:0">'+av(e.name)+'</div>'
         html+='<div><div style="font-size:12px;font-weight:600">'+esc(e.name)+'</div>'
-        html+='<div style="font-size:10px;color:var(--muted)">'+esc(e.emp_code||'')+' &middot; '+esc(e.dept||'')+'</div></div></div>'
+        html+='<div style="font-size:12px;color:var(--muted)">'+esc(e.emp_code||'')+' &middot; '+esc(e.dept||'')+'</div></div></div>'
       })
-    } else { html+='<p style="font-size:11px;color:var(--muted);font-style:italic">None assigned</p>' }
+    } else { html+='<p style="font-size:12px;color:var(--muted);font-style:italic">None assigned</p>' }
     html+='</div>'
   })
   html+='</div></div></div>'
@@ -5047,7 +5148,7 @@ function renderLocations() {
     html += `<div class="card mb-20">
         <div class="card-head">
           <p>Sectors / Departments</p>
-          <button class="btn btn-ghost btn-sm" style="font-size:11px" onclick="switchMaster('sectors')">Edit sectors →</button>
+          <button class="btn btn-ghost btn-sm" style="font-size:12px" onclick="switchMaster('sectors')">Edit sectors →</button>
         </div>
         <div class="card-body"><div class="grid-4">`
     ;(S.sectors||[]).forEach(function(sec) {
@@ -5060,7 +5161,7 @@ function renderLocations() {
         html += `<div class="stat-box" style="border-left:4px solid ${col};text-align:left;padding:14px 16px">
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
                 <span class="dept-badge" style="background:${col}">${esc(sec.name)}</span>
-                <span class="text-xxs text-muted" style="background:#f1f5f9;padding:2px 6px;border-radius:4px">${esc(sec.code)}</span>
+                <span class="text-xxs text-muted" style="background:var(--surface-2);padding:2px 6px;border-radius:4px">${esc(sec.code)}</span>
             </div>
             <div style="display:flex;gap:12px;flex-wrap:wrap">
                 <span class="text-xs text-muted"><strong style="color:var(--blue)">${emps.length}</strong> staff</span>
@@ -5092,7 +5193,7 @@ function renderLocations() {
     const _ltypes=[...new Set((S.locations||[]).map(l=>l.type).filter(Boolean))]
     if(_ltypes.length>1){
       html+='<div style="margin-bottom:12px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">'
-      html+='<span style="font-size:10px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.5px">Type:</span>'
+      html+='<span style="font-size:12px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.5px">Type:</span>'
       html+='<button class="btn btn-sm '+(_lt===''?'btn-primary':'btn-ghost')+'" onclick="window._locTypeFilter=\'\';renderLocations()">All</button>'
       _ltypes.forEach(function(t){html+='<button class="btn btn-sm '+(_lt===t?'btn-primary':'btn-ghost')+'" onclick="window._locTypeFilter=\''+t+'\';renderLocations()">'+esc(t)+'</button>'})
       html+='</div>'
@@ -5140,12 +5241,12 @@ function renderLocations() {
 
                     ${Object.keys(sectBreak).length > 0 ? `
                     <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:8px">
-                        ${Object.entries(sectBreak).map(kv=>`<span class="dept-badge" style="background:${SECTOR_COLORS[kv[0]]||'#475569'};font-size:9px">${kv[0]}: ${kv[1]}</span>`).join('')}
+                        ${Object.entries(sectBreak).map(kv=>`<span class="dept-badge" style="background:${SECTOR_COLORS[kv[0]]||'#475569'};font-size:12px">${kv[0]}: ${kv[1]}</span>`).join('')}
                     </div>` : ''}
 
                     <div style="display:flex;gap:6px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
                         <button class="btn btn-ghost btn-sm flex-1" onclick="openLocForm('${loc.id}')">Edit</button>
-                        <button class="btn btn-sm flex-1" style="background:#fee2e2;color:#b91c1c" onclick="delLoc('${loc.id}')">Delete</button>
+                        <button class="btn btn-sm flex-1" style="background:var(--tint-red);color:var(--red)" onclick="delLoc('${loc.id}')">Delete</button>
                     </div>
                 </div>
             </div>`
@@ -5216,21 +5317,21 @@ async function renderLocationReport(selFY, cmpFY) {
   ])].filter(Boolean).sort((a,b)=>b.localeCompare(a))
 
   const fySelHTML = `
-    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px;padding:14px 16px;background:#F8F8F8;border-radius:4px;border:1px solid var(--border)">
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px;padding:14px 16px;background:var(--surface-2);border-radius:4px;border:1px solid var(--border)">
       <div style="display:flex;align-items:center;gap:8px">
-        <label style="font-family:var(--font-head);font-size:11px;font-weight:700;color:#666;text-transform:uppercase">Primary FY</label>
+        <label style="font-family:var(--font-head);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase">Primary FY</label>
         <select id="loc-fy-primary" aria-label="Fiscal year" class="form-select" style="width:130px" onchange="renderLocationReport(this.value, document.getElementById('loc-fy-cmp')?.value||'')">
           ${allFYs.map(f=>`<option value="${f}" ${f===primaryFY?'selected':''}>${f}</option>`).join('')}
         </select>
       </div>
       <div style="display:flex;align-items:center;gap:8px">
-        <label style="font-family:var(--font-head);font-size:11px;font-weight:700;color:#666;text-transform:uppercase">Compare With</label>
+        <label style="font-family:var(--font-head);font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase">Compare With</label>
         <select id="loc-fy-cmp" aria-label="Fiscal year to compare with" class="form-select" style="width:130px" onchange="renderLocationReport(document.getElementById('loc-fy-primary')?.value||'', this.value)">
           <option value="">— None —</option>
           ${fyOpts.filter(f=>f!==primaryFY).map(f=>`<option value="${f}" ${f===cmpFY?'selected':''}>${f}</option>`).join('')}
         </select>
       </div>
-      <span style="font-size:11px;color:#999;font-family:var(--font-head)">Showing data from department database</span>
+      <span style="font-size:12px;color:#999;font-family:var(--font-head)">Showing data from department database</span>
     </div>`
 
   setSpinner('report-content')
@@ -5283,7 +5384,7 @@ async function renderLocationReport(selFY, cmpFY) {
   if (locEntries.length === 0) {
     html += `<div style="padding:32px;text-align:center">
       <div style="font-size:32px;margin-bottom:12px">📍</div>
-      <p style="font-family:var(--font-head);font-weight:700;color:#444;margin-bottom:6px">No data for FY ${esc(primaryFY)}</p>
+      <p style="font-family:var(--font-head);font-weight:700;color:var(--muted);margin-bottom:6px">No data for FY ${esc(primaryFY)}</p>
       <p style="font-size:12px;color:#999">Try selecting a different FY above, or add performance records for this period.</p>
     </div>`
   } else {
@@ -5298,7 +5399,7 @@ async function renderLocationReport(selFY, cmpFY) {
       const cmpPct = cmp && cmp.score_pct != null ? +cmp.score_pct : null
       const delta = (pct!=null && cmpPct!=null) ? (pct - cmpPct).toFixed(1) : null
       const deltaHTML = delta!=null
-        ? `<span style="font-size:10px;font-weight:700;color:${+delta>=0?'var(--green)':'var(--red)'};margin-left:6px">${+delta>=0?'▲':'▼'}${Math.abs(delta)}%</span>`
+        ? `<span style="font-size:12px;font-weight:700;color:${+delta>=0?'var(--green)':'var(--red)'};margin-left:6px">${+delta>=0?'▲':'▼'}${Math.abs(delta)}%</span>`
         : ''
       html += `<div class="compliance-card" style="border-left:4px solid ${col}">
         <div class="cc-title">
@@ -5311,7 +5412,7 @@ async function renderLocationReport(selFY, cmpFY) {
           <span class="cc-c">✓ ${loc.compliant||0}</span>
           <span class="cc-nc">✗ ${nc}</span>
           ${missingNote(loc)}
-          ${cmpPct!=null?`<span style="font-size:10px;color:#999;margin-left:auto">${esc(cmpFY)}: ${cmpPct}%</span>`:''}
+          ${cmpPct!=null?`<span style="font-size:12px;color:#999;margin-left:auto">${esc(cmpFY)}: ${cmpPct}%</span>`:''}
         </div>`:'<p class="text-xs text-muted italic">No data</p>'}
       </div>`
     })
@@ -5338,7 +5439,7 @@ async function renderLocationReport(selFY, cmpFY) {
       const cmpPct = cmpS && cmpS.score_pct != null ? +cmpS.score_pct : null
       const delta = (pct!=null && cmpPct!=null) ? (pct-cmpPct).toFixed(1) : null
       const deltaHTML = delta!=null
-        ? `<span style="font-size:10px;font-weight:700;color:${+delta>=0?'var(--green)':'var(--red)'}">${+delta>=0?'▲':'▼'}${Math.abs(delta)}%</span>`
+        ? `<span style="font-size:12px;font-weight:700;color:${+delta>=0?'var(--green)':'var(--red)'}">${+delta>=0?'▲':'▼'}${Math.abs(delta)}%</span>`
         : ''
       html += `<div class="compliance-card" style="border-left:4px solid ${col}">
         <div class="cc-title">
@@ -5352,7 +5453,7 @@ async function renderLocationReport(selFY, cmpFY) {
           <span class="cc-c">✓ ${s.compliant||0}</span>
           <span class="cc-nc">✗ ${s.non_compliant||0}</span>
           ${missingNote(s)}
-          ${cmpPct!=null?`<span style="font-size:10px;color:#999;margin-left:auto">${esc(cmpFY)}: ${cmpPct}%</span>`:''}
+          ${cmpPct!=null?`<span style="font-size:12px;color:#999;margin-left:auto">${esc(cmpFY)}: ${cmpPct}%</span>`:''}
         </div>`:'<p class="text-xs text-muted italic">No data this FY</p>'}
       </div>`
     })
@@ -5452,7 +5553,7 @@ function renderTreeNodes(nodes, depth) {
                             ${lvlBadge}
                             <span class="emp-code" style="background:rgba(255,255,255,.15);color:#fff;border-color:transparent">${esc(emp.emp_code||'')}</span>
                         </div>
-                        <p style="font-size:11px;color:var(--text);margin-top:2px">${esc(emp.role||'')}</p>
+                        <p style="font-size:12px;color:var(--text);margin-top:2px">${esc(emp.role||'')}</p>
                         ${roles?`<div style="margin-top:6px">${roles}</div>`:''}
                     </div>
                 </div>
@@ -5558,8 +5659,8 @@ async function loadOrgTree(){
   if(fy2){
     const data2=await api.get('/api/org/tree?fy='+encodeURIComponent(fy2)+'&loc='+encodeURIComponent(loc)+'&sect='+encodeURIComponent(sect))
     q('#org-tree-wrap').innerHTML='<div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:16px;overflow-x:auto">'
-      +'<div><div style="background:#0f2540;color:#fff;padding:6px 14px;border-radius:8px;font-size:11px;font-weight:700;font-family:Syne,sans-serif;margin-bottom:12px;display:inline-block">FY '+esc(fy||'All')+'</div><div style="overflow-x:auto">'+drawOrgLevel(orgTreeData,0)+'</div></div>'
-      +'<div><div style="background:#6d28d9;color:#fff;padding:6px 14px;border-radius:8px;font-size:11px;font-weight:700;font-family:Syne,sans-serif;margin-bottom:12px;display:inline-block">FY '+esc(fy2)+'</div><div style="overflow-x:auto">'+drawOrgLevel(data2||[],0)+'</div></div>'
+      +'<div><div style="background:#0f2540;color:#fff;padding:6px 14px;border-radius:8px;font-size:12px;font-weight:700;font-family:Syne,sans-serif;margin-bottom:12px;display:inline-block">FY '+esc(fy||'All')+'</div><div style="overflow-x:auto">'+drawOrgLevel(orgTreeData,0)+'</div></div>'
+      +'<div><div style="background:#6d28d9;color:#fff;padding:6px 14px;border-radius:8px;font-size:12px;font-weight:700;font-family:Syne,sans-serif;margin-bottom:12px;display:inline-block">FY '+esc(fy2)+'</div><div style="overflow-x:auto">'+drawOrgLevel(data2||[],0)+'</div></div>'
       +'</div>'
   } else {
     q('#org-tree-wrap').innerHTML='<div style="overflow-x:auto;padding:16px">'+drawOrgLevel(orgTreeData,0)+'</div>'
@@ -5601,7 +5702,7 @@ function printOrgTree() {
     return `<div class="node-wrap${hasKids?' has-kids':''}">
       <div class="node" style="border-top:3px solid ${lc}">
         <div style="display:flex;gap:5px;align-items:center;margin-bottom:3px">
-          <div style="width:22px;height:22px;border-radius:50%;background:${lc};color:#fff;display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:700;flex-shrink:0">${av(n.name)}</div>
+          <div style="width:22px;height:22px;border-radius:50%;background:${lc};color:#fff;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0">${av(n.name)}</div>
           <div style="min-width:0;flex:1;overflow:hidden">
             <div style="font-weight:700;font-size:9.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${n.name}</div>
             <div style="font-size:7.5px;color:#6b7a99;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${n.emp_code||''} · L${n.level||''}</div>
@@ -5642,12 +5743,15 @@ function printOrgTree() {
   w.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700;800&family=Open+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:var(--font-body);background:var(--bg);color:var(--text);font-size:13px;margin:0;-webkit-font-smoothing:antialiased}
+/* This document is printed on paper: it is light on purpose and shares no token
+   with the dark app. It used to say background:var(--bg);color:var(--text) — both
+   undefined here, so it only looked right by falling back to white and black. */
+body{font-family:'Open Sans',sans-serif;background:#fff;color:#0a1628;font-size:13px;margin:0;-webkit-font-smoothing:antialiased}
 .no-print{margin-bottom:8px}
 .print-hdr{display:flex;justify-content:space-between;align-items:center;padding-bottom:6px;border-bottom:2px solid #0a1628;margin-bottom:10px}
 h1{font-size:13px;font-weight:700;color:#0a1628}
-.meta{font-size:9px;color:#6b7a99;margin-top:1px}
-.legend{display:flex;gap:10px;font-size:8px;color:#6b7a99}
+.meta{font-size:12px;color:#6b7a99;margin-top:1px}
+.legend{display:flex;gap:10px;font-size:12px;color:#6b7a99}
 .leg{display:flex;align-items:center;gap:3px}
 .leg span{width:8px;height:8px;border-radius:2px;display:inline-block}
 
@@ -5681,8 +5785,8 @@ h1{font-size:13px;font-weight:700;color:#0a1628}
 }
 </style></head><body>
 <div class="no-print">
-  <button onclick="window.print()" style="padding:5px 14px;background:#ED1C24;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:11px;margin-right:6px">&#128438; Print / Save PDF</button>
-  <button onclick="window.close()" style="padding:5px 12px;background:#f8fafc;color:#374151;border:1px solid #d1d5db;border-radius:6px;cursor:pointer;font-size:11px">Close</button>
+  <button onclick="window.print()" style="padding:5px 14px;background:#ED1C24;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px;margin-right:6px">&#128438; Print / Save PDF</button>
+  <button onclick="window.close()" style="padding:5px 12px;background:#f8fafc;color:#374151;border:1px solid #d1d5db;border-radius:6px;cursor:pointer;font-size:12px">Close</button>
 </div>
 <div class="print-hdr">
   <div><h1>Organisation Hierarchy — Compliance View</h1>
@@ -5714,8 +5818,8 @@ function drawOrgNode(n,depth){
   const col=dc(n.dept||'Ops')
   const ownPct=n.own?n.own.score_pct:null
   const rPct=n.rollup?n.rollup.score_pct:null
-  const roles=(n.roles||[]).map(r=>'<span class="badge" style="background:'+r.color+';color:#fff;font-size:9px;margin:1px">'+esc(r.code)+'</span>').join('')
-  const locs=(n.locations||[]).map(l=>'<span style="font-size:9px;background:#f1f5f9;border-radius:4px;padding:1px 5px;color:#475569">'+esc(l.code)+'</span>').join('')
+  const roles=(n.roles||[]).map(r=>'<span class="badge" style="background:'+r.color+';color:#fff;font-size:12px;margin:1px">'+esc(r.code)+'</span>').join('')
+  const locs=(n.locations||[]).map(l=>'<span style="font-size:12px;background:var(--surface-2);border-radius:4px;padding:1px 5px;color:var(--muted)">'+esc(l.code)+'</span>').join('')
   const lvlCls='level-'+(n.level||3)
   const mpCnt=(n.mps||[]).length, cpCnt=(n.mps||[]).reduce(function(s,m){return s+(m.cps||[]).length},0)
 
@@ -5732,26 +5836,26 @@ function drawOrgNode(n,depth){
   if(roles)node+=roles
   node+='</div>'
   if(locs)node+='<div style="margin-bottom:5px">'+locs+'</div>'
-  node+='<div style="display:flex;gap:6px;font-size:10px;color:var(--muted);margin-bottom:6px">'
+  node+='<div style="display:flex;gap:6px;font-size:12px;color:var(--muted);margin-bottom:6px">'
   node+='<span>'+mpCnt+' MP</span><span>'+cpCnt+' CP</span><span>'+(n.children&&n.children.length||0)+' reports</span>'
   node+='</div>'
   // Own score
   node+='<div style="margin-top:4px">'
-  node+='<div style="display:flex;justify-content:space-between;font-size:10px;margin-bottom:2px">'
+  node+='<div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:2px">'
   node+='<span style="color:var(--muted)">Own</span>'
   node+='<span style="font-weight:700;color:'+pctCol(ownPct)+'">'+(ownPct!==null?ownPct+'%':'â€”')+'</span></div>'
   node+='<div class="rollup-bar"><div class="rollup-bar-fill" style="width:'+Math.min(ownPct||0,100)+'%;background:'+pctCol(ownPct)+'"></div></div>'
   // Rollup score
-  node+='<div style="display:flex;justify-content:space-between;font-size:10px;margin-top:5px;margin-bottom:2px">'
+  node+='<div style="display:flex;justify-content:space-between;font-size:12px;margin-top:5px;margin-bottom:2px">'
   node+='<span style="color:var(--muted)">Rollup incl. subs</span>'
   node+='<span style="font-weight:900;font-family:\'Syne\',sans-serif;color:'+pctCol(rPct)+'">'+(rPct!==null?rPct+'%':'â€”')+'</span></div>'
   node+='<div class="rollup-bar"><div class="rollup-bar-fill" style="width:'+Math.min(rPct||0,100)+'%;background:'+pctCol(rPct)+'"></div></div>'
-  node+='<div style="font-size:9px;color:var(--muted);margin-top:3px">'+(n.rollup&&n.rollup.expected?n.rollup.scored+'/'+n.rollup.expected+' submitted':'No data')+'</div>'
+  node+='<div style="font-size:12px;color:var(--muted);margin-top:3px">'+(n.rollup&&n.rollup.expected?n.rollup.scored+'/'+n.rollup.expected+' submitted':'No data')+'</div>'
   node+='</div>'
   // Actions
   node+='<div style="display:flex;gap:4px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">'
-  node+='<button class="btn btn-ghost btn-sm flex-1" style="font-size:10px" onclick="openProfile(\''+n.id+'\',event)">Profile</button>'
-  node+='<button class="btn btn-ghost btn-sm" style="font-size:10px" onclick="openOrgActions(\''+n.id+'\',event)">Manage</button>'
+  node+='<button class="btn btn-ghost btn-sm flex-1" style="font-size:12px" onclick="openProfile(\''+n.id+'\',event)">Profile</button>'
+  node+='<button class="btn btn-ghost btn-sm" style="font-size:12px" onclick="openOrgActions(\''+n.id+'\',event)">Manage</button>'
   node+='</div></div>'
 
   if(n.children&&n.children.length){
@@ -5837,7 +5941,7 @@ function openAddEmpToOrg(){
 function renderCascadeBuilder(){
   const byParent={}
   S.cascade.forEach(function(lnk){if(!byParent[lnk.superior_emp_id])byParent[lnk.superior_emp_id]=[];byParent[lnk.superior_emp_id].push(lnk)})
-  let html='<div class="info-box mb-16" style="border-left:4px solid #ED1C24"><p><strong>Cascade rule:</strong> Superior\'s <span style="background:#1d4ed8;color:#fff;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:700">CP</span> becomes subordinate\'s <span style="background:#15803d;color:#fff;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:700">MP</span>. Click <strong>+ New Link</strong> to map the chain.</p></div>'
+  let html='<div class="info-box mb-16" style="border-left:4px solid #ED1C24"><p><strong>Cascade rule:</strong> Superior\'s <span style="background:#1d4ed8;color:#fff;padding:1px 6px;border-radius:4px;font-size:12px;font-weight:700">CP</span> becomes subordinate\'s <span style="background:#15803d;color:#fff;padding:1px 6px;border-radius:4px;font-size:12px;font-weight:700">MP</span>. Click <strong>+ New Link</strong> to map the chain.</p></div>'
   html+='<div class="section-head"><div><h2>Cascade Links</h2><p>'+S.cascade.length+' links configured</p></div>'
   html+='<button class="btn btn-primary btn-sm" onclick="openCascadeForm()">+ New Link</button></div>'
   if(!S.cascade.length){
@@ -5860,20 +5964,20 @@ function renderCascadeBuilder(){
         const child=getEmp(lnk.subordinate_emp_id)
         html+='<div style="display:flex;align-items:flex-start;gap:8px;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)">'
         html+='<div style="flex:1">'
-        html+='<div style="display:flex;gap:8px;align-items:center;padding:10px 12px;background:#fff;border:1.5px solid #3b82f6;border-left:5px solid #1d4ed8;border-radius:8px;margin-bottom:4px">'
-        html+='<span style="font-size:9px;font-weight:800;letter-spacing:.6px;background:#1d4ed8;color:#fff;padding:2px 7px;border-radius:4px;flex-shrink:0">CP</span>'
-        html+='<span style="font-family:monospace;font-size:11px;font-weight:700;color:#1d4ed8;flex-shrink:0">'+esc(lnk.cp_ref||'—')+'</span>'
-        html+='<span style="font-size:12px;font-weight:600;color:#0f172a;flex:1">'+esc(lnk.cp_title||'')+'</span>'
-        html+='<span style="font-size:10px;color:#3b82f6;font-weight:700">Superior\'s CP</span></div>'
-        html+='<div style="text-align:center;font-size:12px;font-weight:700;color:#ED1C24;padding:3px 0;letter-spacing:1px">&#8595; becomes MP for &#8595;</div>'
-        html+='<div style="display:flex;gap:8px;align-items:center;padding:10px 12px;background:#f0fdf4;border:1.5px solid #16a34a;border-left:5px solid #15803d;border-radius:8px">'
+        html+='<div style="display:flex;gap:8px;align-items:center;padding:10px 12px;background:var(--surface-2);border:1.5px solid #3b82f6;border-left:5px solid #1d4ed8;border-radius:8px;margin-bottom:4px">'
+        html+='<span style="font-size:12px;font-weight:800;letter-spacing:.6px;background:#1d4ed8;color:#fff;padding:2px 7px;border-radius:4px;flex-shrink:0">CP</span>'
+        html+='<span style="font-family:monospace;font-size:12px;font-weight:700;color:var(--blue);flex-shrink:0">'+esc(lnk.cp_ref||'—')+'</span>'
+        html+='<span style="font-size:12px;font-weight:600;color:var(--text);flex:1">'+esc(lnk.cp_title||'')+'</span>'
+        html+='<span style="font-size:12px;color:var(--blue);font-weight:700">Superior\'s CP</span></div>'
+        html+='<div style="text-align:center;font-size:12px;font-weight:700;color:var(--red);padding:3px 0;letter-spacing:1px">&#8595; becomes MP for &#8595;</div>'
+        html+='<div style="display:flex;gap:8px;align-items:center;padding:10px 12px;background:var(--tint-green);border:1.5px solid #16a34a;border-left:5px solid #15803d;border-radius:8px">'
         if(child)html+='<div class="avatar avatar-sm" style="background:'+dc(child.dept)+'">'+av(child.name)+'</div>'
-          +'<div style="flex-shrink:0;margin-right:4px"><p style="font-size:11px;font-weight:700;color:#0f172a">'+esc(child.name)+'</p>'
-          +'<p style="font-size:9px;color:#6b7a99">'+esc(child.emp_code||'')+' · L'+child.level+'</p></div>'
-        html+='<span style="font-size:9px;font-weight:800;letter-spacing:.6px;background:#15803d;color:#fff;padding:2px 7px;border-radius:4px;flex-shrink:0">MP</span>'
-        html+='<span style="font-family:monospace;font-size:11px;font-weight:700;color:#15803d;flex-shrink:0">'+esc(lnk.mp_ref||'—')+'</span>'
-        html+='<span style="font-size:12px;font-weight:600;color:#0f172a;flex:1">'+esc(lnk.mp_title||'')+'</span>'
-        html+='<span style="font-size:10px;color:#16a34a;font-weight:700">Subordinate\'s MP</span></div></div>'
+          +'<div style="flex-shrink:0;margin-right:4px"><p style="font-size:12px;font-weight:700;color:var(--text)">'+esc(child.name)+'</p>'
+          +'<p style="font-size:12px;color:var(--muted)">'+esc(child.emp_code||'')+' · L'+child.level+'</p></div>'
+        html+='<span style="font-size:12px;font-weight:800;letter-spacing:.6px;background:#15803d;color:#fff;padding:2px 7px;border-radius:4px;flex-shrink:0">MP</span>'
+        html+='<span style="font-family:monospace;font-size:12px;font-weight:700;color:var(--green);flex-shrink:0">'+esc(lnk.mp_ref||'—')+'</span>'
+        html+='<span style="font-size:12px;font-weight:600;color:var(--text);flex:1">'+esc(lnk.mp_title||'')+'</span>'
+        html+='<span style="font-size:12px;color:#16a34a;font-weight:700">Subordinate\'s MP</span></div></div>'
         html+='<button class="btn-icon" style="color:var(--blue);flex-shrink:0;margin-right:4px" onclick="openEditCascadeLink(\''+lnk.id+'\',\''+lnk.superior_emp_id+'\',\''+lnk.superior_cp_id+'\'\',\''+lnk.subordinate_emp_id+'\'\',\''+lnk.subordinate_mp_id+'\')" title="Edit">&#9998;</button>'
         html+='<button class="btn-icon" style="color:var(--red);flex-shrink:0" onclick="delCascadeLink(\''+lnk.id+'\')">' + '&#128465;</button></div>'
       })
@@ -5953,7 +6057,7 @@ function refreshCascadePreview(){
   if(pid&&cid&&eid){
     const pe=getEmp(pid),cp=S.cps.find(function(c){return c.id===cid}),ce=getEmp(eid),mp=mid?S.mps.find(function(m){return m.id===mid}):null
     prev.style.display=''
-    prev.innerHTML='<div style="background:#f8fafc;border:1.5px solid var(--border);border-radius:10px;padding:12px">'
+    prev.innerHTML='<div style="background:var(--surface-2);border:1.5px solid var(--border);border-radius:10px;padding:12px">'
       +'<p class="text-xxs text-muted font-bold" style="text-transform:uppercase;margin-bottom:8px">Preview</p>'
       +'<div style="display:flex;gap:8px;align-items:center;margin-bottom:4px">'
       +(pe?'<div class="avatar avatar-sm" style="background:'+dc(pe.dept)+'">'+av(pe.name)+'</div>':'')
@@ -6119,7 +6223,7 @@ function _comboHtml(nid, field, placeholder, currentVal, currentLabel){
   const listId  = 'cbl-'+nid+'-'+field
   return `<div class="creator-combo" style="position:relative;flex:1;min-width:0">
     <input class="form-input" id="${inputId}" autocomplete="off"
-      style="font-size:11px;height:28px;width:100%;box-sizing:border-box"
+      style="font-size:12px;height:28px;width:100%;box-sizing:border-box"
       placeholder="${esc(placeholder)}" value="${esc(currentLabel||currentVal)}"
       onfocus="creatorComboOpen('${nid}','${field}')"
       oninput="creatorComboFilter('${nid}','${field}',this.value)"
@@ -6156,17 +6260,17 @@ function creatorComboFilter(nid, field, q){
   if(ql) matchList.push({value:q, label:q, meta:null, isNew:true})
   _comboMatchCache[cacheKey] = matchList
   let html = matched.slice(0,40).map(function(it, idx){
-    return '<div class="creator-combo-item" style="padding:6px 10px;cursor:pointer;font-size:11px;border-bottom:1px solid var(--border)" onmousedown="creatorComboPickIdx(\'' + nid + '\',\'' + field + '\',' + idx + ')">'
+    return '<div class="creator-combo-item" style="padding:6px 10px;cursor:pointer;font-size:12px;border-bottom:1px solid var(--border)" onmousedown="creatorComboPickIdx(\'' + nid + '\',\'' + field + '\',' + idx + ')">'
       + '<span style="color:var(--text)">' + esc(it.label) + '</span>'
-      + (it.sub ? '<span style="color:var(--muted);font-size:9px;margin-left:4px">' + esc(it.sub) + '</span>' : '')
+      + (it.sub ? '<span style="color:var(--muted);font-size:12px;margin-left:4px">' + esc(it.sub) + '</span>' : '')
       + '</div>'
   }).join('')
   if(ql){
     const newIdx = matched.slice(0,40).length
-    html += '<div class="creator-combo-item" style="padding:6px 10px;cursor:pointer;font-size:11px;color:var(--accent)" onmousedown="creatorComboPickIdx(\'' + nid + '\',\'' + field + '\',' + newIdx + ')">'
+    html += '<div class="creator-combo-item" style="padding:6px 10px;cursor:pointer;font-size:12px;color:var(--accent)" onmousedown="creatorComboPickIdx(\'' + nid + '\',\'' + field + '\',' + newIdx + ')">'
       + '+ Create new: <strong>' + esc(q) + '</strong></div>'
   }
-  listEl.innerHTML = html || '<div style="padding:8px 10px;font-size:11px;color:var(--muted)">No matches</div>'
+  listEl.innerHTML = html || '<div style="padding:8px 10px;font-size:12px;color:var(--muted)">No matches</div>'
   listEl.style.display = 'block'
 }
 function creatorComboPickIdx(nid, field, idx){
@@ -6252,7 +6356,7 @@ function renderMpcpCreator(){
     <div class="flex" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
       <div>
         <h4 style="margin:0">&#10024; MPCP Creator</h4>
-        <p style="margin:4px 0 0;font-size:11px">Build Role &rarr; MP &rarr; CP outline. Refs auto-computed. Draft stays local until <strong>Publish</strong>.</p>
+        <p style="margin:4px 0 0;font-size:12px">Build Role &rarr; MP &rarr; CP outline. Refs auto-computed. Draft stays local until <strong>Publish</strong>.</p>
       </div>
       <div class="flex gap-8" style="flex-wrap:wrap">
         <button class="btn btn-ghost btn-sm" onclick="creatorAddRole()">+ Add Role</button>
@@ -6263,11 +6367,11 @@ function renderMpcpCreator(){
       </div>
     </div>
   </div>
-  <div style="padding:8px 12px;background:var(--bg-2);border-bottom:1px solid var(--border);display:flex;gap:12px;align-items:center;font-size:10px;color:var(--muted)">
-    <span style="display:inline-flex;align-items:center;gap:4px"><span class="badge" style="background:#5b21b61a;color:#5b21b6;font-size:8px">ROLE</span> → Role grouping</span>
-    <span style="display:inline-flex;align-items:center;gap:4px"><span class="badge" style="background:#1d4ed81a;color:#1d4ed8;font-size:8px">MP</span> → Managing Point</span>
-    <span style="display:inline-flex;align-items:center;gap:4px"><span class="badge" style="background:#15803d1a;color:#15803d;font-size:8px">CP</span> → Checking Point (assign owner + target)</span>
-    <span style="margin-left:auto;font-size:9px">FY ${esc(S.currentFY||'—')}</span>
+  <div style="padding:8px 12px;background:var(--bg-2);border-bottom:1px solid var(--border);display:flex;gap:12px;align-items:center;font-size:12px;color:var(--muted)">
+    <span style="display:inline-flex;align-items:center;gap:4px"><span class="badge" style="background:#5b21b61a;color:var(--violet);font-size:12px">ROLE</span> → Role grouping</span>
+    <span style="display:inline-flex;align-items:center;gap:4px"><span class="badge" style="background:#1d4ed81a;color:var(--blue);font-size:12px">MP</span> → Managing Point</span>
+    <span style="display:inline-flex;align-items:center;gap:4px"><span class="badge" style="background:#15803d1a;color:var(--green);font-size:12px">CP</span> → Checking Point (assign owner + target)</span>
+    <span style="margin-left:auto;font-size:12px">FY ${esc(S.currentFY||'—')}</span>
   </div>
   <div id="creator-tree" style="padding:8px 0">`
   html += _renderCreatorNodes(S.creatorTree, [], 0)
@@ -6310,55 +6414,55 @@ function _renderCreatorNodes(nodes, path, depth){
       // would be created and then report nothing at all (policy 3.2)
       const scoreable = !!n.direction && n.tolerance !== undefined && n.tolerance !== null && n.tolerance !== ''
       const ready = hasTarget && hasOwner && scoreable
-      perfBadge = `<span class="perf-badge" title="Ready to publish: numeric target, owner, direction and tolerance" style="font-size:9px;padding:1px 5px;border-radius:4px;
+      perfBadge = `<span class="perf-badge" title="Ready to publish: numeric target, owner, direction and tolerance" style="font-size:12px;padding:1px 5px;border-radius:4px;
         background:${ready?'#dcfce7':'#fef9c3'};color:${ready?'#15803d':'#854d0e'}">
         ${ready ? '✓ Perf Ready' : (scoreable ? '⚠ Incomplete' : '⚠ Not scoreable')}</span>`
     }
 
     html += `<div style="margin-left:${indent}px;border-left:2px solid ${kindColor}22;${closed?'opacity:.5':''}background:${bgColor}" class="creator-row" data-id="${n.id}">`
     html += `<div style="display:flex;gap:6px;align-items:center;padding:5px 8px;border-bottom:1px solid var(--border);flex-wrap:wrap">`
-    html += `<span class="badge" style="background:${kindColor}1a;color:${kindColor};font-size:8px;flex-shrink:0">${n.kind.toUpperCase()}</span>`
-    html += `<span style="font-family:monospace;font-size:9px;color:var(--muted);flex-shrink:0;width:80px">${esc(ref)}</span>`
+    html += `<span class="badge" style="background:${kindColor}1a;color:${kindColor};font-size:12px;flex-shrink:0">${n.kind.toUpperCase()}</span>`
+    html += `<span style="font-family:monospace;font-size:12px;color:var(--muted);flex-shrink:0;width:80px">${esc(ref)}</span>`
 
     // Title combobox
     html += _comboHtml(n.id, 'text', 'Title / description…', n.text, n.text)
 
     if(n.kind !== 'role'){
       // UoM
-      html += `<input class="form-input" style="width:60px;height:28px;font-size:11px" placeholder="UoM"
+      html += `<input class="form-input" style="width:60px;height:28px;font-size:12px" placeholder="UoM"
         value="${esc(n.uom||'')}" onchange="creatorSet('${n.id}','uom',this.value)">`
       // Target (numeric)
-      html += `<input class="form-input" style="width:65px;height:28px;font-size:11px" type="number" step="any"
+      html += `<input class="form-input" style="width:65px;height:28px;font-size:12px" type="number" step="any"
         placeholder="Target" value="${esc(n.targetVal||'')}" onchange="creatorSet('${n.id}','targetVal',this.value)">`
       // Unit dropdown
-      html += `<select class="form-select" style="width:75px;height:28px;font-size:11px" onchange="creatorSet('${n.id}','unit',this.value)">`
+      html += `<select class="form-select" style="width:75px;height:28px;font-size:12px" onchange="creatorSet('${n.id}','unit',this.value)">`
       html += CREATOR_UNITS.map(function(u){ return '<option'+(u===n.unit?' selected':'')+'>'+u+'</option>' }).join('')
       html += `</select>`
       // Freq dropdown
-      html += `<select class="form-select" style="width:95px;height:28px;font-size:11px" onchange="creatorSet('${n.id}','freq',this.value)">`
+      html += `<select class="form-select" style="width:95px;height:28px;font-size:12px" onchange="creatorSet('${n.id}','freq',this.value)">`
       html += CREATOR_FREQS.map(function(f){ return '<option'+(f===n.freq?' selected':'')+'>'+f+'</option>' }).join('')
       html += `</select>`
     }
 
     if(n.kind==='cp'){
       // Owner combobox
-      html += `<div style="font-size:9px;color:var(--muted);flex-shrink:0">Owner:</div>`
+      html += `<div style="font-size:12px;color:var(--muted);flex-shrink:0">Owner:</div>`
       html += _comboHtml(n.id, 'owner', 'Employee name / code…', n.ownerCode, n.ownerName||n.ownerCode)
       // Report source
-      html += `<input class="form-input" style="width:90px;height:28px;font-size:11px" placeholder="Report source"
+      html += `<input class="form-input" style="width:90px;height:28px;font-size:12px" placeholder="Report source"
         value="${esc(n.source||'')}" onchange="creatorSet('${n.id}','source',this.value)">`
       // A published CP must be scoreable: direction and tolerance, per policy 3.1/3.2
-      html += `<select class="form-select" style="width:95px;height:28px;font-size:11px"
+      html += `<select class="form-select" style="width:95px;height:28px;font-size:12px"
         title="Which way is better? A CP cannot be scored without this."
         onchange="creatorSet('${n.id}','direction',this.value)">`
       html += [['','Direction…'],['higher_better','Higher ↑'],['lower_better','Lower ↓'],['range','In band']]
         .map(function(o){ return '<option value="'+o[0]+'"'+(o[0]===(n.direction||'')?' selected':'')+'>'+o[1]+'</option>' }).join('')
       html += `</select>`
-      html += `<input class="form-input" style="width:70px;height:28px;font-size:11px" type="number" step="any" min="0"
+      html += `<input class="form-input" style="width:70px;height:28px;font-size:12px" type="number" step="any" min="0"
         title="Tolerance %. There is no default; 0 means the target itself is the threshold."
         placeholder="Tol %" value="${n.tolerance!=null?esc(String(n.tolerance)):''}"
         onchange="creatorSet('${n.id}','tolerance',this.value)">`
-      html += `<input class="form-input" style="width:65px;height:28px;font-size:11px" type="number" step="any" min="0"
+      html += `<input class="form-input" style="width:65px;height:28px;font-size:12px" type="number" step="any" min="0"
         title="Weight in its MP. Blank means an equal share; the CPs under one MP must total 100."
         placeholder="Weight" value="${n.weight!=null?esc(String(n.weight)):''}"
         onchange="creatorSet('${n.id}','weight',this.value)">`
@@ -6366,7 +6470,7 @@ function _renderCreatorNodes(nodes, path, depth){
       const isHOD = S.authUser && (S.authUser.level===1 || S.authUser.level==='1')
       if(isHOD){
         const delegateLabel = n.delegateName || (n.delegateId ? '…' : '')
-        html += `<div style="font-size:9px;color:#d97706;flex-shrink:0;font-weight:700">▼ Delegate:</div>`
+        html += `<div style="font-size:12px;color:var(--amber);flex-shrink:0;font-weight:700">▼ Delegate:</div>`
         html += _comboHtml(n.id, 'delegate', 'Assign to employee…', n.delegateId||'', delegateLabel)
       }
       html += perfBadge
@@ -6377,7 +6481,7 @@ function _renderCreatorNodes(nodes, path, depth){
       html += `<button class="btn btn-ghost btn-sm" style="flex-shrink:0" onclick="creatorAddChild('${n.id}')">+ ${n.kind==='role'?'MP':'CP'}</button>`
     }
     html += `<button class="btn btn-ghost btn-sm" style="flex-shrink:0" onclick="creatorToggleStatus('${n.id}')">${closed?'&#128275;':'&#128274;'}</button>`
-    html += `<button class="btn btn-sm" style="flex-shrink:0;background:#fee2e2;color:#b91c1c;padding:2px 8px;font-size:11px" onclick="creatorDelete('${n.id}')">&#10005;</button>`
+    html += `<button class="btn btn-sm" style="flex-shrink:0;background:var(--tint-red);color:var(--red);padding:2px 8px;font-size:12px" onclick="creatorDelete('${n.id}')">&#10005;</button>`
 
     html += '</div></div>'
     html += _renderCreatorNodes(n.children, p, depth+1)
@@ -6555,7 +6659,7 @@ function creatorShowUpload(){
         <div style="padding:16px 20px;background:linear-gradient(135deg,rgba(16,223,138,.1),rgba(45,158,255,.06));border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
           <div>
             <h3 style="font-size:14px;font-weight:700;color:var(--text)">&#8679; Upload MPCP Excel</h3>
-            <p style="font-size:11px;color:var(--muted);margin-top:2px">Import from Creator format or your existing MPCP file</p>
+            <p style="font-size:12px;color:var(--muted);margin-top:2px">Import from Creator format or your existing MPCP file</p>
           </div>
           <button onclick="creatorCloseUpload()" style="background:none;border:none;cursor:pointer;color:var(--muted);font-size:18px;line-height:1">&#10005;</button>
         </div>
@@ -6568,10 +6672,10 @@ function creatorShowUpload(){
             ondrop="event.preventDefault();this.style.borderColor='rgba(16,223,138,.3)';this.style.background='rgba(16,223,138,.03)';creatorHandleFileDrop(event)">
             <div style="font-size:32px;margin-bottom:8px">&#128196;</div>
             <div style="font-weight:700;color:var(--green);font-size:13px">Drop your Excel file here</div>
-            <div style="font-size:11px;color:var(--muted);margin-top:4px">or click to browse — .xlsx files only</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:4px">or click to browse — .xlsx files only</div>
             <div style="margin-top:12px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
-              <a href="/api/mpcp/export_template" onclick="event.stopPropagation()" style="font-size:10px;color:var(--blue);text-decoration:none;border:1px solid rgba(45,158,255,.3);padding:4px 12px;border-radius:20px;background:rgba(45,158,255,.06)">&#8595; Download Blank Template</a>
-              <button onclick="event.stopPropagation();exportCreatorDraft()" style="font-size:10px;color:var(--amber);background:rgba(255,176,32,.06);border:1px solid rgba(255,176,32,.3);padding:4px 12px;border-radius:20px;cursor:pointer;font-family:var(--font)">&#8595; Export Current Draft First</button>
+              <a href="/api/mpcp/export_template" onclick="event.stopPropagation()" style="font-size:12px;color:var(--blue);text-decoration:none;border:1px solid rgba(45,158,255,.3);padding:4px 12px;border-radius:20px;background:rgba(45,158,255,.06)">&#8595; Download Blank Template</a>
+              <button onclick="event.stopPropagation();exportCreatorDraft()" style="font-size:12px;color:var(--amber);background:rgba(255,176,32,.06);border:1px solid rgba(255,176,32,.3);padding:4px 12px;border-radius:20px;cursor:pointer;font-family:var(--font)">&#8595; Export Current Draft First</button>
             </div>
           </div>
           <input type="file" id="creator-file-inp" accept=".xlsx,.xls" style="display:none" onchange="creatorHandleFileSelect(this)">
@@ -6591,11 +6695,11 @@ function creatorShowUpload(){
             <!-- Warnings -->
             <div id="creator-parse-warnings" style="margin-bottom:12px"></div>
             <!-- Tree preview -->
-            <div style="font-size:10px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;margin-bottom:8px">Preview — parsed tree</div>
+            <div style="font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;margin-bottom:8px">Preview — parsed tree</div>
             <div id="creator-upload-tree" style="border:1px solid var(--border);border-radius:8px;max-height:280px;overflow-y:auto;background:var(--bg-3)"></div>
             <!-- Actions -->
             <div style="display:flex;gap:8px;margin-top:16px;align-items:center;flex-wrap:wrap">
-              <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer">
+              <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer">
                 <input type="checkbox" id="creator-upload-merge" style="accent-color:var(--green)">
                 Merge with existing draft (unchecked = replace draft)
               </label>
@@ -6677,8 +6781,8 @@ function _renderUploadPreview(d){
     return '<div onclick="'+(clickable?"document.getElementById('"+s.id+"').scrollIntoView({behavior:'smooth'})":'')+'" '
       +'style="background:var(--surface);border:1px solid '+(clickable?s.c.replace(')',',0.4)').replace('var(','rgba('):'var(--border)')+';border-radius:8px;padding:10px 16px;flex:1;min-width:80px;text-align:center;'+(clickable?'cursor:pointer;':'')+'transition:.2s">'
       +'<div style="font-size:20px;font-weight:800;font-family:var(--font-mono);color:'+s.c+'">'+s.v+'</div>'
-      +'<div style="font-size:9px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin-top:2px">'+s.l+'</div>'
-      +(clickable?'<div style="font-size:8px;color:'+s.c+';margin-top:3px">click to view ↓</div>':'')
+      +'<div style="font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin-top:2px">'+s.l+'</div>'
+      +(clickable?'<div style="font-size:12px;color:'+s.c+';margin-top:3px">click to view ↓</div>':'')
       +'</div>';
   }).join('');
 
@@ -6690,21 +6794,21 @@ function _renderUploadPreview(d){
   } else {
     nodes.forEach(function(rn){
       treeHtml+='<div style="padding:8px 12px;border-bottom:1px solid var(--border-light);background:rgba(255,176,32,.04)">'
-        +'<span style="font-size:9px;font-weight:700;color:var(--amber);background:rgba(255,176,32,.12);padding:1px 6px;border-radius:4px;margin-right:6px">ROLE</span>'
-        +'<span style="font-size:11px;color:var(--text);font-weight:600">'+esc((rn.text||'').slice(0,80))+'</span>'
-        +'<span style="font-size:9px;color:var(--muted);margin-left:8px">'+((rn.children||[]).length)+' MPs</span></div>';
+        +'<span style="font-size:12px;font-weight:700;color:var(--amber);background:rgba(255,176,32,.12);padding:1px 6px;border-radius:4px;margin-right:6px">ROLE</span>'
+        +'<span style="font-size:12px;color:var(--text);font-weight:600">'+esc((rn.text||'').slice(0,80))+'</span>'
+        +'<span style="font-size:12px;color:var(--muted);margin-left:8px">'+((rn.children||[]).length)+' MPs</span></div>';
       (rn.children||[]).forEach(function(mn){
         treeHtml+='<div style="padding:6px 12px 6px 28px;border-bottom:1px solid var(--border-light);background:rgba(45,158,255,.03)">'
-          +'<span style="font-size:9px;font-weight:700;color:var(--blue);background:rgba(45,158,255,.12);padding:1px 6px;border-radius:4px;margin-right:6px">MP</span>'
-          +'<span style="font-size:10px;font-family:var(--font-mono);color:var(--blue);margin-right:8px">'+esc(mn.ref||'')+'</span>'
-          +'<span style="font-size:11px;color:var(--text-2)">'+esc((mn.text||'').slice(0,60))+'</span>'
-          +'<span style="font-size:9px;color:var(--muted);margin-left:8px">'+((mn.children||[]).length)+' CPs</span></div>';
+          +'<span style="font-size:12px;font-weight:700;color:var(--blue);background:rgba(45,158,255,.12);padding:1px 6px;border-radius:4px;margin-right:6px">MP</span>'
+          +'<span style="font-size:12px;font-family:var(--font-mono);color:var(--blue);margin-right:8px">'+esc(mn.ref||'')+'</span>'
+          +'<span style="font-size:12px;color:var(--text-2)">'+esc((mn.text||'').slice(0,60))+'</span>'
+          +'<span style="font-size:12px;color:var(--muted);margin-left:8px">'+((mn.children||[]).length)+' CPs</span></div>';
         (mn.children||[]).forEach(function(cn){
           treeHtml+='<div style="padding:5px 12px 5px 48px;border-bottom:1px solid var(--border-light)">'
-            +'<span style="font-size:9px;font-weight:700;color:var(--green);background:rgba(16,223,138,.12);padding:1px 6px;border-radius:4px;margin-right:6px">CP</span>'
-            +'<span style="font-size:9px;font-family:var(--font-mono);color:var(--green);margin-right:8px">'+esc(cn.ref||'')+'</span>'
-            +'<span style="font-size:10px;color:var(--text-2)">'+esc((cn.text||'').slice(0,55))+'</span>'
-            +(cn.owner_name?'<span style="font-size:9px;color:var(--amber);margin-left:8px">&#128100; '+esc(cn.owner_name)+'</span>':'')
+            +'<span style="font-size:12px;font-weight:700;color:var(--green);background:rgba(16,223,138,.12);padding:1px 6px;border-radius:4px;margin-right:6px">CP</span>'
+            +'<span style="font-size:12px;font-family:var(--font-mono);color:var(--green);margin-right:8px">'+esc(cn.ref||'')+'</span>'
+            +'<span style="font-size:12px;color:var(--text-2)">'+esc((cn.text||'').slice(0,55))+'</span>'
+            +(cn.owner_name?'<span style="font-size:12px;color:var(--amber);margin-left:8px">&#128100; '+esc(cn.owner_name)+'</span>':'')
             +'</div>';
         });
       });
@@ -6733,12 +6837,12 @@ function _renderUploadPreview(d){
     var realSkipped=skipped.filter(function(s){return !((s.reason||'').includes('Header')||(s.reason||'').includes('hint'))});
     detailHtml+='<div id="upl-sec-skipped" style="margin-bottom:14px">'
       +'<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">'
-      +'<span style="font-size:11px;font-weight:700;color:#FF6B6B">&#9940; '+skipped.length+' Skipped Row'+(skipped.length>1?'s':'')+'</span>'
-      +(realSkipped.length?'<span style="font-size:10px;color:var(--muted)">'+realSkipped.length+' need fixing · '+autoSkipped.length+' auto-skipped (headers/notes)</span>'
-        :'<span style="font-size:10px;color:var(--muted)">All are header/note rows — no action needed</span>')
+      +'<span style="font-size:12px;font-weight:700;color:#FF6B6B">&#9940; '+skipped.length+' Skipped Row'+(skipped.length>1?'s':'')+'</span>'
+      +(realSkipped.length?'<span style="font-size:12px;color:var(--muted)">'+realSkipped.length+' need fixing · '+autoSkipped.length+' auto-skipped (headers/notes)</span>'
+        :'<span style="font-size:12px;color:var(--muted)">All are header/note rows — no action needed</span>')
       +'</div>'
       +'<div style="border:1px solid rgba(255,107,107,.2);border-radius:8px;overflow:hidden">'
-      +'<table style="width:100%;border-collapse:collapse;font-size:10px">'
+      +'<table style="width:100%;border-collapse:collapse;font-size:12px">'
       +'<thead><tr style="background:rgba(255,107,107,.07)">'
       +'<th style="padding:7px 10px;text-align:left;color:#FF6B6B;font-weight:700;letter-spacing:.4px;width:52px">ROW</th>'
       +'<th style="padding:7px 10px;text-align:left;color:#FF6B6B;font-weight:700;letter-spacing:.4px;width:200px">REASON</th>'
@@ -6753,7 +6857,7 @@ function _renderUploadPreview(d){
           +'<td style="padding:6px 10px;color:'+(isAuto?'var(--muted)':'var(--text-2)')+'">'+esc(s.reason||'')+'</td>'
           +'<td style="padding:6px 10px;color:var(--muted);font-style:italic;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(s.preview||'')+'">'
             +esc((s.preview||'—').slice(0,70))+'</td>'
-          +'<td style="padding:6px 10px;color:'+(isAuto?'var(--muted)':'var(--green)')+';font-size:9px">'+esc(fixHint(s.reason))+'</td>'
+          +'<td style="padding:6px 10px;color:'+(isAuto?'var(--muted)':'var(--green)')+';font-size:12px">'+esc(fixHint(s.reason))+'</td>'
           +'</tr>';
       }).join('')
       +'</tbody></table></div></div>';
@@ -6762,11 +6866,11 @@ function _renderUploadPreview(d){
   if(warnings.length){
     detailHtml+='<div id="upl-sec-warnings" style="margin-bottom:12px">'
       +'<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">'
-      +'<span style="font-size:11px;font-weight:700;color:var(--amber)">&#9888; '+warnings.length+' Warning'+(warnings.length>1?'s':'')+'</span>'
-      +'<span style="font-size:10px;color:var(--muted)">Imported but may need review</span>'
+      +'<span style="font-size:12px;font-weight:700;color:var(--amber)">&#9888; '+warnings.length+' Warning'+(warnings.length>1?'s':'')+'</span>'
+      +'<span style="font-size:12px;color:var(--muted)">Imported but may need review</span>'
       +'</div>'
       +'<div style="border:1px solid rgba(255,176,32,.2);border-radius:8px;overflow:hidden">'
-      +'<table style="width:100%;border-collapse:collapse;font-size:10px"><tbody>'
+      +'<table style="width:100%;border-collapse:collapse;font-size:12px"><tbody>'
       +warnings.map(function(w,i){
         return '<tr style="border-top:1px solid rgba(255,255,255,.04);background:'+(i%2?'rgba(255,176,32,.03)':'transparent')+'">'
           +'<td style="padding:6px 10px;font-family:var(--font-mono);color:var(--amber);font-weight:700;width:30px">'+(i+1)+'</td>'
@@ -6776,7 +6880,7 @@ function _renderUploadPreview(d){
   }
 
   if(!skipped.length && !warnings.length){
-    detailHtml='<div style="padding:8px 14px;background:rgba(16,223,138,.06);border:1px solid rgba(16,223,138,.2);border-radius:8px;font-size:11px;color:var(--green);margin-bottom:12px">&#10003; Clean import — no skipped rows or warnings</div>';
+    detailHtml='<div style="padding:8px 14px;background:rgba(16,223,138,.06);border:1px solid rgba(16,223,138,.2);border-radius:8px;font-size:12px;color:var(--green);margin-bottom:12px">&#10003; Clean import — no skipped rows or warnings</div>';
   }
   wb2.innerHTML=detailHtml;
   document.getElementById('creator-upload-preview').style.display='block';
@@ -6883,7 +6987,7 @@ function selectAssignEmp(id){
         const cpOn=ownCPs.includes(cp.id)&&mpOn
         h+='<div class="item-row" id="cp-row-'+cp.id+'" style="margin-left:22px;padding:2px 6px;opacity:'+(mpOn?'1':'0.4')+'">'
         h+='<input type="checkbox" id="asgn-cp-'+cp.id+'" '+(cpOn?'checked':'')+(!mpOn?' disabled':'')+' >'
-        h+='<span class="ref-badge ref-badge-blue" style="font-size:8px">'+esc(cp.ref)+'</span>'
+        h+='<span class="ref-badge ref-badge-blue" style="font-size:12px">'+esc(cp.ref)+'</span>'
         h+='<span class="text-xs flex-1">'+esc(cp.title.slice(0,44))+'</span></div>'
       })
       h+='</div>'
@@ -6905,12 +7009,12 @@ function selectAssignEmp(id){
       const bundleId='rb-'+rid
       bodyHtml+='<div style="border:1.5px solid '+bc+'44;border-radius:8px;margin-bottom:10px;overflow:hidden">'
       bodyHtml+='<div style="background:'+bc+'18;padding:7px 10px;display:flex;align-items:center;gap:8px">'
-      bodyHtml+='<span class="badge" style="background:'+bc+';color:#fff;font-size:9px">ROLE</span>'
+      bodyHtml+='<span class="badge" style="background:'+bc+';color:#fff;font-size:12px">ROLE</span>'
       bodyHtml+='<span style="font-weight:700;font-size:12px;flex:1">'+esc(role.name||role.code)+'</span>'
-      bodyHtml+='<button type="button" style="font-size:10px;color:var(--muted);background:none;border:none;cursor:pointer" data-bid="'+bundleId+'" onclick="toggleRoleBundle(this.dataset.bid)">&#9660; collapse</button>'
+      bodyHtml+='<button type="button" style="font-size:12px;color:var(--muted);background:none;border:none;cursor:pointer" data-bid="'+bundleId+'" onclick="toggleRoleBundle(this.dataset.bid)">&#9660; collapse</button>'
       bodyHtml+='</div>'
       bodyHtml+='<div id="'+bundleId+'">'
-      if(!rMps.length) bodyHtml+='<p style="font-size:10px;color:var(--muted);font-style:italic;padding:8px">No MPs linked to this role.</p>'
+      if(!rMps.length) bodyHtml+='<p style="font-size:12px;color:var(--muted);font-style:italic;padding:8px">No MPs linked to this role.</p>'
       else bodyHtml+=buildMpRows(rMps)
       bodyHtml+='</div></div>'
     })
@@ -7009,9 +7113,9 @@ function renderDefaultDashboard() {
   <div class="hod-banner">
     <div style="flex-shrink:0">${empAvatarHtml(hod,'lg')}</div>
     <div>
-      <p style="font-size:10px;color:#ED1C24;font-weight:700;text-transform:uppercase;letter-spacing:1px">Head of Department</p>
+      <p style="font-size:12px;color:var(--red);font-weight:700;text-transform:uppercase;letter-spacing:1px">Head of Department</p>
       <p style="font-size:20px;font-weight:900;color:var(--text);font-family:'Syne',sans-serif">${esc(hod.name)}</p>
-      <p style="font-size:12px;color:#6b7a99">${esc(hod.role)}</p>
+      <p style="font-size:12px;color:var(--muted)">${esc(hod.role)}</p>
     </div>
     <div class="hod-stats">
       ${[['MPs',S.mps.length],['CPs',S.cps.length],['Team',S.employees.length-1],['Roles',S.roles.length]].map(([l,v])=>`<div class="hod-stat"><div class="v">${v}</div><div class="l">${l}</div></div>`).join('')}
@@ -7082,14 +7186,14 @@ function renderDefaultDashboard() {
         <span style="color:#94a3b8;font-size:12px" id="arr-${mp.id}">▼</span>
       </div>
       <div class="mp-expand" id="mpx-${mp.id}">
-        <p style="font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.7px;color:#1e40af;margin-bottom:10px">Checking Points — ${linkedCPs.length}</p>
+        <p style="font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.7px;color:var(--blue);margin-bottom:10px">Checking Points — ${linkedCPs.length}</p>
         <div class="cp-grid">${linkedCPs.length ? linkedCPs.map(cp=>{
           const cf = fig('by_cp', fy, cp.ref)
           return `<div class="cp-card">
             <div class="flex gap-8 items-center mb-8">
               <span class="cp-ref">${esc(cp.ref)}</span>
               <span class="tag">${esc(cp.freq)}</span>
-              ${cp.source?`<span class="tag" style="background:#d1fae5;color:#065f46">${esc(cp.source)}</span>`:''}
+              ${cp.source?`<span class="tag" style="background:var(--tint-green);color:var(--green)">${esc(cp.source)}</span>`:''}
             </div>
             <p class="text-sm font-bold" style="line-height:1.4">${esc(cp.title)}</p>
             <p class="text-xxs text-muted mt-8">Target: <strong>${esc(cp.target)}</strong></p>
@@ -7201,7 +7305,7 @@ async function loadWidget(idx, cfg) {
     el.innerHTML = `<div style="text-align:center;padding:16px">
       <canvas id="${canvasId}" height="120" style="max-width:180px;margin:0 auto"></canvas>
       <div style="font-size:32px;font-weight:900;font-family:'Syne',sans-serif;color:${col};margin-top:-50px">${pctVal!=null?pctVal+'%':'—'}</div>
-      <div style="font-size:11px;color:var(--muted);margin-top:48px">${(s.scored||0).toLocaleString()} of ${(s.expected||0).toLocaleString()} submitted${s.submission_pct!=null?' ('+s.submission_pct+'%)':''}</div>
+      <div style="font-size:12px;color:var(--muted);margin-top:48px">${(s.scored||0).toLocaleString()} of ${(s.expected||0).toLocaleString()} submitted${s.submission_pct!=null?' ('+s.submission_pct+'%)':''}</div>
     </div>`
     const cv = q(`#${canvasId}`)
     if (cv) dashWidgetCharts[canvasId] = new Chart(cv, {
@@ -7337,7 +7441,7 @@ function renderDashboardBuilder() {
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <div>
               <label class="form-label" style="margin-bottom:2px">Size</label>
-              <select class="form-select" style="font-size:11px;padding:4px 8px" onchange="builderWidgets[${i}].size=this.value">
+              <select class="form-select" style="font-size:12px;padding:4px 8px" onchange="builderWidgets[${i}].size=this.value">
                 <option value="half" ${w.size==='half'?'selected':''}>Half (6/12)</option>
                 <option value="full" ${w.size==='full'?'selected':''}>Full Width</option>
                 <option value="third" ${w.size==='third'?'selected':''}>Third (4/12)</option>
@@ -7345,13 +7449,13 @@ function renderDashboardBuilder() {
             </div>
             <div>
               <label class="form-label" style="margin-bottom:2px">FY</label>
-              <select class="form-select" style="font-size:11px;padding:4px 8px" onchange="builderWidgets[${i}].fy=this.value">
+              <select class="form-select" style="font-size:12px;padding:4px 8px" onchange="builderWidgets[${i}].fy=this.value">
                 <option value="">Current FY</option>${fyOpts}
               </select>
             </div>
             <div>
               <label class="form-label" style="margin-bottom:2px">Metric</label>
-              <select class="form-select" style="font-size:11px;padding:4px 8px" onchange="builderWidgets[${i}].metric=this.value">
+              <select class="form-select" style="font-size:12px;padding:4px 8px" onchange="builderWidgets[${i}].metric=this.value">
                 <option value="overall" ${(w.metric||'overall')==='overall'?'selected':''}>Overall</option>
                 <option value="by_month" ${w.metric==='by_month'?'selected':''}>By Month</option>
                 <option value="by_mp" ${w.metric==='by_mp'?'selected':''}>By MP</option>
@@ -7363,25 +7467,25 @@ function renderDashboardBuilder() {
             </div>
             <div>
               <label class="form-label" style="margin-bottom:2px">Filter Location</label>
-              <select class="form-select" style="font-size:11px;padding:4px 8px" onchange="builderWidgets[${i}].loc=this.value">
+              <select class="form-select" style="font-size:12px;padding:4px 8px" onchange="builderWidgets[${i}].loc=this.value">
                 <option value="">All</option>${locOpts}
               </select>
             </div>
             <div>
               <label class="form-label" style="margin-bottom:2px">Filter Sector</label>
-              <select class="form-select" style="font-size:11px;padding:4px 8px" onchange="builderWidgets[${i}].sector=this.value">
+              <select class="form-select" style="font-size:12px;padding:4px 8px" onchange="builderWidgets[${i}].sector=this.value">
                 <option value="">All</option>${sectorOpts}
               </select>
             </div>
             <div>
               <label class="form-label" style="margin-bottom:2px">Filter Employee</label>
-              <select class="form-select" style="font-size:11px;padding:4px 8px" onchange="builderWidgets[${i}].emp_id=this.value">
+              <select class="form-select" style="font-size:12px;padding:4px 8px" onchange="builderWidgets[${i}].emp_id=this.value">
                 <option value="">All Employees</option>${empOpts}
               </select>
             </div>
             <div>
               <label class="form-label" style="margin-bottom:2px">Filter MP</label>
-              <select class="form-select" style="font-size:11px;padding:4px 8px" onchange="builderWidgets[${i}].mp_ref=this.value">
+              <select class="form-select" style="font-size:12px;padding:4px 8px" onchange="builderWidgets[${i}].mp_ref=this.value">
                 <option value="">All MPs</option>${mpOpts}
               </select>
             </div>
@@ -7542,7 +7646,7 @@ async function openEmpTrendChart(empCode, empName) {
 
   openModal(`📈 KPI Trend — ${esc(empName)}`, `
     <div style="display:flex;gap:10px;align-items:center;margin-bottom:16px">
-      <label style="font-size:11px;font-weight:700;color:#666">Fiscal Year:</label>
+      <label style="font-size:12px;font-weight:700;color:var(--muted)">Fiscal Year:</label>
       <select id="trend-fy" class="form-select" style="width:130px" onchange="loadEmpTrend('${empCode}','${empName}')">
         <option value="">All FYs</option>${fySelHTML}
       </select>
@@ -7612,7 +7716,7 @@ async function loadEmpTrend(empCode, empName) {
     ['Worst Month', worst+'%', '#FF2D3A'],
     ['Data Points', allVals.length, '#8B5CF6']
   ].map(([l,v,col]) => `<div style="background:rgba(255,255,255,.04);border-radius:6px;padding:10px 16px;border-left:3px solid ${col};border:1px solid rgba(255,255,255,.06);border-left:3px solid ${col}">
-    <div style="font-size:10px;color:#6B7A9F;font-weight:700;text-transform:uppercase;letter-spacing:.5px">${l}</div>
+    <div style="font-size:12px;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.5px">${l}</div>
     <div style="font-size:18px;font-weight:800;color:${col};font-family:Inter,sans-serif">${v}</div>
   </div>`).join('')
 }
@@ -7713,7 +7817,7 @@ function insertProvisionalBanner(sel){
   if(!state){ if(existing) existing.remove(); return }
   if(existing) return
   const d=document.createElement('div'); d.className='provisional-banner'; d.setAttribute('role','note')
-  d.style.cssText='margin:0 0 12px;padding:8px 14px;border-radius:6px;background:#fffbeb;border:1px solid #fcd34d;color:#78350f;font-size:12px;font-weight:600'
+  d.style.cssText='margin:0 0 12px;padding:8px 14px;border-radius:6px;background:var(--tint-amber);border:1px solid #fcd34d;color:var(--amber);font-size:12px;font-weight:600'
   d.textContent='⚠ Scores are provisional: '+state.text
   host.insertBefore(d, host.firstChild)
 }
@@ -7749,7 +7853,7 @@ async function afterLoad(){
     const h = await safeGet('/api/health', null)
     if(h && (h.persistent===false || h.restore_failed || h.restore_pending)){
       const b=document.createElement('div'); b.setAttribute('role','alert')
-      b.style.cssText='padding:8px 16px;background:#fef2f2;color:#991b1b;font-size:12px;font-weight:600;border-bottom:1px solid #fecaca'
+      b.style.cssText='padding:8px 16px;background:var(--tint-red);color:var(--red);font-size:12px;font-weight:600;border-bottom:1px solid #fecaca'
       b.textContent = h.restore_pending ? 'Restore pending; applies on next restart.'
         : h.restore_failed ? 'The last staged restore failed ('+h.restore_failed.reason+'); the old data is still live.'
         : 'Warning: the data directory may not be persistent (it was recreated while databases already held data).'
@@ -7762,7 +7866,7 @@ function tagDeletedRefs(sel){
   const refs = {}; S.deletedRefs.forEach(function(d){ refs[d.ref]=d.deleted_at })
   host.querySelectorAll('.ref-badge').forEach(function(el){
     const ref=el.textContent.trim()
-    if(refs[ref] && !el.dataset.tagged){ el.dataset.tagged='1'; el.style.opacity='.55'; el.insertAdjacentHTML('afterend',' <span class="badge" style="background:#f1f5f9;color:#475569;font-size:9px">Deleted '+esc(String(refs[ref]).slice(0,10))+'</span>') }
+    if(refs[ref] && !el.dataset.tagged){ el.dataset.tagged='1'; el.style.opacity='.55'; el.insertAdjacentHTML('afterend',' <span class="badge" style="background:var(--surface-2);color:var(--muted);font-size:12px">Deleted '+esc(String(refs[ref]).slice(0,10))+'</span>') }
   })
 }
 function ensureToolbar(){
@@ -7792,7 +7896,7 @@ async function openBackups(){
   const list = await safeGet('/api/admin/backup', [])
   const html = '<p class="text-xs text-muted" style="margin-bottom:8px">Backups stay on the server (they contain password hashes). Pre-migration, pre-restore and pre-delete backups are pinned.</p>'
     + (list.length ? '<div style="max-height:300px;overflow:auto"><table><thead><tr><th>Backup</th><th>Kind</th><th>Created</th></tr></thead><tbody>'
-      + list.map(function(b){ return '<tr><td style="font-family:monospace;font-size:10px">'+esc(b.id)+'</td><td>'+esc(b.kind)+(b.pinned?' 📌':'')+'</td><td>'+esc(b.created_at.replace('T',' '))+'</td></tr>' }).join('') + '</tbody></table></div>'
+      + list.map(function(b){ return '<tr><td style="font-family:monospace;font-size:12px">'+esc(b.id)+'</td><td>'+esc(b.kind)+(b.pinned?' 📌':'')+'</td><td>'+esc(b.created_at.replace('T',' '))+'</td></tr>' }).join('') + '</tbody></table></div>'
       : '<p>No backups yet.</p>')
     + '<div class="form-group" style="margin-top:12px"><label class="form-label" for="rs-files">Stage restore (manifest.json + .db files from one backup)</label><input type="file" id="rs-files" multiple accept=".db,.json"></div><div id="rs-msg" aria-live="polite" style="font-size:12px;font-weight:600"></div>'
   openModal('Backups', html, [

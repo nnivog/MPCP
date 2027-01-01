@@ -85,3 +85,28 @@ def test_a_time_that_is_not_a_time_stops_the_app_rather_than_guessing(env):
         os.environ.pop('MPCP_BACKUP_DAILY_AT', None)
         if old is not None:
             os.environ['MPCP_BACKUP_DAILY_AT'] = old
+
+
+def test_a_backup_is_stamped_with_the_instant_it_was_judged_due(env):
+    """`create_backup` read the clock twice on its own while the caller that
+    decided it was due had read it once already — three reads for one backup.
+
+    Most days they agree. Across midnight they do not: a backup begun at
+    23:59:59 was filed under tomorrow, and the next day `daily_due` saw tomorrow
+    already done and took none. A date-keyed schedule exists precisely so that a
+    day cannot be skipped, so this is the schedule failing at its own promise.
+    It also made the suite's result depend on the date it was run.
+    """
+    eve = datetime.datetime(2026, 12, 31, 23, 59, 59)
+    m = backup.run_daily(A.CFG, eve)
+    assert m, 'after 02:00 with nothing taken today, one is due'
+    assert m['created_at'].startswith('2026-12-31'), m['created_at']
+    assert m['id'].startswith('20261231-235959'), m['id']
+
+    # the same evening: already taken
+    assert backup.run_daily(A.CFG, eve) is None
+
+    # and the new year is a new day, which the old code would have skipped
+    nextday = datetime.datetime(2027, 1, 1, 2, 30)
+    m2 = backup.run_daily(A.CFG, nextday)
+    assert m2 and m2['created_at'].startswith('2027-01-01'), 'a new day is owed its own backup'

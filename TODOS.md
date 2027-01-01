@@ -49,22 +49,36 @@ already carries `dept_code`, so a scoped read is a filter, not a schema change.
 
 ## Design
 
-### Design system document and a visual design pass
+### Migrate the inline styles onto the spacing and type tokens
 
-**What:** Create DESIGN.md and look at the screens with a designer's eye — spacing, hierarchy,
-responsive behaviour and print styles.
+**What:** `index.html` carries ~999 inline `style=` attributes with raw pixel spacing. Move them
+onto `--space-*` / `--fs-*` or onto classes.
 
-**Why:** The design review rated responsive/accessibility at 6/10. The **accessibility** half is
-done and is now checked automatically (see Completed); what is left is judgement about how the
-screens look, which is not something a check can settle.
+**Why:** The scales exist and the stylesheet uses them, so the system is real in CSS and advisory
+in markup. Until the inline styles follow, a token change reaches only part of the app — and the
+print stylesheet works precisely by re-pointing tokens, so anything still hard-coded is invisible
+to it.
 
-**Context:** Deferred in the design review (decisions 26 and 27). Existing tokens live in
-`index.html` `:root`. `tools/browser_check.py` writes a screenshot of every screen for three
-different users, which is the raw material for this.
+**Context:** Deliberately out of the 2027-01-01 visual pass: it is mechanical, touches almost every
+screen, and deserves its own diff. `DESIGN.md` §4 records it.
 
 **Effort:** M
-**Priority:** P2
-**Depends on:** None
+**Priority:** P3
+**Depends on:** DESIGN.md (done)
+
+### Chart colours do not come from the design tokens
+
+**What:** Chart.js is configured in JavaScript with its own colour literals. Feed it the tokens
+(read them from `getComputedStyle(document.documentElement)`).
+
+**Why:** A chart and a badge showing the same status can disagree, and charts cannot follow the
+print palette — which is why they keep a dark panel on paper.
+
+**Context:** `DESIGN.md` §7 and §8.
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** DESIGN.md (done)
 
 ## Strategy
 
@@ -124,18 +138,6 @@ The design-system item above (DESIGN.md via /design-consultation) also covers th
 
 ## Scoring (deferred out of Phase 2)
 
-### A design pass over the Phase 2 screens
-
-**What:** Look at the rewritten screens with a designer's eye, and check the staff and master-admin views and the print styles.
-
-**Why:** `tools/browser_check.py` now drives all 12 screens in a real browser and proves they work — no JavaScript errors, no broken figures, every chart painted, one figure per entity. It says nothing about whether they *look* right, and it signs in as a department admin only.
-
-**Context:** The functional browser pass is done and recorded in `docs/browser-checks.md`. What is left is judgement, not automation.
-
-**Effort:** S
-**Priority:** P2
-**Depends on:** Phase 2
-
 ### The accessibility audit races Tom Select
 
 **What:** `tools/browser_check.py` intermittently reports `unlabelled input #ef-level-ts-control`
@@ -155,6 +157,15 @@ costs the checker its authority, which is worse.
 **Depends on:** the accessibility pass (done)
 
 ## Completed
+
+- **Visual design pass and `DESIGN.md`** (2027-01-01). `--muted` raised to `#8793B1`: it failed
+  WCAG AA on five of the six surfaces it is used on. A 12px type floor across 211 strings that
+  were 8-11px, and a real type scale. 58 light-theme backgrounds and their 78 dark foregrounds
+  replaced with status tints, which is what removed the cream blocks from the exception panel.
+  Three responsive tiers instead of one, with zero horizontal overflow verified at 1024, 760 and
+  420px. A print stylesheet where there was none — the app used to print its dark interface —
+  done by re-pointing the tokens at paper. The org-chart popup now states its own colours instead
+  of borrowing two that were undefined in it.
 
 - **`repeat_failures` keyed on the person as well as the checking point** (2026-12-31). It was
   pooled over the whole department, so two people each failing a CP once were reported as a

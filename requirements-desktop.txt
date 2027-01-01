@@ -1,0 +1,17 @@
+# What the Windows desktop build needs, on top of the web application's own
+# dependencies. `python app.py` never imports any of it: a server deployment
+# should install requirements.txt and no GUI toolkit.
+#
+#   pip install -r requirements-desktop.txt
+#   python tools/build_windows.py --clean
+#
+# Deliberately not hash-locked, unlike requirements.lock and
+# requirements-dev.lock. Those two are installed on machines that serve the
+# application; this one is installed on whichever machine builds the exe, and
+# pywebview's backend chain (pythonnet -> clr-loader) resolves per platform, so
+# a single cross-platform lock would be a fiction. If the frozen exe ever has to
+# be reproducible byte for byte, lock this on the build machine and say which
+# machine that is.
+-r requirements.txt
+pywebview==6.2.1
+pyinstaller==6.21.0

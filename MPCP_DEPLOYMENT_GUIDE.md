@@ -13,6 +13,47 @@ Only one app process may use a data directory: it holds `DATA_DIR/.app.lock.db` 
 Stop it with Ctrl+C. Startup failures print a code, the cause, the fix and (for migrations) a log path;
 see `docs/errors.md`.
 
+## The Windows desktop build
+
+`dist\MPCP\MPCP.exe` is the same application in a window: same Flask routes, same
+waitress server, same databases. It exists so a department can run MPCP without anyone
+typing a command.
+
+```bash
+pip install -r requirements-desktop.txt
+cp desktop_users.example.json desktop_users.json    # then set the initial passwords
+python tools/build_windows.py --clean --package
+```
+
+**`desktop_users.json` holds the accounts the build ships with, and is gitignored.** A
+password committed to a repository outlives the machine, the branch and the person who
+chose it, so it is bundled into the exe and never into git; the build warns if the file is
+absent and ships with no accounts. Every account in it is created with
+`must_change_password=1`, so its password can do nothing but set a real one at first
+sign-in — which is what allows a short, memorable starting password here where
+`tools/create_admin.py` would refuse it.
+
+That writes `dist/MPCP/` and a distributable `dist/MPCP-<date>-win64.zip` containing the
+application, a `README.txt` and `Install-MPCP.ps1`, which creates Start Menu and Desktop
+shortcuts and installs nothing.
+
+| Where | What |
+|---|---|
+| `%LOCALAPPDATA%\MPCP\data` | databases, backups, evidence, logs — **this is what to back up** |
+| `%LOCALAPPDATA%\MPCP\data\logs\desktop.log` | every message and traceback; a windowed build has no console, so this is the only place a failure appears |
+
+The data directory is deliberately outside the application folder, so replacing the folder
+with a newer build keeps every record. `MPCP_DATA_DIR` still overrides it.
+
+**Three things the freeze has to be told**, all in `tools/build_windows.py`: the migrations
+are found with `os.listdir` and then imported, so each ships as a data file *and* a hidden
+import; `nepali_datetime` reads `calendar_bs.csv` at import, so its data is collected (without
+it the BS calendar cannot be built and nothing works); and `index.html` is read at runtime
+rather than imported. If a migration is ever added, the build picks it up automatically.
+
+**Not signed.** Windows SmartScreen warns the first time on a machine that has not seen the
+build before — *More info → Run anyway*. Signing needs a certificate, which is a purchase.
+
 ## Serving it in production
 
 `python app.py` serves through **waitress**, a production WSGI server. It is not optional and

@@ -18,6 +18,16 @@ BACKUP/
 files.zip
 ✕
 
+# Initial passwords for the desktop build. desktop_users.example.json shows the
+# shape; the real file is bundled into the exe and never committed.
+desktop_users.json
+
+# Frozen desktop build: ~100 MB of binaries, rebuilt by tools/build_windows.py.
+# Phase 0 took binaries out of this repository; they do not come back.
+build/
+dist/
+*.spec
+
 # Local env / tooling
 .env
 .gstack/

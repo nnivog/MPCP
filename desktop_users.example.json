@@ -1,0 +1,23 @@
+{
+  "_comment": [
+    "Copy this to desktop_users.json and put the real initial passwords in it.",
+    "desktop_users.json is gitignored and must stay that way: a password in a",
+    "repository outlives the machine, the branch and the person who chose it.",
+    "",
+    "These are INITIAL passwords only. Every account is created with",
+    "must_change_password=1, so the first sign-in can do nothing but set a real",
+    "one. That is why a short, memorable password here is acceptable where",
+    "tools/create_admin.py would refuse it.",
+    "",
+    "role: master_admin | dept_admin | moderator | user",
+    "dept_admin and below also need dept_code (and usually emp_code)."
+  ],
+  "users": [
+    {
+      "username": "admin",
+      "password": "CHANGE-ME-AT-BUILD",
+      "full_name": "Administrator",
+      "role": "master_admin"
+    }
+  ]
+}
